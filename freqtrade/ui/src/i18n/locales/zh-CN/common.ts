@@ -66,8 +66,10 @@ export const commonZhCN = {
     authBasic: 'HTTP Basic',
     wsToken: 'WebSocket Token (可选)',
     wsTokenPlaceholder: '仅在单独配置 api_server.ws_token 时填写',
-    submit: '连接并登录',
+    advancedRemote: '高级选项（连接远程节点）',
+    submit: '登录',
     failed: '登录失败，请检查地址与凭证',
+    invalidBaseUrl: '请输入合法的 http:// 或 https:// 地址，或留空使用同源',
     savedBots: '已保存的节点',
   },
   capability: {
@@ -80,6 +82,7 @@ export const commonZhCN = {
   },
   chart: {
     openPlotConfig: '指标图层配置',
+    resetFromStrategy: '恢复策略默认',
     plotConfigTitle: 'PlotConfigurator 指标与副图配置',
     mainPlot: '主图叠加指标',
     subplots: '副图面板',

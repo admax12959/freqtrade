@@ -15,7 +15,6 @@ import {
   MultiSelect,
   NumberInput,
   ScrollArea,
-  SegmentedControl,
   Select,
   SimpleGrid,
   Skeleton,
@@ -85,7 +84,7 @@ const DEFAULT_PROMPT_FORM: PromptFormValues = {
   system_template:
     'You are a disciplined quantitative crypto trader. Return strict JSON with keys: action (hold|long|short|exit), confidence (0..1), risk_scale (0..1), reason (<=280 chars).',
   user_template:
-    'Pair: {pair} ({timeframe})\nClose: {close} | RSI: {rsi} | EMA Fast/Slow: {ema_fast}/{ema_slow}\nCandidate: {candidate_side}\nMarket Note: {market_note}',
+    'Pair: {{ pair }} ({{ timeframe }})\nClose: {{ close }} | RSI: {{ rsi }} | EMA Fast/Slow: {{ ema_fast }}/{{ ema_slow }}\nCandidate: {{ candidate_side }}\nMarket Note: {{ market_note }}',
   required_vars: ['pair', 'timeframe', 'close'],
   temperature: 0.1,
   max_tokens: 512,
@@ -115,7 +114,6 @@ export function LlmPromptsPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [insertTarget, setInsertTarget] = useState<'system' | 'user'>('user');
 
   // Diff drawer state
   const [diffOpened, setDiffOpened] = useState(false);
@@ -273,14 +271,12 @@ export function LlmPromptsPage() {
   );
 
   const handleInsertVar = (varName: string) => {
-    const token = `{${varName}}`;
-    if (insertTarget === 'system') {
-      const cur = form.values.system_template;
-      form.setFieldValue('system_template', cur ? `${cur}${cur.endsWith(' ') || cur.endsWith('\n') ? '' : ' '}${token}` : token);
-    } else {
-      const cur = form.values.user_template;
-      form.setFieldValue('user_template', cur ? `${cur}${cur.endsWith(' ') || cur.endsWith('\n') ? '' : ' '}${token}` : token);
-    }
+    const token = `{{ ${varName} }}`;
+    const cur = form.values.user_template;
+    form.setFieldValue(
+      'user_template',
+      cur ? `${cur}${cur.endsWith(' ') || cur.endsWith('\n') ? '' : ' '}${token}` : token,
+    );
   };
 
   const handleLoadIntoEditor = (prompt: PromptVersionOut) => {
@@ -431,13 +427,8 @@ export function LlmPromptsPage() {
 
   return (
     <Stack gap="md" miw={0} data-testid="llm-prompts-page">
-      <Group justify="space-between" align="flex-start" wrap="wrap" gap="sm">
-        <Stack gap={2} miw={0}>
-          <Title order={3}>{t('prompts.title')}</Title>
-          <Text size="sm" c="dimmed">
-            {t('prompts.subtitle')}
-          </Text>
-        </Stack>
+      <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+        <Title order={3}>{t('prompts.title')}</Title>
         <Group gap="xs" wrap="wrap">
           <Button
             size="xs"
@@ -474,7 +465,12 @@ export function LlmPromptsPage() {
             <Stack gap="sm" miw={0}>
               <Group justify="space-between" wrap="nowrap">
                 <Title order={5}>{t('prompts.versionListTitle')}</Title>
-                <Badge size="sm" variant="light" color="gray">
+                <Badge
+                  size="sm"
+                  variant="light"
+                  color="gray"
+                  style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                >
                   {prompts.length}
                 </Badge>
               </Group>
@@ -490,33 +486,35 @@ export function LlmPromptsPage() {
                   {t('prompts.empty')}
                 </Text>
               ) : (
-                <Table.ScrollContainer minWidth={520}>
+                <Table.ScrollContainer minWidth={420}>
                   <Table striped highlightOnHover verticalSpacing="xs">
                     <Table.Thead>
                       <Table.Tr>
-                        <Table.Th>{t('prompts.columns.version')}</Table.Th>
-                        <Table.Th>{t('prompts.columns.hash')}</Table.Th>
-                        <Table.Th>{t('prompts.columns.params')}</Table.Th>
-                        <Table.Th>{t('prompts.columns.createdAt')}</Table.Th>
-                        <Table.Th>{t('prompts.columns.actions')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('prompts.columns.version')}
+                        </Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('prompts.columns.hash')}
+                        </Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('prompts.columns.status')}
+                        </Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('prompts.columns.actions')}
+                        </Table.Th>
                       </Table.Tr>
                     </Table.Thead>
                     <Table.Tbody>
                       {prompts.map((prompt) => (
                         <Table.Tr key={prompt.id} data-testid={`prompt-row-${prompt.id}`}>
                           <Table.Td>
-                            <Group gap={6} wrap="nowrap">
-                              <Tooltip label={`${prompt.profile}@${prompt.version}`}>
-                                <Text size="xs" fw={600} truncate="end" maw={140}>
-                                  {prompt.profile}@{prompt.version}
-                                </Text>
-                              </Tooltip>
-                              {prompt.is_active ? (
-                                <Badge size="xs" color="teal" variant="filled">
-                                  {t('common.active')}
-                                </Badge>
-                              ) : null}
-                            </Group>
+                            <Tooltip
+                              label={`${prompt.profile}@${prompt.version} · T=${prompt.temperature} · ${prompt.max_tokens} tok · ${formatUtcTimestamp(prompt.created_at)}`}
+                            >
+                              <Text size="xs" fw={600} truncate="end" maw={140}>
+                                {prompt.profile}@{prompt.version}
+                              </Text>
+                            </Tooltip>
                           </Table.Td>
                           <Table.Td>
                             <Group gap={4} wrap="nowrap">
@@ -538,27 +536,34 @@ export function LlmPromptsPage() {
                             </Group>
                           </Table.Td>
                           <Table.Td>
-                            <Text size="xs" ff="monospace" style={{ whiteSpace: 'nowrap' }}>
-                              T={prompt.temperature} · {prompt.max_tokens}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text size="xs" c="dimmed" ff="monospace" style={{ whiteSpace: 'nowrap' }}>
-                              {formatUtcTimestamp(prompt.created_at)}
-                            </Text>
+                            {prompt.is_active ? (
+                              <Badge
+                                size="xs"
+                                color="teal"
+                                variant="filled"
+                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                              >
+                                {t('common.active')}
+                              </Badge>
+                            ) : (
+                              <Text size="xs" c="dimmed">
+                                —
+                              </Text>
+                            )}
                           </Table.Td>
                           <Table.Td>
                             <Group gap={4} wrap="nowrap">
-                              <Button
-                                size="compact-xs"
-                                variant={prompt.is_active ? 'subtle' : 'light'}
-                                color="teal"
-                                disabled={prompt.is_active}
-                                onClick={() => void handleActivatePrompt(prompt)}
-                                data-testid={`activate-prompt-${prompt.id}`}
-                              >
-                                {prompt.is_active ? t('common.active') : t('common.activate')}
-                              </Button>
+                              {!prompt.is_active ? (
+                                <Button
+                                  size="compact-xs"
+                                  variant="light"
+                                  color="teal"
+                                  onClick={() => void handleActivatePrompt(prompt)}
+                                  data-testid={`activate-prompt-${prompt.id}`}
+                                >
+                                  {t('common.activate')}
+                                </Button>
+                              ) : null}
                               <Tooltip label={t('prompts.loadIntoEditor')}>
                                 <ActionIcon
                                   size="sm"
@@ -632,20 +637,9 @@ export function LlmPromptsPage() {
 
                 <Card withBorder radius="sm" p="xs">
                   <Stack gap="xs" miw={0}>
-                    <Group justify="space-between" wrap="wrap" gap="xs">
-                      <Text size="xs" fw={600} c="dimmed">
-                        {t('prompts.form.varsInsertTitle')}
-                      </Text>
-                      <SegmentedControl
-                        size="xs"
-                        value={insertTarget}
-                        onChange={(v) => setInsertTarget(v === 'system' ? 'system' : 'user')}
-                        data={[
-                          { value: 'system', label: t('prompts.form.insertTargetSystem') },
-                          { value: 'user', label: t('prompts.form.insertTargetUser') },
-                        ]}
-                      />
-                    </Group>
+                    <Text size="xs" fw={600} c="dimmed">
+                      {t('prompts.form.varsInsertTitle')}
+                    </Text>
                     <Group gap={4} wrap="wrap">
                       {ALLOWED_PROMPT_VARS.map((varName) => (
                         <Button
@@ -655,7 +649,7 @@ export function LlmPromptsPage() {
                           ff="monospace"
                           onClick={() => handleInsertVar(varName)}
                         >
-                          {`{${varName}}`}
+                          {`{{ ${varName} }}`}
                         </Button>
                       ))}
                     </Group>
@@ -704,8 +698,8 @@ export function LlmPromptsPage() {
                   />
                   <NumberInput
                     label={t('prompts.form.maxTokensLabel')}
-                    min={64}
-                    max={16384}
+                    min={32}
+                    max={8192}
                     step={64}
                     {...form.getInputProps('max_tokens')}
                   />
@@ -929,7 +923,12 @@ export function LlmPromptsPage() {
           {previewResult ? (
             <Stack gap="md" miw={0}>
               <Group gap="xs" wrap="wrap">
-                <Badge size="sm" variant="light" color="blue">
+                <Badge
+                  size="sm"
+                  variant="light"
+                  color="blue"
+                  style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                >
                   {t('prompts.preview.estimatedTokens', {
                     count: previewResult.estimated_tokens,
                   })}
@@ -993,18 +992,33 @@ export function LlmPromptsPage() {
                           size="xs"
                           variant="light"
                           color={errorBadgeColor(previewResult.ai_result.error_class)}
+                          style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
                         >
                           {previewResult.ai_result.error_class}
                         </Badge>
-                        <Badge size="xs" variant="outline" color="blue">
+                        <Badge
+                          size="xs"
+                          variant="outline"
+                          color="blue"
+                          style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                        >
                           {formatNullableMs(previewResult.ai_result.latency_ms)}
                         </Badge>
                         {previewResult.ai_result.http_status !== null ? (
-                          <Badge size="xs" variant="outline">
+                          <Badge
+                            size="xs"
+                            variant="outline"
+                            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                          >
                             HTTP {previewResult.ai_result.http_status}
                           </Badge>
                         ) : null}
-                        <Badge size="xs" variant="light" color="gray">
+                        <Badge
+                          size="xs"
+                          variant="light"
+                          color="gray"
+                          style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                        >
                           {t('prompts.preview.tokensUsage', {
                             prompt: previewResult.ai_result.prompt_tokens,
                             completion: previewResult.ai_result.completion_tokens,

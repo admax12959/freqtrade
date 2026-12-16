@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Stack, Tabs, Text, Title } from '@mantine/core';
+import { Stack, Tabs, Title } from '@mantine/core';
 import { IconAdjustments, IconCpu, IconServer } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
 import { BotManagerTab } from './BotManagerTab';
@@ -14,12 +14,7 @@ export function SettingsPage() {
 
   return (
     <Stack gap="md">
-      <Stack gap={2}>
-        <Title order={3}>{t('settings.title')}</Title>
-        <Text size="sm" c="dimmed">
-          {t('settings.subtitle')}
-        </Text>
-      </Stack>
+      <Title order={3}>{t('settings.title')}</Title>
 
       <Tabs
         value={activeTab}

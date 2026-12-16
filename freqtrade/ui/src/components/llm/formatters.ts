@@ -1,6 +1,9 @@
 import dayjs from 'dayjs';
+import utc from 'dayjs/plugin/utc';
 import { ApiError } from '@/core/api/client';
 import type { ResponseFormatMode, RoleSlot } from '@/core/api/types';
+
+dayjs.extend(utc);
 
 export const LLM_ERROR_CLASSES = [
   'NONE',
@@ -119,10 +122,10 @@ export function formatUtcTimestamp(ts?: string | number | null): string {
   }
   if (typeof ts === 'number') {
     const ms = ts > 1e12 ? ts : ts * 1000;
-    const d = dayjs(ms);
+    const d = dayjs.utc(ms);
     return d.isValid() ? d.format('YYYY-MM-DD HH:mm:ss') : '—';
   }
-  const d = dayjs(ts);
+  const d = dayjs.utc(ts);
   return d.isValid() ? d.format('YYYY-MM-DD HH:mm:ss') : String(ts);
 }
 

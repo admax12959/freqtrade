@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { CodeHighlightAdapterProvider, createHighlightJsAdapter } from '@mantine/code-highlight';
-import { MantineProvider } from '@mantine/core';
+import { Badge, createTheme, MantineProvider, Table } from '@mantine/core';
 import { DatesProvider } from '@mantine/dates';
 import { ModalsProvider } from '@mantine/modals';
 import { Notifications } from '@mantine/notifications';
@@ -21,6 +21,17 @@ hljs.registerLanguage('diff', diffLang);
 
 const codeHighlightAdapter = createHighlightJsAdapter(hljs);
 
+const theme = createTheme({
+  components: {
+    TableTh: Table.Th.extend({
+      defaultProps: { style: { whiteSpace: 'nowrap' } },
+    }),
+    Badge: Badge.extend({
+      defaultProps: { style: { flexShrink: 0, whiteSpace: 'nowrap' } },
+    }),
+  },
+});
+
 export function App() {
   const locale = useUiStore((s) => s.locale);
 
@@ -29,7 +40,7 @@ export function App() {
   }, [locale]);
 
   return (
-    <MantineProvider defaultColorScheme="dark">
+    <MantineProvider defaultColorScheme="dark" theme={theme}>
       <CodeHighlightAdapterProvider adapter={codeHighlightAdapter}>
         <DatesProvider settings={{ locale: locale === 'zh-CN' ? 'zh-cn' : 'en' }}>
           <ModalsProvider>

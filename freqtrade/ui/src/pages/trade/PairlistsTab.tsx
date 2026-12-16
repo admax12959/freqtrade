@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Accordion,
   ActionIcon,
   Badge,
   Button,
@@ -12,6 +13,7 @@ import {
   Title,
   Tooltip,
 } from '@mantine/core';
+import { notifications } from '@mantine/notifications';
 import { IconPlus, IconRefresh, IconTrash } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
 import { freqtradeApi } from '@/core/api/freqtradeApi';
@@ -110,6 +112,20 @@ export function PairlistsTab({ botId, onFocusPair }: PairlistsTabProps) {
       execute: () => freqtradeApi.addBlacklist(botId, [entry]),
       onSuccess: (res) => {
         setBlData(res);
+        const errs = Object.entries(res.errors ?? {});
+        if (errs.length > 0) {
+          const msg = errs
+            .map(([k, v]) => {
+              const errObj = v as { error_msg?: string } | null;
+              return errObj?.error_msg ? `${k}: ${errObj.error_msg}` : k;
+            })
+            .join('; ');
+          notifications.show({
+            color: 'red',
+            title: t('trade.blacklistAddFailed'),
+            message: msg,
+          });
+        }
       },
       errorTitle: t('trade.blacklistAddFailed'),
     });
@@ -146,6 +162,20 @@ export function PairlistsTab({ botId, onFocusPair }: PairlistsTabProps) {
       execute: () => freqtradeApi.deleteBlacklist(botId, [entry]),
       onSuccess: (res) => {
         setBlData(res);
+        const errs = Object.entries(res.errors ?? {});
+        if (errs.length > 0) {
+          const msg = errs
+            .map(([k, v]) => {
+              const errObj = v as { error_msg?: string } | null;
+              return errObj?.error_msg ? `${k}: ${errObj.error_msg}` : k;
+            })
+            .join('; ');
+          notifications.show({
+            color: 'red',
+            title: t('trade.blacklistDeleteFailed'),
+            message: msg,
+          });
+        }
       },
       errorTitle: t('trade.blacklistDeleteFailed'),
     });
@@ -203,6 +233,34 @@ export function PairlistsTab({ botId, onFocusPair }: PairlistsTabProps) {
                   ))}
                 </Group>
               )}
+              {blData && blData.blacklist_expanded.length > 0 ? (
+                <Accordion variant="contained">
+                  <Accordion.Item value="expanded">
+                    <Accordion.Control>
+                      <Text size="xs" fw={500}>
+                        {t('trade.blacklistExpandedList', {
+                          count: blData.blacklist_expanded.length,
+                        })}
+                      </Text>
+                    </Accordion.Control>
+                    <Accordion.Panel>
+                      <Group gap="xs" wrap="wrap">
+                        {blData.blacklist_expanded.map((p) => (
+                          <Badge
+                            key={p}
+                            size="xs"
+                            variant="outline"
+                            color="red"
+                            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                          >
+                            {p}
+                          </Badge>
+                        ))}
+                      </Group>
+                    </Accordion.Panel>
+                  </Accordion.Item>
+                </Accordion>
+              ) : null}
             </Stack>
           </Card>
         </Grid.Col>
@@ -214,11 +272,29 @@ export function PairlistsTab({ botId, onFocusPair }: PairlistsTabProps) {
                 <Title order={5}>
                   {t('trade.blacklistTitle', { count: blacklist.length })}
                 </Title>
-                {blData && blData.blacklist_expanded.length > 0 ? (
-                  <Badge size="xs" variant="light" color="red">
-                    {t('trade.blacklistExpanded', { count: blData.blacklist_expanded.length })}
-                  </Badge>
-                ) : null}
+                <Group gap={4} wrap="wrap">
+                  {blData?.method?.map((m) => (
+                    <Badge
+                      key={m}
+                      size="xs"
+                      variant="outline"
+                      color="gray"
+                      style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                    >
+                      {m}
+                    </Badge>
+                  ))}
+                  {blData && blData.blacklist_expanded.length > 0 ? (
+                    <Badge
+                      size="xs"
+                      variant="light"
+                      color="red"
+                      style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                    >
+                      {t('trade.blacklistExpanded', { count: blData.blacklist_expanded.length })}
+                    </Badge>
+                  ) : null}
+                </Group>
               </Group>
 
               <Group gap="xs" align="flex-end">
@@ -277,6 +353,34 @@ export function PairlistsTab({ botId, onFocusPair }: PairlistsTabProps) {
                   ))}
                 </Group>
               )}
+              {blData && blData.blacklist_expanded.length > 0 ? (
+                <Accordion variant="contained">
+                  <Accordion.Item value="expanded">
+                    <Accordion.Control>
+                      <Text size="xs" fw={500}>
+                        {t('trade.blacklistExpandedList', {
+                          count: blData.blacklist_expanded.length,
+                        })}
+                      </Text>
+                    </Accordion.Control>
+                    <Accordion.Panel>
+                      <Group gap="xs" wrap="wrap">
+                        {blData.blacklist_expanded.map((p) => (
+                          <Badge
+                            key={p}
+                            size="xs"
+                            variant="outline"
+                            color="red"
+                            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                          >
+                            {p}
+                          </Badge>
+                        ))}
+                      </Group>
+                    </Accordion.Panel>
+                  </Accordion.Item>
+                </Accordion>
+              ) : null}
             </Stack>
           </Card>
         </Grid.Col>

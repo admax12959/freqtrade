@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Alert,
   Badge,
   Button,
   Card,
@@ -11,8 +10,9 @@ import {
   Table,
   Text,
   Title,
+  Tooltip,
 } from '@mantine/core';
-import { IconAlertTriangle, IconArrowUpRight, IconRefresh } from '@tabler/icons-react';
+import { IconArrowUpRight, IconRefresh } from '@tabler/icons-react';
 import type * as echarts from 'echarts';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
@@ -62,32 +62,46 @@ export function MultiBotDashboard() {
     try {
       const settled = await Promise.allSettled(
         bots.map(async (bot): Promise<MultiBotRow> => {
-          const [cfgRes, profitRes, balanceRes, statusRes] = await Promise.allSettled([
-            freqtradeApi.showConfig(bot.id, { signal: token.signal, timeoutMs: 8_000 }),
+          let cfg: ShowConfig | null = null;
+          let cfgError: string | null = null;
+          try {
+            cfg = await freqtradeApi.showConfig(bot.id, { signal: token.signal, timeoutMs: 8_000 });
+          } catch (err) {
+            cfgError = err instanceof Error ? err.message : String(err);
+          }
+
+          if (cfg && cfg.runmode.toLowerCase() === 'webserver') {
+            return {
+              bot,
+              online: true,
+              error: null,
+              config: cfg,
+              profit: null,
+              balance: null,
+              openTrades: [],
+            };
+          }
+
+          const [profitRes, balanceRes, statusRes] = await Promise.allSettled([
             freqtradeApi.profit(bot.id, { signal: token.signal, timeoutMs: 8_000 }),
             freqtradeApi.balance(bot.id, { signal: token.signal, timeoutMs: 8_000 }),
             freqtradeApi.status(bot.id, { signal: token.signal, timeoutMs: 8_000 }),
           ]);
 
-          const online = cfgRes.status === 'fulfilled' || balanceRes.status === 'fulfilled';
+          const online = cfg !== null || balanceRes.status === 'fulfilled';
           const firstErr =
-            cfgRes.status === 'rejected'
-              ? cfgRes.reason
-              : balanceRes.status === 'rejected'
-                ? balanceRes.reason
-                : null;
-          const error =
-            !online && firstErr
-              ? firstErr instanceof Error
-                ? firstErr.message
-                : String(firstErr)
-              : null;
+            cfgError ??
+            (balanceRes.status === 'rejected'
+              ? balanceRes.reason instanceof Error
+                ? balanceRes.reason.message
+                : String(balanceRes.reason)
+              : null);
 
           return {
             bot,
             online,
-            error,
-            config: cfgRes.status === 'fulfilled' ? cfgRes.value : null,
+            error: !online ? firstErr : null,
+            config: cfg,
             profit: profitRes.status === 'fulfilled' ? profitRes.value : null,
             balance: balanceRes.status === 'fulfilled' ? balanceRes.value : null,
             openTrades: statusRes.status === 'fulfilled' ? statusRes.value : [],
@@ -131,35 +145,105 @@ export function MultiBotDashboard() {
 
   const summary = useMemo(() => {
     let onlineCount = 0;
-    let totalBalance = 0;
-    let totalClosedPnl = 0;
     let totalOpenTrades = 0;
-    let hasOffline = false;
+    const balanceByUnit = new Map<string, number>();
+    const pnlByUnit = new Map<string, number>();
+    let totalFiatBalance = 0;
+    let totalFiatPnl = 0;
+    const fiatSymbols = new Set<string>();
+    let allHaveFiat = true;
+    let tradingBotCount = 0;
 
     for (const r of rows) {
-      if (r.online) {
-        onlineCount += 1;
-        totalBalance += r.balance?.total ?? 0;
-        totalClosedPnl += r.profit?.profit_closed_coin ?? 0;
-        totalOpenTrades += r.openTrades.length;
-      } else {
-        hasOffline = true;
+      if (!r.online) {
+        continue;
+      }
+      onlineCount += 1;
+      if (r.config?.runmode?.toLowerCase() === 'webserver') {
+        continue;
+      }
+      tradingBotCount += 1;
+      totalOpenTrades += r.openTrades.length;
+
+      const stake = r.balance?.stake || r.config?.stake_currency || '';
+      if (r.balance) {
+        balanceByUnit.set(stake, (balanceByUnit.get(stake) ?? 0) + r.balance.total);
+        if (r.balance.symbol) {
+          fiatSymbols.add(r.balance.symbol);
+          totalFiatBalance += r.balance.value ?? 0;
+        } else {
+          allHaveFiat = false;
+        }
+      }
+      if (r.profit) {
+        pnlByUnit.set(stake, (pnlByUnit.get(stake) ?? 0) + r.profit.profit_closed_coin);
+        if (r.balance?.symbol) {
+          totalFiatPnl += r.profit.profit_closed_fiat ?? 0;
+        }
       }
     }
-    return { onlineCount, totalBalance, totalClosedPnl, totalOpenTrades, hasOffline };
+
+    const useFiat =
+      tradingBotCount > 0 && allHaveFiat && fiatSymbols.size === 1 && balanceByUnit.size > 1;
+    const singleFiat = useFiat ? Array.from(fiatSymbols)[0] : null;
+    const mixedCurrencies = !useFiat && balanceByUnit.size > 1;
+
+    const formatUnitMap = (m: Map<string, number>, decimals: number) => {
+      if (m.size === 0) {
+        return '—';
+      }
+      return Array.from(m.entries())
+        .map(([unit, val]) => `${formatNullableNumber(val, decimals)}${unit ? ` ${unit}` : ''}`)
+        .join(' + ');
+    };
+
+    const balanceDisplay = singleFiat
+      ? `${formatNullableNumber(totalFiatBalance, 2)} ${singleFiat}`
+      : formatUnitMap(balanceByUnit, 2);
+
+    const pnlDisplay = singleFiat
+      ? `${formatNullableNumber(totalFiatPnl, 2)} ${singleFiat}`
+      : formatUnitMap(pnlByUnit, 4);
+
+    const singlePnlPositive = singleFiat
+      ? totalFiatPnl >= 0
+      : pnlByUnit.size === 1
+        ? Array.from(pnlByUnit.values())[0] >= 0
+        : undefined;
+
+    return {
+      onlineCount,
+      totalOpenTrades,
+      balanceDisplay,
+      pnlDisplay,
+      singlePnlPositive,
+      mixedCurrencies,
+      useFiat,
+    };
   }, [rows]);
 
   const compareChartOption = useMemo<echarts.EChartsOption | null>(() => {
-    const healthy = rows.filter((r) => r.online);
+    const healthy = rows.filter(
+      (r) => r.online && r.config?.runmode?.toLowerCase() !== 'webserver' && (r.balance || r.profit),
+    );
     if (healthy.length === 0) {
       return null;
     }
-    const names = healthy.map((r) => r.bot.name);
-    const balances = healthy.map((r) => Number((r.balance?.total ?? 0).toFixed(2)));
-    const pnls = healthy.map((r) => ({
-      value: Number((r.profit?.profit_closed_coin ?? 0).toFixed(4)),
-      itemStyle: { color: (r.profit?.profit_closed_coin ?? 0) >= 0 ? 'teal' : 'crimson' },
-    }));
+    const useFiat = summary.useFiat;
+    const names = healthy.map((r) => {
+      const stake = r.balance?.stake ?? r.config?.stake_currency ?? '';
+      return !useFiat && summary.mixedCurrencies && stake ? `${r.bot.name} (${stake})` : r.bot.name;
+    });
+    const balances = healthy.map((r) =>
+      Number((useFiat ? (r.balance?.value ?? 0) : (r.balance?.total ?? 0)).toFixed(2)),
+    );
+    const pnls = healthy.map((r) => {
+      const val = useFiat ? (r.profit?.profit_closed_fiat ?? 0) : (r.profit?.profit_closed_coin ?? 0);
+      return {
+        value: Number(val.toFixed(4)),
+        itemStyle: { color: val >= 0 ? 'teal' : 'crimson' },
+      };
+    });
 
     return {
       animation: false,
@@ -187,7 +271,7 @@ export function MultiBotDashboard() {
         },
       ],
     };
-  }, [rows, t]);
+  }, [rows, summary.mixedCurrencies, summary.useFiat, t]);
 
   return (
     <Stack gap="md">
@@ -203,12 +287,6 @@ export function MultiBotDashboard() {
           {tCommon('app.refresh')}
         </Button>
       </Group>
-
-      {summary.hasOffline ? (
-        <Alert color="yellow" variant="light" icon={<IconAlertTriangle size={16} />}>
-          <Text size="sm">{t('dashboard.partialFailureHint')}</Text>
-        </Alert>
-      ) : null}
 
       {showSkeleton && rows.length === 0 ? (
         <SimpleGrid cols={{ base: 1, sm: 2, lg: 4 }}>
@@ -232,7 +310,7 @@ export function MultiBotDashboard() {
               {t('dashboard.multiTotalBalance')}
             </Text>
             <Text size="xl" fw={700} mt={4} ff="monospace">
-              {formatNullableNumber(summary.totalBalance, 2)}
+              {summary.balanceDisplay}
             </Text>
           </Card>
           <Card withBorder radius="md" p="md">
@@ -244,9 +322,15 @@ export function MultiBotDashboard() {
               fw={700}
               mt={4}
               ff="monospace"
-              c={summary.totalClosedPnl >= 0 ? 'green' : 'red'}
+              c={
+                summary.singlePnlPositive === undefined
+                  ? undefined
+                  : summary.singlePnlPositive
+                    ? 'green'
+                    : 'red'
+              }
             >
-              {formatNullableNumber(summary.totalClosedPnl, 4)}
+              {summary.pnlDisplay}
             </Text>
           </Card>
           <Card withBorder radius="md" p="md">
@@ -262,27 +346,29 @@ export function MultiBotDashboard() {
 
       {compareChartOption ? (
         <Card withBorder radius="md" p="md">
-          <Title order={5} mb="xs">
-            {t('dashboard.multiCompareChart')}
-          </Title>
+          <Group justify="space-between" mb="xs" wrap="wrap">
+            <Title order={5}>{t('dashboard.multiCompareChart')}</Title>
+            {summary.mixedCurrencies ? (
+              <Badge size="xs" variant="outline" color="gray" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+                {t('dashboard.multiCurrencyNote')}
+              </Badge>
+            ) : null}
+          </Group>
           <EChartBox option={compareChartOption} height={260} />
         </Card>
       ) : null}
 
       <Card withBorder radius="md" p="md">
-        <Table.ScrollContainer minWidth={720}>
+        <Table.ScrollContainer minWidth={640}>
           <Table striped highlightOnHover verticalSpacing="xs">
             <Table.Thead>
               <Table.Tr>
-                <Table.Th>{t('dashboard.botName')}</Table.Th>
-                <Table.Th>{t('dashboard.status')}</Table.Th>
-                <Table.Th>{t('dashboard.runMode')}</Table.Th>
-                <Table.Th>{t('dashboard.strategy')}</Table.Th>
-                <Table.Th>{t('dashboard.totalBalance')}</Table.Th>
-                <Table.Th>{t('dashboard.closedPnl')}</Table.Th>
-                <Table.Th>{t('dashboard.winRate')}</Table.Th>
-                <Table.Th>{t('dashboard.openTrades')}</Table.Th>
-                <Table.Th>{t('trade.colActions')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.botName')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.status')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.strategy')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.totalBalance')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.closedPnl')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colActions')}</Table.Th>
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
@@ -291,57 +377,70 @@ export function MultiBotDashboard() {
                   ? safeRatio(r.profit.winning_trades, r.profit.closed_trade_count)
                   : null;
                 const stake = r.balance?.stake ?? r.config?.stake_currency ?? '';
+                const isWebserver = r.config?.runmode?.toLowerCase() === 'webserver';
                 return (
                   <Table.Tr key={r.bot.id}>
                     <Table.Td>
-                      <Stack gap={0}>
+                      <Tooltip label={r.bot.baseUrl || 'same-origin'}>
                         <Text size="sm" fw={600}>
                           {r.bot.name}
                         </Text>
-                        <Text size="xs" c="dimmed">
-                          {r.bot.baseUrl || 'same-origin'}
-                        </Text>
-                      </Stack>
+                      </Tooltip>
                     </Table.Td>
                     <Table.Td>
-                      <Badge size="sm" color={r.online ? 'green' : 'red'} variant="light">
-                        {r.online ? t('dashboard.online') : t('dashboard.offline')}
-                      </Badge>
-                    </Table.Td>
-                    <Table.Td>
-                      <Badge size="xs" variant="outline">
-                        {r.config?.runmode ?? '—'}
-                      </Badge>
+                      <Group gap={4} wrap="nowrap">
+                        <Badge
+                          size="sm"
+                          color={r.online ? 'green' : 'red'}
+                          variant="light"
+                          style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                        >
+                          {r.online ? t('dashboard.online') : t('dashboard.offline')}
+                        </Badge>
+                        {r.config?.runmode ? (
+                          <Badge
+                            size="xs"
+                            variant="outline"
+                            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                          >
+                            {r.config.runmode}
+                          </Badge>
+                        ) : null}
+                      </Group>
                     </Table.Td>
                     <Table.Td>{r.config?.strategy ?? '—'}</Table.Td>
                     <Table.Td ff="monospace">
-                      {r.balance
-                        ? formatNullableNumber(r.balance.total, 2, stake ? ` ${stake}` : '')
-                        : '—'}
+                      {isWebserver
+                        ? '—'
+                        : r.balance
+                          ? formatNullableNumber(r.balance.total, 2, stake ? ` ${stake}` : '')
+                          : '—'}
                     </Table.Td>
                     <Table.Td ff="monospace">
-                      {r.profit ? (
-                        <Text
-                          size="sm"
-                          c={r.profit.profit_closed_coin >= 0 ? 'green' : 'red'}
+                      {isWebserver ? (
+                        '—'
+                      ) : r.profit ? (
+                        <Tooltip
+                          label={`${t('dashboard.winRate')}: ${formatNullablePercent(winrate, { isRatio: true, decimals: 1 })} · ${t('dashboard.openTrades')}: ${r.openTrades.length}`}
                         >
-                          {formatNullableNumber(
-                            r.profit.profit_closed_coin,
-                            4,
-                            stake ? ` ${stake}` : '',
-                          )}{' '}
-                          ({formatNullablePercent(r.profit.profit_closed_percent)})
-                        </Text>
+                          <Text
+                            size="sm"
+                            c={r.profit.profit_closed_coin >= 0 ? 'green' : 'red'}
+                          >
+                            {formatNullableNumber(
+                              r.profit.profit_closed_coin,
+                              4,
+                              stake ? ` ${stake}` : '',
+                            )}{' '}
+                            ({formatNullablePercent(r.profit.profit_closed_percent)})
+                          </Text>
+                        </Tooltip>
                       ) : (
                         <Text size="xs" c="dimmed">
                           {r.error ?? '—'}
                         </Text>
                       )}
                     </Table.Td>
-                    <Table.Td ff="monospace">
-                      {formatNullablePercent(winrate, { isRatio: true, decimals: 1 })}
-                    </Table.Td>
-                    <Table.Td ff="monospace">{r.online ? r.openTrades.length : '—'}</Table.Td>
                     <Table.Td>
                       <Button
                         size="xs"
@@ -349,7 +448,7 @@ export function MultiBotDashboard() {
                         rightSection={<IconArrowUpRight size={13} />}
                         onClick={() => {
                           selectBot(r.bot.id);
-                          navigate('/trade');
+                          navigate(isWebserver ? '/backtest' : '/trade');
                         }}
                       >
                         {t('dashboard.switchAndTrade')}

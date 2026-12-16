@@ -27,10 +27,12 @@ import {
   IconTrash,
 } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
+import { normalizeBaseUrl } from '@/core/api/authCoordinator';
 import { freqtradeApi } from '@/core/api/freqtradeApi';
 import type { BotAuthMode, BotProfile } from '@/core/api/types';
 import { formatNullableMs } from '@/core/state/selectors';
 import { useHitstop } from '@/core/timing/useHitstop';
+import { botWsManager } from '@/core/ws/BotWsManager';
 import { isBotAuthenticated, useBotStore } from '@/store/botStore';
 
 interface ProbeSnapshot {
@@ -227,10 +229,20 @@ export function BotManagerTab() {
       autoConnectWs: true,
     },
     validate: {
+      baseUrl: (val) => {
+        const trimmed = val.trim();
+        if (!trimmed) {
+          return null;
+        }
+        return /^https?:\/\/.+/.test(trimmed) ? null : t('settings.bots.validationBaseUrl');
+      },
       username: (val) => (val.trim().length > 0 ? null : t('settings.bots.validationUsername')),
-      password: (val) => {
+      password: (val, values) => {
         if (!editingBot && val.length === 0) {
           return t('settings.bots.validationPassword');
+        }
+        if (editingBot && values.authMode !== editingBot.authMode && val.length === 0) {
+          return t('settings.bots.validationPasswordAuthSwitch');
         }
         return null;
       },
@@ -332,15 +344,32 @@ export function BotManagerTab() {
     setSubmitError(null);
     try {
       if (editingBot && values.password.length === 0) {
+        const nextBaseUrl = normalizeBaseUrl(values.baseUrl);
+        const nextWsToken = values.wsToken.trim() || undefined;
+        const connChanged =
+          nextBaseUrl !== editingBot.baseUrl ||
+          nextWsToken !== editingBot.wsToken ||
+          values.autoConnectWs !== editingBot.autoConnectWs;
+
         addOrUpdateBot({
           ...editingBot,
           name: values.name.trim() || editingBot.name,
-          baseUrl: values.baseUrl,
+          baseUrl: nextBaseUrl,
           username: values.username.trim(),
           authMode: values.authMode,
-          wsToken: values.wsToken.trim() || undefined,
+          wsToken: nextWsToken,
           autoConnectWs: values.autoConnectWs,
         });
+        if (!values.autoConnectWs) {
+          botWsManager.disconnect(editingBot.id, 'disabled');
+        } else if (connChanged) {
+          botWsManager.disconnect(editingBot.id);
+          if (editingBot.id === activeBotId) {
+            void useBotStore.getState().bootstrapBot(editingBot.id);
+          } else {
+            botWsManager.connect(editingBot.id);
+          }
+        }
         void probeBot(editingBot.id);
       } else {
         const saved = await loginBot({
@@ -367,12 +396,7 @@ export function BotManagerTab() {
     <Stack gap="md">
       <Card withBorder radius="md" p="md">
         <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-          <Stack gap={2}>
-            <Title order={5}>{t('settings.bots.sectionTitle')}</Title>
-            <Text size="xs" c="dimmed">
-              {t('settings.bots.sectionDesc')}
-            </Text>
-          </Stack>
+          <Title order={5}>{t('settings.bots.sectionTitle')}</Title>
           <Group gap="xs">
             <Button
               size="xs"

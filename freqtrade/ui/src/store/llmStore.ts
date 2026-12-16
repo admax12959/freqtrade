@@ -30,6 +30,7 @@ export interface LlmStoreState {
   setPrompts: (botId: string, prompts: PromptVersionOut[]) => void;
   setProviderActiveLocal: (botId: string, providerId: string, active: boolean) => void;
   setPromptActiveLocal: (botId: string, promptId: string, active: boolean) => void;
+  clearBotLlmState: (botId: string) => void;
 }
 
 export const useLlmStore = create<LlmStoreState>()((set) => ({
@@ -177,4 +178,29 @@ export const useLlmStore = create<LlmStoreState>()((set) => ({
         },
       };
     }),
+
+  clearBotLlmState: (botId) => {
+    for (const prefix of [
+      'llm-status',
+      'llm-providers',
+      'llm-prompts',
+      'llm-logs',
+      'llm-log-detail',
+      'llm-prompt-diff',
+      'llm-preview-traces',
+      'llm-eval-live',
+      'llm-eval-runs',
+      'llm-eval-samples',
+    ]) {
+      resourceCoordinator.abort(`${prefix}:${botId}`);
+    }
+    set((state) => {
+      if (!(botId in state.byBot)) {
+        return state;
+      }
+      const next = { ...state.byBot };
+      delete next[botId];
+      return { byBot: next };
+    });
+  },
 }));

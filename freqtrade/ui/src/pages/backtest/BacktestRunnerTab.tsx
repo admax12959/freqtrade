@@ -6,12 +6,12 @@ import {
   Badge,
   Button,
   Divider,
+  Drawer,
   Group,
   NumberInput,
   Pagination,
   Paper,
   Progress,
-  ScrollArea,
   Select,
   SimpleGrid,
   Skeleton,
@@ -50,7 +50,9 @@ import { BacktestEquityAndDistCharts, MarketAndWalletCharts } from './BacktestCh
 import {
   buildTimerangeFromDateStrings,
   formatDurationMinutes,
+  isDateRangeValid,
   parseBacktestStrategyResult,
+  type ParsedBacktestTrade,
   type ParsedStrategyResult,
 } from './types';
 import type { BacktestMarketChange, WalletHistoryResponse } from '@/core/api/types';
@@ -135,13 +137,18 @@ export function BacktestRunnerTab({
   const [marketChange, setMarketChange] = useState<BacktestMarketChange | null>(null);
   const [walletHistory, setWalletHistory] = useState<WalletHistoryResponse | null>(null);
 
-  // Trades filter & pagination
+  // Trades filter & pagination & detail drawer
   const [tradeFilter, setTradeFilter] = useState('');
   const [tradesPage, setTradesPage] = useState(1);
+  const [selectedTrade, setSelectedTrade] = useState<ParsedBacktestTrade | null>(null);
 
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
   const wasRunningRef = useRef(false);
+  const pollFailCountRef = useRef(0);
+  const touchedTimeframeRef = useRef(false);
+  const touchedStakeRef = useRef(false);
+  const touchedMaxTradesRef = useRef(false);
 
   const showDetailSkeleton = useDelayedBusy(loadingDetail);
 
@@ -151,6 +158,35 @@ export function BacktestRunnerTab({
       setStrategy(strategies[0]);
     }
   }, [strategies, strategy]);
+
+  // Sync async showConfig defaults while untouched
+  useEffect(() => {
+    if (!touchedTimeframeRef.current && !timeframe && defaultTimeframe) {
+      setTimeframe(defaultTimeframe);
+    }
+  }, [defaultTimeframe, timeframe]);
+
+  useEffect(() => {
+    if (
+      !touchedStakeRef.current &&
+      stakeAmount === '' &&
+      defaultStakeAmount !== undefined &&
+      defaultStakeAmount !== null
+    ) {
+      setStakeAmount(String(defaultStakeAmount));
+    }
+  }, [defaultStakeAmount, stakeAmount]);
+
+  useEffect(() => {
+    if (
+      !touchedMaxTradesRef.current &&
+      maxOpenTrades === '' &&
+      defaultMaxOpenTrades !== undefined &&
+      defaultMaxOpenTrades !== null
+    ) {
+      setMaxOpenTrades(defaultMaxOpenTrades);
+    }
+  }, [defaultMaxOpenTrades, maxOpenTrades]);
 
   // Sync date picker string | null changes directly into timerange text
   const handleStartDateChange = (val: string | null) => {
@@ -231,10 +267,11 @@ export function BacktestRunnerTab({
       if (controller.signal.aborted) {
         return;
       }
+      pollFailCountRef.current = 0;
       setBtState(res);
       setPollError(null);
 
-      if (res.running) {
+      if (res.running || res.status === 'stopping') {
         wasRunningRef.current = true;
         pollTimerRef.current = setTimeout(() => {
           void pollStatus();
@@ -247,7 +284,21 @@ export function BacktestRunnerTab({
       if (controller.signal.aborted) {
         return;
       }
-      setPollError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setPollError(msg);
+      if (wasRunningRef.current && pollFailCountRef.current < 3) {
+        pollFailCountRef.current += 1;
+        pollTimerRef.current = setTimeout(() => {
+          void pollStatus();
+        }, 1500);
+      } else {
+        wasRunningRef.current = false;
+        setBtState((prev) =>
+          prev && (prev.running || prev.status === 'stopping')
+            ? { ...prev, running: false, status: 'error', status_msg: msg }
+            : prev,
+        );
+      }
     }
   }, [botId, canRunWebserver, onBacktestCompleted, stopPolling]);
 
@@ -301,9 +352,12 @@ export function BacktestRunnerTab({
     }
     const overrides: StrategyParameterInput[] = [];
     for (const p of strategyDetail.params) {
+      if (!p.load) {
+        continue;
+      }
       const key = `${p.space}:${p.name}`;
       const val = paramValues[key];
-      if (val === undefined || val === p.value) {
+      if (val === undefined || val === '' || val === p.value) {
         continue;
       }
       if (
@@ -312,12 +366,12 @@ export function BacktestRunnerTab({
         p.param_type === 'DecimalParameter'
       ) {
         const num = Number(val);
-        if (Number.isFinite(num)) {
+        if (Number.isFinite(num) && num !== p.value) {
           overrides.push({
             name: p.name,
             space: p.space,
             param_type: p.param_type,
-            value: num,
+            value: p.param_type === 'IntParameter' ? Math.trunc(num) : num,
           });
         }
       } else if (p.param_type === 'BooleanParameter') {
@@ -343,8 +397,17 @@ export function BacktestRunnerTab({
     if (!canRunWebserver || !strategy) {
       return;
     }
+    if (!isDateRangeValid(startDate, endDate)) {
+      notifications.show({
+        color: 'red',
+        title: t('common.errorTitle'),
+        message: t('common.invalidDateRange'),
+      });
+      return;
+    }
     setSubmitting(true);
     setPollError(null);
+    pollFailCountRef.current = 0;
     try {
       const stakeTrimmed = stakeAmount.trim();
       const stakeParsed =
@@ -405,14 +468,21 @@ export function BacktestRunnerTab({
     if (!canRunWebserver) {
       return;
     }
+    stopPolling();
     try {
       const res = await freqtradeApi.abortBacktest(botId);
       setBtState(res);
+      wasRunningRef.current = res.status === 'stopping' || res.running;
       notifications.show({
         color: 'yellow',
         title: t('runner.abortBacktest'),
         message: t('runner.backtestAborted'),
       });
+      if (res.status === 'stopping' || res.running) {
+        pollTimerRef.current = setTimeout(() => {
+          void pollStatus();
+        }, 800);
+      }
     } catch (err) {
       notifications.show({
         color: 'red',
@@ -457,7 +527,8 @@ export function BacktestRunnerTab({
 
   const renderParamInput = (p: StrategyParameter) => {
     const key = `${p.space}:${p.name}`;
-    const current = paramValues[key] ?? p.value;
+    const current = paramValues[key] !== undefined ? paramValues[key] : p.value;
+    const paramDisabled = !p.load || !canRunWebserver || isRunning;
 
     if (p.param_type === 'BooleanParameter') {
       return (
@@ -467,12 +538,30 @@ export function BacktestRunnerTab({
               <Text size="xs" fw={600}>
                 {p.name}
               </Text>
-              <Badge size="xs" variant="light" color="gray">
-                {p.space}
-              </Badge>
+              <Group gap={4}>
+                <Badge
+                  size="xs"
+                  variant="light"
+                  color="gray"
+                  style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                >
+                  {p.space}
+                </Badge>
+                {!p.load ? (
+                  <Badge
+                    size="xs"
+                    variant="outline"
+                    color="yellow"
+                    style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  >
+                    {t('runner.paramReadOnly')}
+                  </Badge>
+                ) : null}
+              </Group>
             </Stack>
             <Switch
               checked={Boolean(current)}
+              disabled={paramDisabled}
               onChange={(e) => {
                 const checked = e.currentTarget.checked;
                 setParamValues((prev) => ({ ...prev, [key]: checked }));
@@ -493,8 +582,10 @@ export function BacktestRunnerTab({
           key={key}
           size="xs"
           label={`${p.name} (${p.space})`}
+          description={!p.load ? t('runner.paramReadOnly') : undefined}
           data={opts}
           value={current !== undefined ? JSON.stringify(current) : null}
+          disabled={paramDisabled}
           onChange={(v) => {
             if (v === null) {
               return;
@@ -527,16 +618,21 @@ export function BacktestRunnerTab({
         key={key}
         size="xs"
         label={`${p.name} (${p.space})`}
-        description={t('runner.paramRange', { low: p.low, high: p.high })}
-        value={typeof current === 'number' ? current : Number(current ?? p.value)}
+        description={
+          !p.load
+            ? t('runner.paramReadOnly')
+            : t('runner.paramRange', { low: p.low, high: p.high })
+        }
+        value={typeof current === 'number' || typeof current === 'string' ? current : ''}
         min={p.low}
         max={p.high}
         step={step}
         decimalScale={decimals}
+        disabled={paramDisabled}
         onChange={(val) =>
           setParamValues((prev) => ({
             ...prev,
-            [key]: typeof val === 'number' ? val : p.value,
+            [key]: val,
           }))
         }
       />
@@ -570,7 +666,9 @@ export function BacktestRunnerTab({
     setTradesPage(1);
   }, [tradeFilter, parsedResult?.strategyName, parsedResult?.totalTrades]);
 
-  const isRunning = Boolean(btState?.running);
+  const isStopping = btState?.status === 'stopping';
+  const isRunning = Boolean(btState?.running) || isStopping;
+  const dateRangeInvalid = !isDateRangeValid(startDate, endDate);
   const hasTrades = (parsedResult?.totalTrades ?? 0) > 0;
   const winRateRatio = parsedResult
     ? safeRatio(parsedResult.wins, parsedResult.totalTrades)
@@ -597,7 +695,12 @@ export function BacktestRunnerTab({
               <Text fw={600} size="sm">
                 {t('runner.tier1Title')}
               </Text>
-              <Badge size="sm" variant="light" color="gray">
+              <Badge
+                size="sm"
+                variant="light"
+                color="gray"
+                style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+              >
                 {t('page.availablePairsBadge', { count: availablePairs.length })}
               </Badge>
             </Group>
@@ -607,7 +710,7 @@ export function BacktestRunnerTab({
                 leftSection={<IconPlayerPlay size={15} />}
                 onClick={handleStart}
                 loading={submitting}
-                disabled={!canRunWebserver || !strategy || isRunning}
+                disabled={!canRunWebserver || !strategy || isRunning || dateRangeInvalid}
               >
                 {t('runner.startBacktest')}
               </Button>
@@ -618,6 +721,7 @@ export function BacktestRunnerTab({
                   variant="light"
                   leftSection={<IconPlayerStop size={15} />}
                   onClick={handleAbort}
+                  disabled={isStopping}
                 >
                   {t('runner.abortBacktest')}
                 </Button>
@@ -651,7 +755,10 @@ export function BacktestRunnerTab({
               placeholder={t('common.timeframePlaceholder')}
               data={COMMON_TIMEFRAMES}
               value={timeframe}
-              onChange={setTimeframe}
+              onChange={(v) => {
+                touchedTimeframeRef.current = true;
+                setTimeframe(v);
+              }}
               searchable
               clearable
               disabled={!canRunWebserver || isRunning}
@@ -681,6 +788,7 @@ export function BacktestRunnerTab({
               valueFormat="YYYY-MM-DD"
               value={endDate}
               onChange={handleEndDateChange}
+              error={dateRangeInvalid ? t('common.invalidDateRange') : undefined}
               clearable
               disabled={!canRunWebserver || isRunning}
             />
@@ -689,14 +797,20 @@ export function BacktestRunnerTab({
               label={t('runner.stakeAmount')}
               placeholder={t('runner.stakeAmountPlaceholder')}
               value={stakeAmount}
-              onChange={(e) => setStakeAmount(e.currentTarget.value)}
+              onChange={(e) => {
+                touchedStakeRef.current = true;
+                setStakeAmount(e.currentTarget.value);
+              }}
               disabled={!canRunWebserver || isRunning}
             />
 
             <NumberInput
               label={t('runner.maxOpenTrades')}
               value={maxOpenTrades}
-              onChange={setMaxOpenTrades}
+              onChange={(v) => {
+                touchedMaxTradesRef.current = true;
+                setMaxOpenTrades(v);
+              }}
               min={-1}
               allowDecimal={false}
               disabled={!canRunWebserver || isRunning}
@@ -720,7 +834,11 @@ export function BacktestRunnerTab({
                   <Text size="sm" fw={500}>
                     {t('runner.tier2Title')}
                   </Text>
-                  <Badge size="xs" variant="light">
+                  <Badge
+                    size="xs"
+                    variant="light"
+                    style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  >
                     {strategyDetail?.params?.length ?? 0} params
                   </Badge>
                 </Group>
@@ -877,7 +995,7 @@ export function BacktestRunnerTab({
         </Alert>
       ) : null}
 
-      {btState && (btState.running || btState.status === 'error') ? (
+      {btState && (btState.running || isStopping || btState.status === 'error') ? (
         <Paper withBorder p="md" radius="md">
           <Stack gap="xs">
             <Group justify="space-between" wrap="wrap">
@@ -885,11 +1003,19 @@ export function BacktestRunnerTab({
                 <Text fw={600} size="sm">
                   {t('runner.progressTitle')}
                 </Text>
-                <Badge color={btState.running ? 'blue' : 'red'} variant="light">
+                <Badge
+                  color={btState.running ? 'blue' : isStopping ? 'yellow' : 'red'}
+                  variant="light"
+                  style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                >
                   {btState.status}
                 </Badge>
                 {btState.step ? (
-                  <Badge variant="outline" color="gray">
+                  <Badge
+                    variant="outline"
+                    color="gray"
+                    style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  >
                     {t('runner.stepLabel')}: {btState.step}
                   </Badge>
                 ) : null}
@@ -1085,25 +1211,23 @@ export function BacktestRunnerTab({
               <Text fw={600} size="sm">
                 {t('runner.sectionExitReasons')}
               </Text>
-              <ScrollArea>
+              <Table.ScrollContainer minWidth={640}>
                 <Table striped highlightOnHover withTableBorder>
                   <Table.Thead>
                     <Table.Tr>
-                      <Table.Th>{t('runner.colExitReason')}</Table.Th>
-                      <Table.Th>{t('runner.colTrades')}</Table.Th>
-                      <Table.Th>{t('runner.colWins')}</Table.Th>
-                      <Table.Th>{t('runner.colDraws')}</Table.Th>
-                      <Table.Th>{t('runner.colLosses')}</Table.Th>
-                      <Table.Th>{t('runner.colWinRate')}</Table.Th>
-                      <Table.Th>{t('runner.colAvgProfit')}</Table.Th>
-                      <Table.Th>{t('runner.colTotProfitAbs')}</Table.Th>
-                      <Table.Th>{t('runner.colAvgDuration')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colExitReason')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colTrades')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colWdl')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colWinRate')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colAvgProfit')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colTotProfitAbs')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colAvgDuration')}</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
                     {parsedResult.exitReasonSummary.length === 0 ? (
                       <Table.Tr>
-                        <Table.Td colSpan={9}>
+                        <Table.Td colSpan={7}>
                           <Text size="xs" c="dimmed" ta="center">
                             {tc('app.noData')}
                           </Text>
@@ -1114,9 +1238,7 @@ export function BacktestRunnerTab({
                         <Table.Tr key={row.key}>
                           <Table.Td fw={500}>{row.key}</Table.Td>
                           <Table.Td>{row.trades}</Table.Td>
-                          <Table.Td>{row.wins}</Table.Td>
-                          <Table.Td>{row.draws}</Table.Td>
-                          <Table.Td>{row.losses}</Table.Td>
+                          <Table.Td>{`${row.wins} / ${row.draws} / ${row.losses}`}</Table.Td>
                           <Table.Td>
                             {formatNullablePercent(safeRatio(row.wins, row.trades), {
                               isRatio: true,
@@ -1137,7 +1259,7 @@ export function BacktestRunnerTab({
                     )}
                   </Table.Tbody>
                 </Table>
-              </ScrollArea>
+              </Table.ScrollContainer>
             </Stack>
           </Paper>
 
@@ -1148,17 +1270,17 @@ export function BacktestRunnerTab({
                 <Text fw={600} size="sm">
                   {t('runner.sectionPairMetrics')}
                 </Text>
-                <ScrollArea>
+                <Table.ScrollContainer minWidth={640}>
                   <Table striped highlightOnHover withTableBorder>
                     <Table.Thead>
                       <Table.Tr>
-                        <Table.Th>{t('runner.colPair')}</Table.Th>
-                        <Table.Th>{t('runner.colTrades')}</Table.Th>
-                        <Table.Th>{t('runner.colWinRate')}</Table.Th>
-                        <Table.Th>{t('runner.colAvgProfit')}</Table.Th>
-                        <Table.Th>{t('runner.colTotProfitAbs')}</Table.Th>
-                        <Table.Th>{t('runner.colTotProfitPct')}</Table.Th>
-                        <Table.Th>{t('runner.colAvgDuration')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colPair')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colTrades')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colWinRate')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colAvgProfit')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colTotProfitAbs')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colTotProfitPct')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colAvgDuration')}</Table.Th>
                       </Table.Tr>
                     </Table.Thead>
                     <Table.Tbody>
@@ -1188,12 +1310,12 @@ export function BacktestRunnerTab({
                       ))}
                     </Table.Tbody>
                   </Table>
-                </ScrollArea>
+                </Table.ScrollContainer>
               </Stack>
             </Paper>
           ) : null}
 
-          {/* Trades Table */}
+          {/* Trades Table (6 crisp columns + Drawer disclosure) */}
           <Paper withBorder p="md" radius="md">
             <Stack gap="sm">
               <Group justify="space-between" wrap="wrap">
@@ -1218,28 +1340,22 @@ export function BacktestRunnerTab({
                 </Group>
               </Group>
 
-              <ScrollArea>
+              <Table.ScrollContainer minWidth={660}>
                 <Table striped highlightOnHover withTableBorder>
                   <Table.Thead>
                     <Table.Tr>
-                      <Table.Th>{t('runner.colPair')}</Table.Th>
-                      <Table.Th>{t('runner.colSide')}</Table.Th>
-                      <Table.Th>{t('runner.colOpenDate')}</Table.Th>
-                      <Table.Th>{t('runner.colCloseDate')}</Table.Th>
-                      <Table.Th>{t('runner.colOpenRate')}</Table.Th>
-                      <Table.Th>{t('runner.colCloseRate')}</Table.Th>
-                      <Table.Th>{t('runner.colStake')}</Table.Th>
-                      <Table.Th>{t('runner.colProfitPct')}</Table.Th>
-                      <Table.Th>{t('runner.colProfitAbs')}</Table.Th>
-                      <Table.Th>{t('runner.colDuration')}</Table.Th>
-                      <Table.Th>{t('runner.colEnterTag')}</Table.Th>
-                      <Table.Th>{t('runner.colExitReason')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colPair')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colSide')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colCloseDate')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colProfit')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colDuration')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('runner.colExitReason')}</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
                     {pagedTrades.length === 0 ? (
                       <Table.Tr>
-                        <Table.Td colSpan={12}>
+                        <Table.Td colSpan={6}>
                           <Text size="xs" c="dimmed" ta="center">
                             {tc('app.noData')}
                           </Text>
@@ -1247,51 +1363,50 @@ export function BacktestRunnerTab({
                       </Table.Tr>
                     ) : (
                       pagedTrades.map((tr, idx) => (
-                        <Table.Tr key={`${tr.pair}-${tr.open_date}-${idx}`}>
+                        <Table.Tr
+                          key={`${tr.pair}-${tr.open_date}-${idx}`}
+                          onClick={() => setSelectedTrade(tr)}
+                          style={{ cursor: 'pointer' }}
+                        >
                           <Table.Td fw={500}>{tr.pair}</Table.Td>
                           <Table.Td>
                             <Badge
                               size="xs"
                               variant="light"
                               color={tr.is_short ? 'orange' : 'teal'}
+                              style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
                             >
                               {tr.is_short ? t('runner.sideShort') : t('runner.sideLong')}
                             </Badge>
                           </Table.Td>
-                          <Table.Td>{tr.open_date}</Table.Td>
-                          <Table.Td>{tr.close_date}</Table.Td>
-                          <Table.Td>{formatNullableNumber(tr.open_rate, 6)}</Table.Td>
-                          <Table.Td>{formatNullableNumber(tr.close_rate, 6)}</Table.Td>
-                          <Table.Td>
-                            {formatNullableNumber(
-                              tr.stake_amount,
-                              parsedResult.stakeCurrencyDecimals,
-                            )}
+                          <Table.Td fz="xs" ff="monospace">
+                            {tr.close_date}
                           </Table.Td>
                           <Table.Td>
-                            <Text
-                              size="xs"
-                              fw={600}
-                              c={tr.profit_ratio >= 0 ? 'teal' : 'red'}
-                            >
-                              {formatNullablePercent(tr.profit_ratio, { isRatio: true })}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text
-                              size="xs"
-                              c={tr.profit_abs >= 0 ? 'teal' : 'red'}
-                            >
-                              {formatNullableNumber(
-                                tr.profit_abs,
-                                parsedResult.stakeCurrencyDecimals,
-                              )}
-                            </Text>
+                            <Group gap={6} wrap="nowrap">
+                              <Text
+                                size="xs"
+                                fw={600}
+                                c={tr.profit_ratio >= 0 ? 'teal' : 'red'}
+                              >
+                                {formatNullablePercent(tr.profit_ratio, { isRatio: true })}
+                              </Text>
+                              <Text size="xs" c="dimmed">
+                                ({formatNullableNumber(
+                                  tr.profit_abs,
+                                  parsedResult.stakeCurrencyDecimals,
+                                )})
+                              </Text>
+                            </Group>
                           </Table.Td>
                           <Table.Td>{formatDurationMinutes(tr.trade_duration)}</Table.Td>
-                          <Table.Td>{tr.enter_tag || '—'}</Table.Td>
                           <Table.Td>
-                            <Badge size="xs" variant="outline" color="gray">
+                            <Badge
+                              size="xs"
+                              variant="outline"
+                              color="gray"
+                              style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                            >
                               {tr.exit_reason}
                             </Badge>
                           </Table.Td>
@@ -1300,7 +1415,7 @@ export function BacktestRunnerTab({
                     )}
                   </Table.Tbody>
                 </Table>
-              </ScrollArea>
+              </Table.ScrollContainer>
 
               {totalTradePages > 1 ? (
                 <Group justify="flex-end">
@@ -1314,6 +1429,121 @@ export function BacktestRunnerTab({
               ) : null}
             </Stack>
           </Paper>
+
+          <Drawer
+            opened={selectedTrade !== null}
+            onClose={() => setSelectedTrade(null)}
+            position="right"
+            size="md"
+            title={
+              selectedTrade
+                ? `${t('runner.tradeDetailTitle')} — ${selectedTrade.pair}`
+                : t('runner.tradeDetailTitle')
+            }
+          >
+            {selectedTrade ? (
+              <Stack gap="sm">
+                <Group gap="xs">
+                  <Badge
+                    variant="light"
+                    color={selectedTrade.is_short ? 'orange' : 'teal'}
+                    style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  >
+                    {selectedTrade.is_short ? t('runner.sideShort') : t('runner.sideLong')}
+                  </Badge>
+                  <Badge
+                    variant="outline"
+                    color="gray"
+                    style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  >
+                    {selectedTrade.exit_reason}
+                  </Badge>
+                  {selectedTrade.enter_tag ? (
+                    <Badge
+                      variant="light"
+                      color="blue"
+                      style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                    >
+                      {selectedTrade.enter_tag}
+                    </Badge>
+                  ) : null}
+                </Group>
+
+                <SimpleGrid cols={2} spacing="xs">
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colProfitPct')}</Text>
+                    <Text fw={700} c={selectedTrade.profit_ratio >= 0 ? 'teal' : 'red'}>
+                      {formatNullablePercent(selectedTrade.profit_ratio, { isRatio: true })}
+                    </Text>
+                  </Paper>
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colProfitAbs')}</Text>
+                    <Text fw={700} c={selectedTrade.profit_abs >= 0 ? 'teal' : 'red'}>
+                      {formatNullableNumber(
+                        selectedTrade.profit_abs,
+                        parsedResult.stakeCurrencyDecimals,
+                        parsedResult.stakeCurrency ? ` ${parsedResult.stakeCurrency}` : '',
+                      )}
+                    </Text>
+                  </Paper>
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colOpenDate')}</Text>
+                    <Text size="xs" ff="monospace">{selectedTrade.open_date}</Text>
+                  </Paper>
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colCloseDate')}</Text>
+                    <Text size="xs" ff="monospace">{selectedTrade.close_date}</Text>
+                  </Paper>
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colOpenRate')}</Text>
+                    <Text size="sm" ff="monospace">{formatNullableNumber(selectedTrade.open_rate, 6)}</Text>
+                  </Paper>
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colCloseRate')}</Text>
+                    <Text size="sm" ff="monospace">{formatNullableNumber(selectedTrade.close_rate, 6)}</Text>
+                  </Paper>
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colStake')}</Text>
+                    <Text size="sm">
+                      {formatNullableNumber(
+                        selectedTrade.stake_amount,
+                        parsedResult.stakeCurrencyDecimals,
+                        parsedResult.stakeCurrency ? ` ${parsedResult.stakeCurrency}` : '',
+                      )}
+                    </Text>
+                  </Paper>
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colAmount')}</Text>
+                    <Text size="sm" ff="monospace">{formatNullableNumber(selectedTrade.amount, 6)}</Text>
+                  </Paper>
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colDuration')}</Text>
+                    <Text size="sm">{formatDurationMinutes(selectedTrade.trade_duration)}</Text>
+                  </Paper>
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colLeverage')}</Text>
+                    <Text size="sm">{selectedTrade.leverage ?? 1}x</Text>
+                  </Paper>
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colOpenFee')}</Text>
+                    <Text size="xs" ff="monospace">
+                      {selectedTrade.fee_open !== undefined
+                        ? formatNullablePercent(selectedTrade.fee_open, { isRatio: true, decimals: 3 })
+                        : '—'}
+                    </Text>
+                  </Paper>
+                  <Paper withBorder p="xs" radius="sm">
+                    <Text size="xs" c="dimmed">{t('runner.colCloseFee')}</Text>
+                    <Text size="xs" ff="monospace">
+                      {selectedTrade.fee_close !== undefined
+                        ? formatNullablePercent(selectedTrade.fee_close, { isRatio: true, decimals: 3 })
+                        : '—'}
+                    </Text>
+                  </Paper>
+                </SimpleGrid>
+              </Stack>
+            ) : null}
+          </Drawer>
         </Stack>
       ) : null}
     </Stack>

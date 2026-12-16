@@ -5,6 +5,7 @@ import * as echarts from 'echarts';
 export interface EChartBoxProps {
   option: echarts.EChartsOption;
   height?: number | string;
+  resetZoomKey?: string;
   onAxisHoverIndex?: (dataIndex: number | null) => void;
   onMouseLeave?: () => void;
 }
@@ -16,11 +17,14 @@ export interface EChartBoxProps {
 export function EChartBox({
   option,
   height = 360,
+  resetZoomKey,
   onAxisHoverIndex,
   onMouseLeave,
 }: EChartBoxProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const prevZoomKeyRef = useRef<string | undefined>(undefined);
+  const hasRenderedRef = useRef(false);
   const colorScheme = useComputedColorScheme('dark', { getInitialValueInEffect: true });
   const hoverCbRef = useRef(onAxisHoverIndex);
   hoverCbRef.current = onAxisHoverIndex;
@@ -73,12 +77,35 @@ export function EChartBox({
     if (!instance) {
       return;
     }
+
+    const shouldPreserveZoom =
+      hasRenderedRef.current && prevZoomKeyRef.current === resetZoomKey;
+    let nextDataZoom = option.dataZoom;
+    if (shouldPreserveZoom && Array.isArray(option.dataZoom)) {
+      const currentZoom = instance.getOption()?.dataZoom as
+        | Array<{ start?: number; end?: number }>
+        | undefined;
+      const savedStart = currentZoom?.[0]?.start;
+      const savedEnd = currentZoom?.[0]?.end;
+      if (typeof savedStart === 'number' && typeof savedEnd === 'number') {
+        nextDataZoom = option.dataZoom.map((dz) => ({
+          ...dz,
+          start: savedStart,
+          end: savedEnd,
+        }));
+      }
+    }
+
+    prevZoomKeyRef.current = resetZoomKey;
+    hasRenderedRef.current = true;
+
     const themedOption: echarts.EChartsOption = {
       backgroundColor: 'transparent',
       ...option,
+      ...(nextDataZoom !== undefined ? { dataZoom: nextDataZoom } : {}),
     };
     instance.setOption(themedOption, { notMerge: true, lazyUpdate: true });
-  }, [option, colorScheme]);
+  }, [option, colorScheme, resetZoomKey]);
 
   return (
     <Box

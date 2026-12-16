@@ -9,7 +9,6 @@ import {
   NumberInput,
   Paper,
   Progress,
-  ScrollArea,
   SegmentedControl,
   Select,
   SimpleGrid,
@@ -40,7 +39,7 @@ import type {
 import { useDelayedBusy } from '@/core/timing/useDelayedBusy';
 import { useHitstop } from '@/core/timing/useHitstop';
 import { useBotStore } from '@/store/botStore';
-import { buildTimerangeFromDateStrings } from './types';
+import { buildTimerangeFromDateStrings, isDateRangeValid } from './types';
 
 const DOWNLOAD_TIMEFRAMES = [
   '1m',
@@ -148,8 +147,31 @@ export function DownloadJobsTab({
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
   const hadActiveDownloadRef = useRef(false);
+  const hadRunningJobRef = useRef(false);
+  const pollFailCountRef = useRef(0);
+  const touchedExchangeRef = useRef(false);
+  const touchedTradingModeRef = useRef(false);
+  const touchedMarginModeRef = useRef(false);
 
   const showJobsSkeleton = useDelayedBusy(loadingJobs && jobs.length === 0);
+
+  useEffect(() => {
+    if (!touchedExchangeRef.current && !exchange && defaultExchange) {
+      setExchange(defaultExchange);
+    }
+  }, [defaultExchange, exchange]);
+
+  useEffect(() => {
+    if (!touchedTradingModeRef.current && defaultTradingMode) {
+      setTradingMode(defaultTradingMode);
+    }
+  }, [defaultTradingMode]);
+
+  useEffect(() => {
+    if (!touchedMarginModeRef.current && !marginMode && defaultMarginMode) {
+      setMarginMode(defaultMarginMode);
+    }
+  }, [defaultMarginMode, marginMode]);
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -178,11 +200,13 @@ export function DownloadJobsTab({
       if (controller.signal.aborted) {
         return;
       }
+      pollFailCountRef.current = 0;
       setJobs(list);
       setStoreJobs(botId, list);
       setJobsError(null);
 
       const hasRunning = list.some((j) => j.running || j.status === 'pending');
+      hadRunningJobRef.current = hasRunning;
       const hasActiveDownload = list.some(
         (j) => j.job_category === 'download_data' && (j.running || j.status === 'pending'),
       );
@@ -200,7 +224,15 @@ export function DownloadJobsTab({
       }
     } catch (err) {
       if (!controller.signal.aborted) {
-        setJobsError(err instanceof Error ? err.message : String(err));
+        if ((hadRunningJobRef.current || hadActiveDownloadRef.current) && pollFailCountRef.current < 3) {
+          pollFailCountRef.current += 1;
+          pollTimerRef.current = setTimeout(() => {
+            void fetchJobs();
+          }, 1500);
+        } else {
+          hadRunningJobRef.current = false;
+          setJobsError(err instanceof Error ? err.message : String(err));
+        }
       }
     } finally {
       if (!controller.signal.aborted) {
@@ -222,6 +254,14 @@ export function DownloadJobsTab({
 
   const handleStartDownload = async () => {
     if (!canRunWebserver || pairs.length === 0) {
+      return;
+    }
+    if (rangeMode === 'timerange' && !isDateRangeValid(startDate, endDate)) {
+      notifications.show({
+        color: 'red',
+        title: t('common.errorTitle'),
+        message: t('common.invalidDateRange'),
+      });
       return;
     }
     setSubmitting(true);
@@ -315,9 +355,10 @@ export function DownloadJobsTab({
       return (
         <Stack gap={4} miw={180}>
           {tasks.map((task, idx) => {
+            const totalNum = typeof task.total === 'number' && Number.isFinite(task.total) ? task.total : 0;
             const pct =
-              task.total > 0
-                ? Math.min(100, Math.max(0, Math.round((task.progress / task.total) * 100)))
+              totalNum > 0
+                ? Math.min(100, Math.max(0, Math.round((task.progress / totalNum) * 100)))
                 : 0;
             return (
               <Stack key={`${job.job_id}-t-${idx}`} gap={2}>
@@ -326,7 +367,7 @@ export function DownloadJobsTab({
                     {task.description}
                   </Text>
                   <Text size="xs" c="dimmed" ff="monospace">
-                    {task.progress}/{task.total}
+                    {task.progress}/{totalNum > 0 ? totalNum : '—'}
                   </Text>
                 </Group>
                 <Progress value={pct} size="sm" animated={job.running} />
@@ -349,14 +390,9 @@ export function DownloadJobsTab({
       <Paper withBorder p="md" radius="md">
         <Stack gap="md">
           <Group justify="space-between" wrap="wrap">
-            <Stack gap={2}>
-              <Text fw={600} size="sm">
-                {t('download.formTitle')}
-              </Text>
-              <Text size="xs" c="dimmed">
-                {t('download.formSubtitle')}
-              </Text>
-            </Stack>
+            <Text fw={600} size="sm">
+              {t('download.formTitle')}
+            </Text>
             <Button
               size="sm"
               leftSection={<IconDownload size={15} />}
@@ -374,7 +410,10 @@ export function DownloadJobsTab({
               placeholder={t('common.exchangePlaceholder')}
               data={exchangeOptions}
               value={exchange}
-              onChange={setExchange}
+              onChange={(v) => {
+                touchedExchangeRef.current = true;
+                setExchange(v);
+              }}
               searchable
               clearable
               disabled={!canRunWebserver}
@@ -383,7 +422,10 @@ export function DownloadJobsTab({
               label={t('common.tradingMode')}
               data={['spot', 'futures', 'margin']}
               value={tradingMode}
-              onChange={(v) => setTradingMode(v ?? 'spot')}
+              onChange={(v) => {
+                touchedTradingModeRef.current = true;
+                setTradingMode(v ?? 'spot');
+              }}
               disabled={!canRunWebserver}
             />
             <Select
@@ -394,7 +436,10 @@ export function DownloadJobsTab({
                 { value: 'cross', label: 'cross' },
               ]}
               value={marginMode}
-              onChange={(v) => setMarginMode(v ?? '')}
+              onChange={(v) => {
+                touchedMarginModeRef.current = true;
+                setMarginMode(v ?? '');
+              }}
               disabled={!canRunWebserver}
             />
           </SimpleGrid>
@@ -490,6 +535,7 @@ export function DownloadJobsTab({
                   placeholder={t('common.datePlaceholder')}
                   valueFormat="YYYY-MM-DD"
                   value={endDate}
+                  error={!isDateRangeValid(startDate, endDate) ? t('common.invalidDateRange') : undefined}
                   onChange={(val) => {
                     setEndDate(val);
                     setTimerange(buildTimerangeFromDateStrings(startDate, val));
@@ -536,14 +582,9 @@ export function DownloadJobsTab({
       <Paper withBorder p="md" radius="md">
         <Stack gap="sm">
           <Group justify="space-between" wrap="wrap">
-            <Stack gap={2}>
-              <Text fw={600} size="sm">
-                {t('download.jobsTitle')}
-              </Text>
-              <Text size="xs" c="dimmed">
-                {t('download.jobsSubtitle')}
-              </Text>
-            </Stack>
+            <Text fw={600} size="sm">
+              {t('download.jobsTitle')}
+            </Text>
             <Group gap="xs">
               <Button
                 size="xs"
@@ -583,16 +624,16 @@ export function DownloadJobsTab({
               {t('download.emptyJobs')}
             </Text>
           ) : (
-            <ScrollArea>
+            <Table.ScrollContainer minWidth={680}>
               <Table striped highlightOnHover withTableBorder>
                 <Table.Thead>
                   <Table.Tr>
-                    <Table.Th>{t('download.colJobId')}</Table.Th>
-                    <Table.Th>{t('download.colCategory')}</Table.Th>
-                    <Table.Th>{t('download.colStatus')}</Table.Th>
-                    <Table.Th>{t('download.colProgress')}</Table.Th>
-                    <Table.Th>{t('download.colError')}</Table.Th>
-                    <Table.Th>{t('common.actions')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('download.colJobId')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('download.colCategory')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('download.colStatus')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('download.colProgress')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('download.colError')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('common.actions')}</Table.Th>
                   </Table.Tr>
                 </Table.Thead>
                 <Table.Tbody>
@@ -607,15 +648,29 @@ export function DownloadJobsTab({
                     return (
                       <Table.Tr key={job.job_id}>
                         <Table.Td ff="monospace" fz="xs">
-                          {job.job_id}
+                          <Tooltip label={job.job_id}>
+                            <Text span ff="monospace" fz="xs">
+                              {job.job_id.slice(0, 8)}
+                            </Text>
+                          </Tooltip>
                         </Table.Td>
                         <Table.Td>
-                          <Badge size="xs" variant="light" color="gray">
+                          <Badge
+                            size="xs"
+                            variant="light"
+                            color="gray"
+                            style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                          >
                             {job.job_category}
                           </Badge>
                         </Table.Td>
                         <Table.Td>
-                          <Badge size="xs" variant="light" color={statusColor}>
+                          <Badge
+                            size="xs"
+                            variant="light"
+                            color={statusColor}
+                            style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                          >
                             {job.running ? t('common.running') : job.status}
                           </Badge>
                         </Table.Td>
@@ -628,7 +683,7 @@ export function DownloadJobsTab({
                         <Table.Td>
                           <DeleteJobButton
                             jobId={job.job_id}
-                            disabled={!canRunWebserver || job.running}
+                            disabled={!canRunWebserver || job.running || job.status === 'pending'}
                             onConfirmDelete={handleDeleteJob}
                           />
                         </Table.Td>
@@ -637,7 +692,7 @@ export function DownloadJobsTab({
                   })}
                 </Table.Tbody>
               </Table>
-            </ScrollArea>
+            </Table.ScrollContainer>
           )}
         </Stack>
       </Paper>

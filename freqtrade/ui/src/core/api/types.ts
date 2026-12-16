@@ -524,6 +524,11 @@ export interface ChartAnnotation {
   y?: number;
   y_start?: number;
   y_end?: number;
+  width?: number;
+  line_style?: 'solid' | 'dashed' | 'dotted';
+  size?: number;
+  shape?: 'circle' | 'rect' | 'roundRect' | 'triangle' | 'pin' | 'arrow' | 'none';
+  rotate?: number;
   label?: string;
   color?: string;
   z_level?: number;

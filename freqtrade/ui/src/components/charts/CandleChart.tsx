@@ -100,7 +100,7 @@ export function CandleChart({
 
     for (const row of data) {
       const ms = toEpochMs(row[dateIdx]) ?? 0;
-      const tsLabel = ms ? dayjs(ms).format('MM-DD HH:mm') : String(row[dateIdx] ?? '');
+      const tsLabel = ms ? dayjs(ms).format('YYYY-MM-DD HH:mm') : String(row[dateIdx] ?? '');
       const o = openIdx >= 0 ? toNum(row[openIdx]) : null;
       const h = highIdx >= 0 ? toNum(row[highIdx]) : null;
       const l = lowIdx >= 0 ? toNum(row[lowIdx]) : null;
@@ -138,23 +138,35 @@ export function CandleChart({
 
     const topMargin = 8;
     const bottomSliderReserve = 12;
-    const gapPct = 3;
+    const gapPct = totalSubplots >= 4 ? 2.5 : 3.5;
     const usableHeight = 100 - topMargin - bottomSliderReserve;
+    const perSubplotTarget = totalSubplots >= 4 ? 11 : 15;
     const mainHeightPct =
-      totalSubplots === 0 ? usableHeight : Math.max(40, usableHeight - totalSubplots * 16);
+      totalSubplots === 0
+        ? usableHeight
+        : Math.max(30, usableHeight - totalSubplots * perSubplotTarget);
     const subHeightPct =
       totalSubplots > 0
-        ? Math.max(8, (usableHeight - mainHeightPct - totalSubplots * gapPct) / totalSubplots)
+        ? Math.max(6, (usableHeight - mainHeightPct - totalSubplots * gapPct) / totalSubplots)
         : 0;
 
     const grids: echarts.GridComponentOption[] = [];
     const xAxes: echarts.XAXisComponentOption[] = [];
     const yAxes: echarts.YAXisComponentOption[] = [];
+    const titles: echarts.TitleComponentOption[] = [];
     const series: echarts.SeriesOption[] = [];
 
     let cursorTop = topMargin;
-    const pushPane = (paneHeight: number, showXAxisLabels: boolean) => {
+    const pushPane = (paneHeight: number, showXAxisLabels: boolean, paneTitle?: string) => {
       const idx = grids.length;
+      if (paneTitle) {
+        titles.push({
+          text: paneTitle,
+          left: 64,
+          top: `${Math.max(0, cursorTop - 2.2)}%`,
+          textStyle: { fontSize: 11, fontWeight: 500 },
+        });
+      }
       grids.push({
         left: 60,
         right: 24,
@@ -182,49 +194,72 @@ export function CandleChart({
 
     const mainGridIdx = pushPane(mainHeightPct, totalSubplots === 0);
 
-    // Trade markers & PairHistory annotations on main candlestick series
+    // Trade markers & PairHistory annotations on main candlestick series (index-addressed for uniqueness)
     const markPoints: Array<{
       name: string;
-      coord: [string, number];
+      coord: [number, number];
       value: string;
+      symbol?: string;
       symbolSize?: number;
+      symbolRotate?: number;
       itemStyle?: { color: string };
+      z?: number;
     }> = [];
-    const markLines: Array<{
-      name: string;
-      yAxis: number;
-      lineStyle?: { color: string };
-    }> = [];
+    const markLines: Array<
+      | {
+          name: string;
+          yAxis?: number;
+          xAxis?: number;
+          lineStyle?: { color?: string; width?: number; type?: 'solid' | 'dashed' | 'dotted' };
+          z?: number;
+        }
+      | [
+          {
+            name: string;
+            coord: [number, number];
+            lineStyle?: { color?: string; width?: number; type?: 'solid' | 'dashed' | 'dotted' };
+            z?: number;
+          },
+          { coord: [number, number] },
+        ]
+    > = [];
     const markAreas: Array<
       [
         {
           name: string;
-          xAxis: string;
+          xAxis?: number;
           yAxis?: number;
           itemStyle: { color?: string; opacity: number };
+          z?: number;
         },
-        { xAxis: string; yAxis?: number },
+        { xAxis?: number; yAxis?: number },
       ]
     > = [];
 
+    const firstTs = parsed.timestamps[0] ?? -Infinity;
+    const lastTs = parsed.timestamps[parsed.timestamps.length - 1] ?? Infinity;
+    const isInWindow = (ts: number) => ts >= firstTs && ts <= lastTs;
+
     const pairTrades = pair ? trades.filter((tr) => tr.pair === pair) : trades;
     for (const tr of pairTrades) {
-      const openIdx = nearestCategoryIndex(parsed.timestamps, tr.open_timestamp);
-      if (openIdx !== null) {
-        markPoints.push({
-          name: `Entry #${tr.trade_id}`,
-          coord: [parsed.labels[openIdx], tr.open_rate],
-          value: tr.is_short ? 'S' : 'L',
-          symbolSize: 28,
-          itemStyle: { color: tr.is_short ? 'orange' : 'green' },
-        });
+      if (isInWindow(tr.open_timestamp)) {
+        const openIdx = nearestCategoryIndex(parsed.timestamps, tr.open_timestamp);
+        if (openIdx !== null) {
+          markPoints.push({
+            name: `Entry #${tr.trade_id}`,
+            coord: [openIdx, tr.open_rate],
+            value: tr.is_short ? 'S' : 'L',
+            symbolSize: 28,
+            itemStyle: { color: tr.is_short ? 'orange' : 'green' },
+          });
+        }
       }
-      if (tr.close_timestamp && tr.close_rate) {
+      if (tr.close_timestamp && tr.close_rate && isInWindow(tr.close_timestamp)) {
         const closeIdx = nearestCategoryIndex(parsed.timestamps, tr.close_timestamp);
         if (closeIdx !== null) {
           markPoints.push({
             name: `Exit #${tr.trade_id}`,
-            coord: [parsed.labels[closeIdx], tr.close_rate],
+            coord: [closeIdx, tr.close_rate],
             value: 'X',
             symbolSize: 26,
             itemStyle: { color: (tr.close_profit ?? 0) >= 0 ? 'teal' : 'red' },
@@ -234,37 +269,97 @@ export function CandleChart({
     }
 
     for (const ann of annotations ?? []) {
-      if (ann.type === 'area' && ann.start !== undefined && ann.end !== undefined) {
-        const sMs = toEpochMs(ann.start);
-        const eMs = toEpochMs(ann.end);
-        const sIdx = sMs !== null ? nearestCategoryIndex(parsed.timestamps, sMs) : null;
-        const eIdx = eMs !== null ? nearestCategoryIndex(parsed.timestamps, eMs) : null;
-        if (sIdx !== null && eIdx !== null) {
+      if (ann.type === 'area') {
+        const hasX = ann.start !== undefined && ann.end !== undefined;
+        const hasY = ann.y_start !== undefined && ann.y_end !== undefined;
+        if (hasX) {
+          const sMs = toEpochMs(ann.start);
+          const eMs = toEpochMs(ann.end);
+          const sIdx = sMs !== null ? nearestCategoryIndex(parsed.timestamps, sMs) : null;
+          const eIdx = eMs !== null ? nearestCategoryIndex(parsed.timestamps, eMs) : null;
+          if (sIdx !== null && eIdx !== null) {
+            markAreas.push([
+              {
+                name: ann.label ?? '',
+                xAxis: sIdx,
+                yAxis: ann.y_start,
+                itemStyle: ann.color ? { color: ann.color, opacity: 0.18 } : { opacity: 0.15 },
+                z: ann.z_level,
+              },
+              { xAxis: eIdx, yAxis: ann.y_end },
+            ]);
+          }
+        } else if (hasY) {
           markAreas.push([
             {
               name: ann.label ?? '',
-              xAxis: parsed.labels[sIdx],
               yAxis: ann.y_start,
               itemStyle: ann.color ? { color: ann.color, opacity: 0.18 } : { opacity: 0.15 },
+              z: ann.z_level,
             },
-            { xAxis: parsed.labels[eIdx], yAxis: ann.y_end },
+            { yAxis: ann.y_end },
           ]);
         }
-      } else if (ann.type === 'line' && ann.y !== undefined) {
-        markLines.push({
-          name: ann.label ?? '',
-          yAxis: ann.y,
-          lineStyle: ann.color ? { color: ann.color } : undefined,
-        });
+      } else if (ann.type === 'line') {
+        const lineStyle = {
+          ...(ann.color ? { color: ann.color } : {}),
+          ...(ann.width !== undefined ? { width: ann.width } : {}),
+          ...(ann.line_style ? { type: ann.line_style } : {}),
+        };
+        const hasStyle = Object.keys(lineStyle).length > 0;
+        if (
+          ann.start !== undefined &&
+          ann.end !== undefined &&
+          ann.y_start !== undefined &&
+          ann.y_end !== undefined
+        ) {
+          const sMs = toEpochMs(ann.start);
+          const eMs = toEpochMs(ann.end);
+          const sIdx = sMs !== null ? nearestCategoryIndex(parsed.timestamps, sMs) : null;
+          const eIdx = eMs !== null ? nearestCategoryIndex(parsed.timestamps, eMs) : null;
+          if (sIdx !== null && eIdx !== null) {
+            markLines.push([
+              {
+                name: ann.label ?? '',
+                coord: [sIdx, ann.y_start],
+                lineStyle: hasStyle ? lineStyle : undefined,
+                z: ann.z_level,
+              },
+              { coord: [eIdx, ann.y_end] },
+            ]);
+          }
+        } else if (ann.y_start !== undefined || ann.y !== undefined) {
+          markLines.push({
+            name: ann.label ?? '',
+            yAxis: ann.y_start ?? ann.y,
+            lineStyle: hasStyle ? lineStyle : undefined,
+            z: ann.z_level,
+          });
+        } else if (ann.start !== undefined) {
+          const sMs = toEpochMs(ann.start);
+          const sIdx = sMs !== null ? nearestCategoryIndex(parsed.timestamps, sMs) : null;
+          if (sIdx !== null) {
+            markLines.push({
+              name: ann.label ?? '',
+              xAxis: sIdx,
+              lineStyle: hasStyle ? lineStyle : undefined,
+              z: ann.z_level,
+            });
+          }
+        }
       } else if (ann.type === 'point' && ann.x !== undefined && ann.y !== undefined) {
         const ms = toEpochMs(ann.x);
         const idx = ms !== null ? nearestCategoryIndex(parsed.timestamps, ms) : null;
         if (idx !== null) {
           markPoints.push({
             name: ann.label ?? '',
-            coord: [parsed.labels[idx], ann.y],
+            coord: [idx, ann.y],
             value: ann.label ?? '•',
+            symbol: ann.shape,
+            symbolSize: ann.size,
+            symbolRotate: ann.rotate,
             itemStyle: ann.color ? { color: ann.color } : undefined,
+            z: ann.z_level,
           });
         }
       }
@@ -277,14 +372,88 @@ export function CandleChart({
       yAxisIndex: mainGridIdx,
       data: parsed.ohlc,
       markPoint: markPoints.length > 0 ? { data: markPoints } : undefined,
-      markLine: markLines.length > 0 ? { symbol: 'none', data: markLines } : undefined,
-      markArea: markAreas.length > 0 ? { data: markAreas } : undefined,
+      markLine: markLines.length > 0 ? { symbol: 'none', data: markLines as never } : undefined,
+      markArea: markAreas.length > 0 ? { data: markAreas as never } : undefined,
     });
+
+    // Entry/exit strategy signal scatter markers on mainGridIdx
+    const closeIdx = parsed.colMap.get('close');
+    const signalSpecs: Array<{
+      name: string;
+      priceCol: string;
+      flagCols: string[];
+      color: string;
+      rotate: number;
+    }> = [
+      {
+        name: 'Enter Long',
+        priceCol: '_enter_long_signal_close',
+        flagCols: ['enter_long', 'buy'],
+        color: 'teal',
+        rotate: 0,
+      },
+      {
+        name: 'Exit Long',
+        priceCol: '_exit_long_signal_close',
+        flagCols: ['exit_long', 'sell'],
+        color: 'orange',
+        rotate: 180,
+      },
+      {
+        name: 'Enter Short',
+        priceCol: '_enter_short_signal_close',
+        flagCols: ['enter_short'],
+        color: 'red',
+        rotate: 180,
+      },
+      {
+        name: 'Exit Short',
+        priceCol: '_exit_short_signal_close',
+        flagCols: ['exit_short'],
+        color: 'cyan',
+        rotate: 0,
+      },
+    ];
+    for (const sig of signalSpecs) {
+      const priceColIdx = parsed.colMap.get(sig.priceCol);
+      const flagColIdx = sig.flagCols
+        .map((c) => parsed.colMap.get(c))
+        .find((idx) => idx !== undefined);
+      if (priceColIdx === undefined && (flagColIdx === undefined || closeIdx === undefined)) {
+        continue;
+      }
+      const pts: Array<number | null> = data.map((row) => {
+        if (priceColIdx !== undefined) {
+          return toNum(row[priceColIdx]);
+        }
+        if (flagColIdx !== undefined && closeIdx !== undefined && row[flagColIdx] === 1) {
+          return toNum(row[closeIdx]);
+        }
+        return null;
+      });
+      if (pts.some((v) => v !== null)) {
+        series.push({
+          name: sig.name,
+          type: 'scatter',
+          xAxisIndex: mainGridIdx,
+          yAxisIndex: mainGridIdx,
+          data: pts,
+          symbol: 'triangle',
+          symbolSize: 10,
+          symbolRotate: sig.rotate,
+          itemStyle: { color: sig.color },
+          z: 5,
+        });
+      }
+    }
 
     // Helper to append indicator series + optional fill_to band
     const addIndicatorSeries = (
       gridIndex: number,
-      indicators: Record<string, { color?: string; type?: string; fill_to?: string; fill_color?: string }>,
+      indicators: Record<
+        string,
+        { color?: string; type?: string; fill_to?: string; fill_label?: string; fill_color?: string }
+      >,
     ) => {
       for (const [colName, cfg] of Object.entries(indicators)) {
         const colIdx = parsed.colMap.get(colName);
@@ -331,6 +500,7 @@ export function CandleChart({
               xAxisIndex: gridIndex,
               yAxisIndex: gridIndex,
               stack: stackId,
+              stackStrategy: 'all',
               data: lower,
               lineStyle: { opacity: 0 },
               showSymbol: false,
@@ -338,11 +508,12 @@ export function CandleChart({
               tooltip: { show: false },
             });
             series.push({
-              name: `${colName}–${cfg.fill_to}`,
+              name: cfg.fill_label || `${colName}–${cfg.fill_to}`,
               type: 'line',
               xAxisIndex: gridIndex,
               yAxisIndex: gridIndex,
               stack: stackId,
+              stackStrategy: 'all',
               data: diff,
               lineStyle: { opacity: 0 },
               showSymbol: false,
@@ -364,7 +535,7 @@ export function CandleChart({
 
     // Volume subplot
     if (parsed.hasVolume) {
-      const volGridIdx = pushPane(subHeightPct, subplotEntries.length === 0);
+      const volGridIdx = pushPane(subHeightPct, subplotEntries.length === 0, 'Volume');
       series.push({
         name: 'Volume',
         type: 'bar',
@@ -375,9 +546,9 @@ export function CandleChart({
     }
 
     // Custom subplots
-    subplotEntries.forEach(([, subIndicators], idx) => {
+    subplotEntries.forEach(([subName, subIndicators], idx) => {
       const isLast = idx === subplotEntries.length - 1;
-      const subGridIdx = pushPane(subHeightPct, isLast);
+      const subGridIdx = pushPane(subHeightPct, isLast, subName);
       addIndicatorSeries(subGridIdx, subIndicators);
     });
 
@@ -385,6 +556,14 @@ export function CandleChart({
 
     return {
       animation: false,
+      title: titles,
+      legend: {
+        top: 0,
+        type: 'scroll',
+        data: series
+          .map((s) => s.name)
+          .filter((name): name is string => typeof name === 'string' && !name.endsWith('__base')),
+      },
       tooltip: {
         trigger: 'axis',
         axisPointer: { type: 'cross' },
@@ -482,6 +661,7 @@ export function CandleChart({
           <EChartBox
             option={option}
             height={height}
+            resetZoomKey={`${pair ?? ''}::${timeframe ?? ''}`}
             onAxisHoverIndex={handleAxisHoverIndex}
             onMouseLeave={coyoteReadout.leave}
           />

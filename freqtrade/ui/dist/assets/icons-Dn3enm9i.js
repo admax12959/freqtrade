@@ -1,4 +1,4 @@
-import{r as t}from"./mantine-_muU4bsQ.js";/**
+import{r as t}from"./mantine-Dxc1umqV.js";/**
  * @license @tabler/icons-react v3.59.0 - MIT
  *
  * This source code is licensed under the MIT license.

@@ -7,7 +7,6 @@ import {
   Loader,
   NumberInput,
   Paper,
-  ScrollArea,
   Select,
   SimpleGrid,
   Stack,
@@ -30,11 +29,10 @@ import type {
   RecursiveAnalysisResponse,
 } from '@/core/api/types';
 import {
-  formatNullableNumber,
   formatNullablePercent,
   safeRatio,
 } from '@/core/state/selectors';
-import { buildTimerangeFromDateStrings } from './types';
+import { buildTimerangeFromDateStrings, isDateRangeValid } from './types';
 
 const COMMON_TIMEFRAMES = [
   '1m',
@@ -73,7 +71,7 @@ export function BiasAnalysisTab({
   const [timerange, setTimerange] = useState('');
 
   // Lookahead settings & job state
-  const [minTradeAmount, setMinTradeAmount] = useState<number | string>(1);
+  const [minTradeAmount, setMinTradeAmount] = useState<number | string>(10);
   const [targetedTradeAmount, setTargetedTradeAmount] = useState<number | string>(20);
   const [allowLimitOrders, setAllowLimitOrders] = useState(false);
   const [lookaheadJobId, setLookaheadJobId] = useState<string | null>(null);
@@ -90,14 +88,23 @@ export function BiasAnalysisTab({
 
   const lookaheadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lookaheadAbortRef = useRef<AbortController | null>(null);
+  const lookaheadFailCountRef = useRef(0);
   const recursiveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recursiveAbortRef = useRef<AbortController | null>(null);
+  const recursiveFailCountRef = useRef(0);
+  const touchedTimeframeRef = useRef(false);
 
   useEffect(() => {
     if (!strategy && strategies.length > 0) {
       setStrategy(strategies[0]);
     }
   }, [strategies, strategy]);
+
+  useEffect(() => {
+    if (!touchedTimeframeRef.current && !timeframe && defaultTimeframe) {
+      setTimeframe(defaultTimeframe);
+    }
+  }, [defaultTimeframe, timeframe]);
 
   const stopLookaheadPoll = useCallback(() => {
     if (lookaheadTimerRef.current !== null) {
@@ -140,6 +147,7 @@ export function BiasAnalysisTab({
         if (controller.signal.aborted) {
           return;
         }
+        lookaheadFailCountRef.current = 0;
         setLookaheadResp(res);
         setLookaheadError(null);
         if (res.running) {
@@ -148,8 +156,20 @@ export function BiasAnalysisTab({
           }, 1500);
         }
       } catch (err) {
-        if (!controller.signal.aborted) {
-          setLookaheadError(err instanceof Error ? err.message : String(err));
+        if (controller.signal.aborted) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (lookaheadFailCountRef.current < 3) {
+          lookaheadFailCountRef.current += 1;
+          lookaheadTimerRef.current = setTimeout(() => {
+            void pollLookahead(jobId);
+          }, 1500);
+        } else {
+          setLookaheadError(msg);
+          setLookaheadResp((prev) =>
+            prev && prev.running ? { ...prev, running: false, status: 'error', status_msg: msg } : prev,
+          );
         }
       }
     },
@@ -168,6 +188,7 @@ export function BiasAnalysisTab({
         if (controller.signal.aborted) {
           return;
         }
+        recursiveFailCountRef.current = 0;
         setRecursiveResp(res);
         setRecursiveError(null);
         if (res.running) {
@@ -176,21 +197,91 @@ export function BiasAnalysisTab({
           }, 1500);
         }
       } catch (err) {
-        if (!controller.signal.aborted) {
-          setRecursiveError(err instanceof Error ? err.message : String(err));
+        if (controller.signal.aborted) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (recursiveFailCountRef.current < 3) {
+          recursiveFailCountRef.current += 1;
+          recursiveTimerRef.current = setTimeout(() => {
+            void pollRecursive(jobId);
+          }, 1500);
+        } else {
+          setRecursiveError(msg);
+          setRecursiveResp((prev) =>
+            prev && prev.running ? { ...prev, running: false, status: 'error', status_msg: msg } : prev,
+          );
         }
       }
     },
     [botId, stopRecursivePoll],
   );
 
+  // Recover active lookahead/recursive background jobs on mount
+  useEffect(() => {
+    if (!canRunWebserver) {
+      return;
+    }
+    const controller = new AbortController();
+    freqtradeApi
+      .backgroundJobs(botId, { signal: controller.signal })
+      .then((jobs) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+        const activeLookahead = jobs.find(
+          (j) =>
+            j.job_category === 'lookahead_analysis' &&
+            (j.running || j.status === 'pending'),
+        );
+        if (activeLookahead) {
+          setLookaheadJobId(activeLookahead.job_id);
+          setLookaheadResp({
+            status: activeLookahead.status,
+            running: true,
+            status_msg: activeLookahead.status,
+          });
+          void pollLookahead(activeLookahead.job_id);
+        }
+        const activeRecursive = jobs.find(
+          (j) =>
+            j.job_category === 'recursive_analysis' &&
+            (j.running || j.status === 'pending'),
+        );
+        if (activeRecursive) {
+          setRecursiveJobId(activeRecursive.job_id);
+          setRecursiveResp({
+            status: activeRecursive.status,
+            running: true,
+            status_msg: activeRecursive.status,
+          });
+          void pollRecursive(activeRecursive.job_id);
+        }
+      })
+      .catch(() => {
+        // Ignore discovery failure on mount
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [botId, canRunWebserver, pollLookahead, pollRecursive]);
+
   const handleStartLookahead = async () => {
     if (!canRunWebserver || !strategy) {
+      return;
+    }
+    if (!isDateRangeValid(startDate, endDate)) {
+      notifications.show({
+        color: 'red',
+        title: t('common.errorTitle'),
+        message: t('common.invalidDateRange'),
+      });
       return;
     }
     setStartingLookahead(true);
     setLookaheadError(null);
     setLookaheadResp(null);
+    lookaheadFailCountRef.current = 0;
     try {
       const started = await freqtradeApi.startLookaheadAnalysis(botId, {
         strategy,
@@ -228,15 +319,31 @@ export function BiasAnalysisTab({
     if (!canRunWebserver || !strategy) {
       return;
     }
+    if (!isDateRangeValid(startDate, endDate)) {
+      notifications.show({
+        color: 'red',
+        title: t('common.errorTitle'),
+        message: t('common.invalidDateRange'),
+      });
+      return;
+    }
+    const rawTokens = startupCandlesText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const parsedCandles = rawTokens.map((s) => Number(s));
+    if (
+      rawTokens.length > 0 &&
+      parsedCandles.some((n) => !Number.isInteger(n) || n <= 0)
+    ) {
+      setRecursiveError(t('bias.invalidCandlesWarning'));
+      return;
+    }
     setStartingRecursive(true);
     setRecursiveError(null);
     setRecursiveResp(null);
+    recursiveFailCountRef.current = 0;
     try {
-      const parsedCandles = startupCandlesText
-        .split(',')
-        .map((s) => Number(s.trim()))
-        .filter((n) => Number.isFinite(n) && n > 0);
-
       const started = await freqtradeApi.startRecursiveAnalysis(botId, {
         strategy,
         timeframe: timeframe || null,
@@ -296,7 +403,10 @@ export function BiasAnalysisTab({
             placeholder={t('common.timeframePlaceholder')}
             data={COMMON_TIMEFRAMES}
             value={timeframe}
-            onChange={setTimeframe}
+            onChange={(v) => {
+              touchedTimeframeRef.current = true;
+              setTimeframe(v);
+            }}
             searchable
             clearable
             disabled={!canRunWebserver}
@@ -318,6 +428,7 @@ export function BiasAnalysisTab({
             placeholder={t('common.datePlaceholder')}
             valueFormat="YYYY-MM-DD"
             value={endDate}
+            error={!isDateRangeValid(startDate, endDate) ? t('common.invalidDateRange') : undefined}
             onChange={(val) => {
               setEndDate(val);
               setTimerange(buildTimerangeFromDateStrings(startDate, val));
@@ -339,14 +450,9 @@ export function BiasAnalysisTab({
         {/* Lookahead Analysis Card */}
         <Paper withBorder p="md" radius="md">
           <Stack gap="md">
-            <Stack gap={2}>
-              <Text fw={600} size="sm">
-                {t('bias.lookaheadTitle')}
-              </Text>
-              <Text size="xs" c="dimmed">
-                {t('bias.lookaheadSubtitle')}
-              </Text>
-            </Stack>
+            <Text fw={600} size="sm">
+              {t('bias.lookaheadTitle')}
+            </Text>
 
             <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
               <NumberInput
@@ -414,6 +520,7 @@ export function BiasAnalysisTab({
                       color="yellow"
                       variant="light"
                       leftSection={<IconAlertTriangle size={14} />}
+                      style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
                     >
                       {t('bias.lookaheadZeroSignals')}
                     </Badge>
@@ -423,6 +530,7 @@ export function BiasAnalysisTab({
                       color="red"
                       variant="filled"
                       leftSection={<IconAlertTriangle size={14} />}
+                      style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
                     >
                       {t('bias.lookaheadFail')}
                     </Badge>
@@ -432,11 +540,17 @@ export function BiasAnalysisTab({
                       color="teal"
                       variant="light"
                       leftSection={<IconCheck size={14} />}
+                      style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
                     >
                       {t('bias.lookaheadPass')}
                     </Badge>
                   )}
-                  <Badge size="md" variant="outline" color="gray">
+                  <Badge
+                    size="md"
+                    variant="outline"
+                    color="gray"
+                    style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  >
                     {lookaheadResult.strategy}
                   </Badge>
                 </Group>
@@ -492,28 +606,35 @@ export function BiasAnalysisTab({
                     {t('bias.noBiasedIndicators')}
                   </Text>
                 ) : (
-                  <Table withTableBorder striped>
-                    <Table.Thead>
-                      <Table.Tr>
-                        <Table.Th>{t('bias.colIndicator')}</Table.Th>
-                        <Table.Th>{t('bias.colBiasStatus')}</Table.Th>
-                      </Table.Tr>
-                    </Table.Thead>
-                    <Table.Tbody>
-                      {lookaheadResult.biased_indicators.map((ind) => (
-                        <Table.Tr key={ind}>
-                          <Table.Td ff="monospace" fz="xs">
-                            {ind}
-                          </Table.Td>
-                          <Table.Td>
-                            <Badge size="xs" color="red" variant="light">
-                              {t('bias.lookaheadFail')}
-                            </Badge>
-                          </Table.Td>
+                  <Table.ScrollContainer minWidth={320}>
+                    <Table withTableBorder striped>
+                      <Table.Thead>
+                        <Table.Tr>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('bias.colIndicator')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('bias.colBiasStatus')}</Table.Th>
                         </Table.Tr>
-                      ))}
-                    </Table.Tbody>
-                  </Table>
+                      </Table.Thead>
+                      <Table.Tbody>
+                        {lookaheadResult.biased_indicators.map((ind) => (
+                          <Table.Tr key={ind}>
+                            <Table.Td ff="monospace" fz="xs">
+                              {ind}
+                            </Table.Td>
+                            <Table.Td>
+                              <Badge
+                                size="xs"
+                                color="red"
+                                variant="light"
+                                style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                              >
+                                {t('bias.lookaheadFail')}
+                              </Badge>
+                            </Table.Td>
+                          </Table.Tr>
+                        ))}
+                      </Table.Tbody>
+                    </Table>
+                  </Table.ScrollContainer>
                 )}
               </Stack>
             ) : null}
@@ -523,14 +644,9 @@ export function BiasAnalysisTab({
         {/* Recursive Analysis Card */}
         <Paper withBorder p="md" radius="md">
           <Stack gap="md">
-            <Stack gap={2}>
-              <Text fw={600} size="sm">
-                {t('bias.recursiveTitle')}
-              </Text>
-              <Text size="xs" c="dimmed">
-                {t('bias.recursiveSubtitle')}
-              </Text>
-            </Stack>
+            <Text fw={600} size="sm">
+              {t('bias.recursiveTitle')}
+            </Text>
 
             <Group align="flex-end" wrap="wrap">
               <TextInput
@@ -576,25 +692,33 @@ export function BiasAnalysisTab({
             {recursiveResult ? (
               <Stack gap="sm">
                 <Group gap="xs">
-                  <Badge variant="outline" color="gray">
+                  <Badge
+                    variant="outline"
+                    color="gray"
+                    style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  >
                     {recursiveResult.strategy}
                   </Badge>
                   {typeof recursiveResult.strategy_scc === 'number' ? (
-                    <Badge variant="light" color="blue">
+                    <Badge
+                      variant="light"
+                      color="blue"
+                      style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                    >
                       {t('bias.strategyScc', { count: recursiveResult.strategy_scc })}
                     </Badge>
                   ) : null}
                 </Group>
 
-                <ScrollArea>
+                <Table.ScrollContainer minWidth={480}>
                   <Table striped highlightOnHover withTableBorder>
                     <Table.Thead>
                       <Table.Tr>
-                        <Table.Th>{t('bias.colIndicator')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('bias.colIndicator')}</Table.Th>
                         {recursiveResult.startup_candles.map((c) => (
-                          <Table.Th key={c}>{c}</Table.Th>
+                          <Table.Th key={c} style={{ whiteSpace: 'nowrap' }}>{c}</Table.Th>
                         ))}
-                        <Table.Th>{t('bias.colBiasStatus')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('bias.colBiasStatus')}</Table.Th>
                       </Table.Tr>
                     </Table.Thead>
                     <Table.Tbody>
@@ -620,7 +744,7 @@ export function BiasAnalysisTab({
                                 const diff = vals[String(c)];
                                 return (
                                   <Table.Td key={c} ff="monospace" fz="xs">
-                                    {formatNullableNumber(diff, 4, '%')}
+                                    {formatNullablePercent(diff, { isRatio: true, decimals: 3 })}
                                   </Table.Td>
                                 );
                               })}
@@ -629,6 +753,7 @@ export function BiasAnalysisTab({
                                   size="xs"
                                   variant="light"
                                   color={hasDrift ? 'yellow' : 'teal'}
+                                  style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
                                 >
                                   {hasDrift
                                     ? t('bias.statusDrift')
@@ -641,7 +766,7 @@ export function BiasAnalysisTab({
                       )}
                     </Table.Tbody>
                   </Table>
-                </ScrollArea>
+                </Table.ScrollContainer>
               </Stack>
             ) : (
               <Text size="xs" c="dimmed">

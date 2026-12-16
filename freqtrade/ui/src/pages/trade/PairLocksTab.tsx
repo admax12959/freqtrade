@@ -1,12 +1,12 @@
 import { useState } from 'react';
 import {
   ActionIcon,
+  Autocomplete,
   Badge,
   Button,
   Group,
   Modal,
   SegmentedControl,
-  Select,
   Stack,
   Table,
   Text,
@@ -147,17 +147,17 @@ export function PairLocksTab({ botId }: PairLocksTabProps) {
           {t('trade.locksEmpty')}
         </Text>
       ) : (
-        <Table.ScrollContainer minWidth={640}>
+        <Table.ScrollContainer minWidth={620}>
           <Table striped highlightOnHover verticalSpacing="xs">
             <Table.Thead>
               <Table.Tr>
-                <Table.Th>{t('trade.lockColPair')}</Table.Th>
-                <Table.Th>{t('trade.lockColSide')}</Table.Th>
-                <Table.Th>{t('trade.lockColFrom')}</Table.Th>
-                <Table.Th>{t('trade.lockColUntil')}</Table.Th>
-                <Table.Th>{t('trade.lockColReason')}</Table.Th>
-                <Table.Th>{t('trade.lockColStatus')}</Table.Th>
-                <Table.Th>{t('trade.colActions')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.lockColPair')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.lockColSide')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.lockColFrom')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.lockColUntil')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.lockColReason')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.lockColStatus')}</Table.Th>
+                <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colActions')}</Table.Th>
               </Table.Tr>
             </Table.Thead>
             <Table.Tbody>
@@ -165,7 +165,11 @@ export function PairLocksTab({ botId }: PairLocksTabProps) {
                 <Table.Tr key={lock.id}>
                   <Table.Td fw={600}>{lock.pair}</Table.Td>
                   <Table.Td>
-                    <Badge size="xs" variant="light">
+                    <Badge
+                      size="xs"
+                      variant="light"
+                      style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                    >
                       {lock.side}
                     </Badge>
                   </Table.Td>
@@ -181,7 +185,12 @@ export function PairLocksTab({ botId }: PairLocksTabProps) {
                   </Table.Td>
                   <Table.Td>{lock.reason || '—'}</Table.Td>
                   <Table.Td>
-                    <Badge size="xs" color={lock.active ? 'orange' : 'gray'} variant="light">
+                    <Badge
+                      size="xs"
+                      color={lock.active ? 'orange' : 'gray'}
+                      variant="light"
+                      style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                    >
                       {lock.active ? t('trade.lockActive') : t('trade.lockExpired')}
                     </Badge>
                   </Table.Td>
@@ -207,26 +216,12 @@ export function PairLocksTab({ botId }: PairLocksTabProps) {
 
       <Modal opened={modalOpen} onClose={() => setModalOpen(false)} title={t('trade.lockModalTitle')}>
         <Stack gap="sm">
-          {whitelist.length > 0 ? (
-            <Select
-              label={t('trade.lockColPair')}
-              data={['*', ...whitelist]}
-              value={['*', ...whitelist].includes(pair) ? pair : null}
-              onChange={(v) => {
-                if (v) {
-                  setPair(v);
-                }
-              }}
-              searchable
-              clearable
-            />
-          ) : null}
-
-          <TextInput
-            label={whitelist.length > 0 ? undefined : t('trade.lockColPair')}
+          <Autocomplete
+            label={t('trade.lockColPair')}
             placeholder="* or BTC/USDT"
+            data={['*', ...whitelist]}
             value={pair}
-            onChange={(e) => setPair(e.currentTarget.value)}
+            onChange={setPair}
             required
           />
 

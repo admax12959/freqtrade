@@ -177,6 +177,16 @@ function parseDailyProfit(raw: unknown): Array<[string, number]> {
   return out;
 }
 
+export function formatHoldingDuration(seconds: number | null | undefined, fallbackStr?: unknown): string {
+  if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0) {
+    if (seconds > 0 && seconds < 60) {
+      return `${Math.round(seconds)}s`;
+    }
+    return formatDurationMinutes(seconds / 60);
+  }
+  return asString(fallbackStr, '—');
+}
+
 /**
  * Extracts and normalizes a strategy's backtest report from Freqtrade's `backtest_result` blob.
  */
@@ -249,7 +259,7 @@ export function parseBacktestStrategyResult(
     marketChange: asNumber(s.market_change),
     startingBalance: asNumber(s.starting_balance ?? s.dry_run_wallet),
     finalBalance: asNumber(s.final_balance),
-    holdingAvg: asString(s.holding_avg, '—'),
+    holdingAvg: formatHoldingDuration(asNumber(s.holding_avg_s), s.holding_avg),
     stakeCurrency: asString(s.stake_currency, ''),
     stakeCurrencyDecimals: asNumber(s.stake_currency_decimals) ?? 2,
     timeframe: asString(s.timeframe, ''),
@@ -325,6 +335,13 @@ export function buildTimerangeFromDateStrings(
     return '';
   }
   return `${cleanStart}-${cleanEnd}`;
+}
+
+export function isDateRangeValid(startDate: string | null, endDate: string | null): boolean {
+  if (!startDate || !endDate) {
+    return true;
+  }
+  return startDate <= endDate;
 }
 
 export function formatDurationMinutes(minutes: number): string {

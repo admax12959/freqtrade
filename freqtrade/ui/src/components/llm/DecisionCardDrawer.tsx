@@ -182,7 +182,12 @@ export function DecisionCardDrawer({
             {t('drawer.title')}
           </Text>
           {summary ? (
-            <Badge color={actionBadgeColor(summary.action)} variant="filled" size="sm">
+            <Badge
+              color={actionBadgeColor(summary.action)}
+              variant="filled"
+              size="sm"
+              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+            >
               {t(`actions.${summary.action}`, { defaultValue: summary.action.toUpperCase() })}
             </Badge>
           ) : null}
@@ -206,15 +211,25 @@ export function DecisionCardDrawer({
                   <Text fw={700} size="lg">
                     {summary.pair}
                   </Text>
-                  <Badge variant="outline" size="sm">
+                  <Badge variant="outline" size="sm" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
                     {summary.timeframe}
                   </Badge>
-                  <Badge color={gateOutcomeBadgeColor(summary.gate_outcome)} variant="light" size="sm">
+                  <Badge
+                    color={gateOutcomeBadgeColor(summary.gate_outcome)}
+                    variant="light"
+                    size="sm"
+                    style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                  >
                     {t(`gateOutcomes.${summary.gate_outcome}`, {
                       defaultValue: summary.gate_outcome,
                     })}
                   </Badge>
-                  <Badge color={errorBadgeColor(summary.error_class)} variant="light" size="sm">
+                  <Badge
+                    color={errorBadgeColor(summary.error_class)}
+                    variant="light"
+                    size="sm"
+                    style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                  >
                     {summary.error_class}
                   </Badge>
                 </Group>
@@ -305,7 +320,13 @@ export function DecisionCardDrawer({
                 >
                   <Stack gap={4}>
                     {summary.http_status !== null ? (
-                      <Badge size="xs" variant="outline" color="red" w="fit-content">
+                      <Badge
+                        size="xs"
+                        variant="outline"
+                        color="red"
+                        w="fit-content"
+                        style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                      >
                         {t('drawer.httpStatus', { status: summary.http_status })}
                       </Badge>
                     ) : null}
@@ -468,6 +489,7 @@ export function DecisionCardDrawer({
                           variant="light"
                           color={gateOutcomeBadgeColor(detail.gate_outcome)}
                           w="fit-content"
+                          style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
                         >
                           {t(`gateOutcomes.${detail.gate_outcome}`, {
                             defaultValue: detail.gate_outcome,

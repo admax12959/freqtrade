@@ -66,7 +66,6 @@ import type {
 } from '@/core/api/types';
 import { resourceCoordinator } from '@/core/state/epochResource';
 import {
-  evaluateGates,
   formatNullableMs,
   formatNullableNumber,
   formatNullablePercent,
@@ -579,16 +578,6 @@ export function LlmEvalPage() {
     [selectedRun],
   );
 
-  // Client-side non-vacuous gate check for Samples Drawer
-  const clientGateChecks = useMemo(() => {
-    const armASamples = samples.filter((s) => s.arm === 'A');
-    const armBSamples = samples.filter((s) => s.arm === 'B');
-    return {
-      armA: evaluateGates(armASamples, 20, 0.05),
-      armB: armBSamples.length > 0 || syncedDrawerRun?.arm_b_prompt_id ? evaluateGates(armBSamples, 20, 0.05) : null,
-    };
-  }, [samples, syncedDrawerRun]);
-
   if (!activeBotId) {
     return (
       <Alert color="blue" variant="light">
@@ -608,7 +597,12 @@ export function LlmEvalPage() {
     return (
       <Table.Tr key={label}>
         <Table.Td>
-          <Badge size="xs" variant="filled" color={label === 'Arm B' ? 'teal' : 'blue'}>
+          <Badge
+            size="xs"
+            variant="filled"
+            color={label === 'Arm B' ? 'teal' : 'blue'}
+            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+          >
             {label}
           </Badge>
         </Table.Td>
@@ -618,48 +612,33 @@ export function LlmEvalPage() {
           </Text>
         </Table.Td>
         <Table.Td>
-          <Text size="xs" ff="monospace">
-            {formatNullablePercent(arm.json_valid_rate, { isRatio: true })}
+          <Tooltip
+            label={`${t('eval.replaySection.armMetrics.jsonErrorRate')}: ${formatNullablePercent(arm.json_error_rate, { isRatio: true })}`}
+          >
+            <Text size="xs" ff="monospace">
+              {formatNullablePercent(arm.json_valid_rate, { isRatio: true })}
+            </Text>
+          </Tooltip>
+        </Table.Td>
+        <Table.Td>
+          <Text size="xs" ff="monospace" style={{ whiteSpace: 'nowrap' }}>
+            {formatNullableMs(arm.latency_p50_ms)} / {formatNullableMs(arm.latency_p95_ms)}
           </Text>
         </Table.Td>
         <Table.Td>
-          <Text size="xs" ff="monospace">
-            {formatNullablePercent(arm.json_error_rate, { isRatio: true })}
-          </Text>
+          <Tooltip
+            label={`${t('eval.replaySection.armMetrics.hitRate1')}: ${formatNullablePercent(arm.hit_rate_1, { isRatio: true })}`}
+          >
+            <Text size="xs" ff="monospace" style={{ whiteSpace: 'nowrap' }}>
+              {formatNullablePercent(arm.hit_rate_4, { isRatio: true })} /{' '}
+              {formatNullablePercent(arm.hit_rate_12, { isRatio: true })}
+            </Text>
+          </Tooltip>
         </Table.Td>
         <Table.Td>
-          <Text size="xs" ff="monospace">
-            {formatNullableMs(arm.latency_p50_ms)}
-          </Text>
-        </Table.Td>
-        <Table.Td>
-          <Text size="xs" ff="monospace">
-            {formatNullableMs(arm.latency_p95_ms)}
-          </Text>
-        </Table.Td>
-        <Table.Td>
-          <Text size="xs" ff="monospace">
-            {formatNullablePercent(arm.hit_rate_1, { isRatio: true })}
-          </Text>
-        </Table.Td>
-        <Table.Td>
-          <Text size="xs" ff="monospace">
-            {formatNullablePercent(arm.hit_rate_4, { isRatio: true })}
-          </Text>
-        </Table.Td>
-        <Table.Td>
-          <Text size="xs" ff="monospace">
-            {formatNullablePercent(arm.hit_rate_12, { isRatio: true })}
-          </Text>
-        </Table.Td>
-        <Table.Td>
-          <Text size="xs" ff="monospace">
-            {formatNullableNumber(arm.avg_sim_pnl_bps, 2, ' bps')}
-          </Text>
-        </Table.Td>
-        <Table.Td>
-          <Text size="xs" fw={600} ff="monospace">
-            {formatNullableNumber(arm.total_sim_pnl_bps, 2, ' bps')}
+          <Text size="xs" fw={600} ff="monospace" style={{ whiteSpace: 'nowrap' }}>
+            {formatNullableNumber(arm.avg_sim_pnl_bps, 2)} /{' '}
+            {formatNullableNumber(arm.total_sim_pnl_bps, 2)} bps
           </Text>
         </Table.Td>
       </Table.Tr>
@@ -668,12 +647,7 @@ export function LlmEvalPage() {
 
   return (
     <Stack gap="lg" miw={0} data-testid="llm-eval-page">
-      <Stack gap={2} miw={0}>
-        <Title order={3}>{t('eval.title')}</Title>
-        <Text size="sm" c="dimmed">
-          {t('eval.subtitle')}
-        </Text>
-      </Stack>
+      <Title order={3}>{t('eval.title')}</Title>
 
       {/* ==================== SECTION 1: LIVE / DRY-RUN ATTRIBUTION ==================== */}
       <Card withBorder radius="md" p="md" miw={0}>
@@ -852,9 +826,6 @@ export function LlmEvalPage() {
                     isRatio: false,
                   })}
                 </Text>
-                <Text size="xs" c="dimmed">
-                  MFE / MAE
-                </Text>
               </Card>
 
               <Card withBorder radius="sm" p="sm" miw={0}>
@@ -906,25 +877,35 @@ export function LlmEvalPage() {
               </Text>
             ) : (
               <>
-                <Table.ScrollContainer minWidth={780}>
+                <Table.ScrollContainer minWidth={640}>
                   <Table striped highlightOnHover verticalSpacing="xs">
                     <Table.Thead>
                       <Table.Tr>
-                        <Table.Th>{t('eval.liveSection.columns.promptHash')}</Table.Th>
-                        <Table.Th>{t('eval.liveSection.columns.provider')}</Table.Th>
-                        <Table.Th>{t('eval.liveSection.columns.trades')}</Table.Th>
-                        <Table.Th>{t('eval.liveSection.columns.realizedPnl')}</Table.Th>
-                        <Table.Th>{t('eval.liveSection.columns.winRate')}</Table.Th>
-                        <Table.Th>{t('eval.liveSection.columns.avgMfe')}</Table.Th>
-                        <Table.Th>{t('eval.liveSection.columns.avgMae')}</Table.Th>
-                        <Table.Th>{t('eval.liveSection.columns.filterAlpha4')}</Table.Th>
-                        <Table.Th>{t('eval.liveSection.columns.dodgedLoss4')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('eval.liveSection.columns.promptHash')}
+                        </Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('eval.liveSection.columns.provider')}
+                        </Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('eval.liveSection.columns.trades')}
+                        </Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('eval.liveSection.columns.realizedPnl')}
+                        </Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('eval.liveSection.columns.winRate')}
+                        </Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('eval.liveSection.columns.filterAlpha4')}
+                        </Table.Th>
                       </Table.Tr>
                     </Table.Thead>
                     <Table.Tbody>
                       {liveData.by_group.map((g) => {
                         const groupHasTrades = g.trades > 0;
                         const provLabel = providerNameMap.get(g.provider_id) ?? g.provider_id;
+                        const extraMetricsTooltip = `${t('eval.liveSection.columns.avgMfe')}: ${formatNullablePercent(groupHasTrades ? g.avg_mfe_pct : null, { isRatio: false })} · ${t('eval.liveSection.columns.avgMae')}: ${formatNullablePercent(groupHasTrades ? g.avg_mae_pct : null, { isRatio: false })} · ${t('eval.liveSection.columns.dodgedLoss4')}: ${formatNullablePercent(g.dodged_loss_rate_4, { isRatio: true })}`;
                         return (
                           <Table.Tr key={`${g.prompt_hash}:${g.provider_id}`}>
                             <Table.Td>
@@ -959,19 +940,21 @@ export function LlmEvalPage() {
                               </Text>
                             </Table.Td>
                             <Table.Td>
-                              <Text
-                                size="xs"
-                                ff="monospace"
-                                c={
-                                  groupHasTrades
-                                    ? g.realized_pnl_abs >= 0
-                                      ? 'teal'
-                                      : 'red'
-                                    : undefined
-                                }
-                              >
-                                {groupHasTrades ? formatNullableNumber(g.realized_pnl_abs, 4) : '—'}
-                              </Text>
+                              <Tooltip label={extraMetricsTooltip}>
+                                <Text
+                                  size="xs"
+                                  ff="monospace"
+                                  c={
+                                    groupHasTrades
+                                      ? g.realized_pnl_abs >= 0
+                                        ? 'teal'
+                                        : 'red'
+                                      : undefined
+                                  }
+                                >
+                                  {groupHasTrades ? formatNullableNumber(g.realized_pnl_abs, 4) : '—'}
+                                </Text>
+                              </Tooltip>
                             </Table.Td>
                             <Table.Td>
                               <Text size="xs" ff="monospace">
@@ -981,28 +964,11 @@ export function LlmEvalPage() {
                               </Text>
                             </Table.Td>
                             <Table.Td>
-                              <Text size="xs" ff="monospace">
-                                {formatNullablePercent(groupHasTrades ? g.avg_mfe_pct : null, {
-                                  isRatio: false,
-                                })}
-                              </Text>
-                            </Table.Td>
-                            <Table.Td>
-                              <Text size="xs" ff="monospace">
-                                {formatNullablePercent(groupHasTrades ? g.avg_mae_pct : null, {
-                                  isRatio: false,
-                                })}
-                              </Text>
-                            </Table.Td>
-                            <Table.Td>
-                              <Text size="xs" ff="monospace">
-                                {formatNullablePercent(g.filter_alpha_4, { isRatio: true })}
-                              </Text>
-                            </Table.Td>
-                            <Table.Td>
-                              <Text size="xs" ff="monospace">
-                                {formatNullablePercent(g.dodged_loss_rate_4, { isRatio: true })}
-                              </Text>
+                              <Tooltip label={extraMetricsTooltip}>
+                                <Text size="xs" ff="monospace">
+                                  {formatNullablePercent(g.filter_alpha_4, { isRatio: true })}
+                                </Text>
+                              </Tooltip>
                             </Table.Td>
                           </Table.Tr>
                         );
@@ -1071,18 +1037,28 @@ export function LlmEvalPage() {
               {t('eval.replaySection.emptyRuns')}
             </Text>
           ) : (
-            <Table.ScrollContainer minWidth={920}>
+            <Table.ScrollContainer minWidth={680}>
               <Table striped highlightOnHover verticalSpacing="xs">
                 <Table.Thead>
                   <Table.Tr>
-                    <Table.Th>{t('eval.replaySection.columns.name')}</Table.Th>
-                    <Table.Th>{t('eval.replaySection.columns.status')}</Table.Th>
-                    <Table.Th>{t('eval.replaySection.columns.progress')}</Table.Th>
-                    <Table.Th>{t('eval.replaySection.columns.armA')}</Table.Th>
-                    <Table.Th>{t('eval.replaySection.columns.armB')}</Table.Th>
-                    <Table.Th>{t('eval.replaySection.columns.gates')}</Table.Th>
-                    <Table.Th>{t('eval.replaySection.columns.pnlDelta')}</Table.Th>
-                    <Table.Th>{t('eval.replaySection.columns.actions')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                      {t('eval.replaySection.columns.name')}
+                    </Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                      {t('eval.replaySection.columns.status')}
+                    </Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                      {t('eval.replaySection.columns.progress')}
+                    </Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                      {t('eval.replaySection.columns.gates')}
+                    </Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                      {t('eval.replaySection.columns.pnlDelta')}
+                    </Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                      {t('eval.replaySection.columns.actions')}
+                    </Table.Th>
                   </Table.Tr>
                 </Table.Thead>
                 <Table.Tbody>
@@ -1092,6 +1068,14 @@ export function LlmEvalPage() {
                     const progressRatio = safeRatio(run.completed_samples, run.total_samples);
                     const progressPct = progressRatio !== null ? Math.min(100, progressRatio * 100) : 0;
                     const isRunning = run.status === 'running' || run.status === 'pending';
+                    const armALabel = `${providerNameMap.get(run.arm_a_provider_id) ?? shortHash(run.arm_a_provider_id, 8)} / ${promptLabelMap.get(run.arm_a_prompt_id) ?? shortHash(run.arm_a_prompt_id, 8)}`;
+                    const armBLabel =
+                      run.arm_b_provider_id || run.arm_b_prompt_id
+                        ? `${run.arm_b_provider_id ? (providerNameMap.get(run.arm_b_provider_id) ?? shortHash(run.arm_b_provider_id, 8)) : '—'} / ${run.arm_b_prompt_id ? (promptLabelMap.get(run.arm_b_prompt_id) ?? shortHash(run.arm_b_prompt_id, 8)) : '—'}`
+                        : null;
+                    const runTooltip = armBLabel
+                      ? `${run.name} | ${t('eval.replaySection.armA')}: ${armALabel} | ${t('eval.replaySection.armB')}: ${armBLabel}`
+                      : `${run.name} | ${t('eval.replaySection.armA')}: ${armALabel}`;
 
                     return (
                       <Table.Tr
@@ -1101,14 +1085,19 @@ export function LlmEvalPage() {
                         data-testid={`eval-run-row-${run.id}`}
                       >
                         <Table.Td>
-                          <Tooltip label={run.name}>
-                            <Text size="xs" fw={600} truncate="end" maw={180}>
+                          <Tooltip label={runTooltip}>
+                            <Text size="xs" fw={600} truncate="end" maw={220}>
                               {run.name}
                             </Text>
                           </Tooltip>
                         </Table.Td>
                         <Table.Td>
-                          <Badge size="xs" color={evalStatusBadgeColor(run.status)} variant="light">
+                          <Badge
+                            size="xs"
+                            color={evalStatusBadgeColor(run.status)}
+                            variant="light"
+                            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                          >
                             {t(`evalStatuses.${run.status}`, { defaultValue: run.status })}
                           </Badge>
                         </Table.Td>
@@ -1126,44 +1115,11 @@ export function LlmEvalPage() {
                           </Stack>
                         </Table.Td>
                         <Table.Td>
-                          <Stack gap={0}>
-                            <Text size="xs" truncate="end" maw={150}>
-                              {providerNameMap.get(run.arm_a_provider_id) ??
-                                shortHash(run.arm_a_provider_id, 8)}
-                            </Text>
-                            <Text size="xs" c="dimmed" truncate="end" maw={150}>
-                              {promptLabelMap.get(run.arm_a_prompt_id) ??
-                                shortHash(run.arm_a_prompt_id, 8)}
-                            </Text>
-                          </Stack>
-                        </Table.Td>
-                        <Table.Td>
-                          {run.arm_b_provider_id || run.arm_b_prompt_id ? (
-                            <Stack gap={0}>
-                              <Text size="xs" truncate="end" maw={150}>
-                                {run.arm_b_provider_id
-                                  ? (providerNameMap.get(run.arm_b_provider_id) ??
-                                    shortHash(run.arm_b_provider_id, 8))
-                                  : '—'}
-                              </Text>
-                              <Text size="xs" c="dimmed" truncate="end" maw={150}>
-                                {run.arm_b_prompt_id
-                                  ? (promptLabelMap.get(run.arm_b_prompt_id) ??
-                                    shortHash(run.arm_b_prompt_id, 8))
-                                  : '—'}
-                              </Text>
-                            </Stack>
-                          ) : (
-                            <Text size="xs" c="dimmed">
-                              —
-                            </Text>
-                          )}
-                        </Table.Td>
-                        <Table.Td>
                           <Badge
                             size="xs"
                             color={gate.color}
                             variant="filled"
+                            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
                             data-testid={`eval-gate-badge-${run.id}`}
                           >
                             {gate.label}
@@ -1250,7 +1206,11 @@ export function LlmEvalPage() {
                   </Text>
                   {selectedRunParsed?.feeStressMultiplier !== null &&
                   selectedRunParsed?.feeStressMultiplier !== undefined ? (
-                    <Badge size="xs" variant="outline">
+                    <Badge
+                      size="xs"
+                      variant="outline"
+                      style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                    >
                       Fee Stress ×{selectedRunParsed.feeStressMultiplier}
                     </Badge>
                   ) : null}
@@ -1279,21 +1239,28 @@ export function LlmEvalPage() {
                 ) : null}
 
                 {selectedRunParsed?.armA ? (
-                  <Table.ScrollContainer minWidth={760}>
+                  <Table.ScrollContainer minWidth={640}>
                     <Table verticalSpacing="xs">
                       <Table.Thead>
                         <Table.Tr>
-                          <Table.Th>{t('eval.replaySection.armMetrics.arm')}</Table.Th>
-                          <Table.Th>{t('eval.replaySection.armMetrics.samples')}</Table.Th>
-                          <Table.Th>{t('eval.replaySection.armMetrics.jsonValidRate')}</Table.Th>
-                          <Table.Th>{t('eval.replaySection.armMetrics.jsonErrorRate')}</Table.Th>
-                          <Table.Th>{t('eval.replaySection.armMetrics.latencyP50')}</Table.Th>
-                          <Table.Th>{t('eval.replaySection.armMetrics.latencyP95')}</Table.Th>
-                          <Table.Th>{t('eval.replaySection.armMetrics.hitRate1')}</Table.Th>
-                          <Table.Th>{t('eval.replaySection.armMetrics.hitRate4')}</Table.Th>
-                          <Table.Th>{t('eval.replaySection.armMetrics.hitRate12')}</Table.Th>
-                          <Table.Th>{t('eval.replaySection.armMetrics.avgSimPnlBps')}</Table.Th>
-                          <Table.Th>{t('eval.replaySection.armMetrics.totalSimPnlBps')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.replaySection.armMetrics.arm')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.replaySection.armMetrics.samples')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.replaySection.armMetrics.jsonValidRate')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.replaySection.armMetrics.latency')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.replaySection.armMetrics.hitRate')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.replaySection.armMetrics.simPnl')}
+                          </Table.Th>
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
@@ -1378,13 +1345,13 @@ export function LlmEvalPage() {
               <NumberInput
                 label={t('eval.replaySection.launchModal.limitLabel')}
                 min={1}
-                max={1000}
+                max={2000}
                 {...launchForm.getInputProps('limit')}
               />
               <NumberInput
                 label={t('eval.replaySection.launchModal.feeStressLabel')}
-                min={0}
-                max={10}
+                min={1}
+                max={5}
                 step={0.1}
                 decimalScale={2}
                 {...launchForm.getInputProps('fee_stress_multiplier')}
@@ -1392,7 +1359,7 @@ export function LlmEvalPage() {
               <NumberInput
                 label={t('eval.replaySection.launchModal.minSamplesLabel')}
                 min={1}
-                max={1000}
+                max={2000}
                 {...launchForm.getInputProps('min_samples')}
               />
               <NumberInput
@@ -1429,7 +1396,12 @@ export function LlmEvalPage() {
               <Text fw={700}>
                 {t('eval.replaySection.samplesDrawer.title', { name: syncedDrawerRun.name })}
               </Text>
-              <Badge size="xs" color={evalStatusBadgeColor(syncedDrawerRun.status)} variant="light">
+              <Badge
+                size="xs"
+                color={evalStatusBadgeColor(syncedDrawerRun.status)}
+                variant="light"
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+              >
                 {t(`evalStatuses.${syncedDrawerRun.status}`, {
                   defaultValue: syncedDrawerRun.status,
                 })}
@@ -1441,52 +1413,55 @@ export function LlmEvalPage() {
       >
         {syncedDrawerRun ? (
           <Stack gap="md" miw={0}>
-            <Group justify="space-between" wrap="wrap" gap="xs">
-              <Group gap="xs" wrap="wrap">
-                <Text size="xs" fw={600} c="dimmed">
-                  {t('eval.replaySection.samplesDrawer.clientGateTitle')}:
-                </Text>
-                <Badge
-                  size="xs"
-                  variant="light"
-                  color={
-                    clientGateChecks.armA.status === 'passed'
-                      ? 'teal'
-                      : clientGateChecks.armA.status === 'insufficient'
-                        ? 'orange'
-                        : 'red'
-                  }
-                >
-                  {t('eval.replaySection.samplesDrawer.armAGate')}: {clientGateChecks.armA.status}
-                </Badge>
-                {clientGateChecks.armB ? (
-                  <Badge
-                    size="xs"
-                    variant="light"
-                    color={
-                      clientGateChecks.armB.status === 'passed'
-                        ? 'teal'
-                        : clientGateChecks.armB.status === 'insufficient'
-                          ? 'orange'
-                          : 'red'
-                    }
-                  >
-                    {t('eval.replaySection.samplesDrawer.armBGate')}: {clientGateChecks.armB.status}
-                  </Badge>
-                ) : null}
-              </Group>
+            {(() => {
+              const drawerGate = resolveRunGateDisplay(syncedDrawerRun, t);
+              return (
+                <Group justify="space-between" wrap="wrap" gap="xs">
+                  <Group gap="xs" wrap="wrap">
+                    <Text size="xs" fw={600} c="dimmed">
+                      {t('eval.replaySection.samplesDrawer.serverGateTitle')}:
+                    </Text>
+                    <Badge
+                      size="xs"
+                      variant="filled"
+                      color={drawerGate.color}
+                      style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                    >
+                      {drawerGate.label}
+                    </Badge>
+                  </Group>
 
-              {resolveRunGateDisplay(syncedDrawerRun, t).canPromote ? (
-                <Button
-                  size="xs"
-                  color="teal"
-                  leftSection={<IconTrophy size={14} />}
-                  onClick={() => void handleActivateWinningPrompt(syncedDrawerRun)}
-                >
-                  {t('eval.replaySection.activateWinnerButton')}
-                </Button>
-              ) : null}
-            </Group>
+                  {drawerGate.canPromote ? (
+                    <Button
+                      size="xs"
+                      color="teal"
+                      leftSection={<IconTrophy size={14} />}
+                      onClick={() => void handleActivateWinningPrompt(syncedDrawerRun)}
+                    >
+                      {t('eval.replaySection.activateWinnerButton')}
+                    </Button>
+                  ) : null}
+                </Group>
+              );
+            })()}
+
+            {syncedDrawerRun.gate_reasons.length > 0 ? (
+              <Alert
+                color={
+                  syncedDrawerRun.passed_gates && syncedDrawerRun.completed_samples > 0
+                    ? 'teal'
+                    : 'orange'
+                }
+                variant="light"
+                title={t('eval.replaySection.gateReasonsTitle')}
+              >
+                <List size="xs" spacing={2}>
+                  {syncedDrawerRun.gate_reasons.map((reason, idx) => (
+                    <List.Item key={idx}>{reason}</List.Item>
+                  ))}
+                </List>
+              </Alert>
+            ) : null}
 
             {samplesError ? (
               <Alert color="red" variant="light" icon={<IconAlertTriangle size={16} />}>
@@ -1506,125 +1481,107 @@ export function LlmEvalPage() {
               </Text>
             ) : (
               <>
-                <Table.ScrollContainer minWidth={980}>
+                <Table.ScrollContainer minWidth={620}>
                   <Table striped highlightOnHover verticalSpacing="xs">
                     <Table.Thead>
                       <Table.Tr>
-                        <Table.Th>{t('eval.replaySection.samplesDrawer.columns.arm')}</Table.Th>
-                        <Table.Th>{t('eval.replaySection.samplesDrawer.columns.pair')}</Table.Th>
-                        <Table.Th>{t('eval.replaySection.samplesDrawer.columns.action')}</Table.Th>
-                        <Table.Th>
-                          {t('eval.replaySection.samplesDrawer.columns.confidence')}
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('eval.replaySection.samplesDrawer.columns.arm')}
                         </Table.Th>
-                        <Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('eval.replaySection.samplesDrawer.columns.pair')}
+                        </Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('eval.replaySection.samplesDrawer.columns.decision')}
+                        </Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
                           {t('eval.replaySection.samplesDrawer.columns.errorClass')}
                         </Table.Th>
-                        <Table.Th>{t('eval.replaySection.samplesDrawer.columns.latency')}</Table.Th>
-                        <Table.Th>
-                          {t('eval.replaySection.samplesDrawer.columns.refPrice')}
-                        </Table.Th>
-                        <Table.Th>{t('eval.replaySection.samplesDrawer.columns.fwd1')}</Table.Th>
-                        <Table.Th>{t('eval.replaySection.samplesDrawer.columns.fwd4')}</Table.Th>
-                        <Table.Th>{t('eval.replaySection.samplesDrawer.columns.fwd12')}</Table.Th>
-                        <Table.Th>{t('eval.replaySection.samplesDrawer.columns.hits')}</Table.Th>
-                        <Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
                           {t('eval.replaySection.samplesDrawer.columns.simPnlBps')}
                         </Table.Th>
-                        <Table.Th>{t('eval.replaySection.samplesDrawer.columns.trace')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                          {t('eval.replaySection.samplesDrawer.columns.trace')}
+                        </Table.Th>
                       </Table.Tr>
                     </Table.Thead>
                     <Table.Tbody>
-                      {samples.map((s) => (
-                        <Table.Tr key={s.id}>
-                          <Table.Td>
-                            <Badge
-                              size="xs"
-                              variant="filled"
-                              color={s.arm === 'B' ? 'teal' : 'blue'}
-                            >
-                              {s.arm}
-                            </Badge>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text size="xs" fw={600}>
-                              {s.pair}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Badge size="xs" color={actionBadgeColor(s.action)} variant="light">
-                              {s.action.toUpperCase()}
-                            </Badge>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text size="xs" ff="monospace">
-                              {formatNullablePercent(s.confidence, { isRatio: true, decimals: 1 })}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Badge size="xs" color={errorBadgeColor(s.error_class)} variant="light">
-                              {s.error_class}
-                            </Badge>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text size="xs" ff="monospace">
-                              {formatNullableMs(s.total_ms)}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text size="xs" ff="monospace">
-                              {formatNullableNumber(s.ref_price, 4)}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text size="xs" ff="monospace">
-                              {formatNullablePercent(s.forward_ret_1, { isRatio: true })}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text size="xs" ff="monospace">
-                              {formatNullablePercent(s.forward_ret_4, { isRatio: true })}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text size="xs" ff="monospace">
-                              {formatNullablePercent(s.forward_ret_12, { isRatio: true })}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text size="xs" ff="monospace">
-                              {formatHitCell(s.hit_1)}/{formatHitCell(s.hit_4)}/
-                              {formatHitCell(s.hit_12)}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Text
-                              size="xs"
-                              ff="monospace"
-                              fw={600}
-                              c={
-                                s.sim_pnl_bps !== null
-                                  ? s.sim_pnl_bps > 0
-                                    ? 'teal'
-                                    : s.sim_pnl_bps < 0
-                                      ? 'red'
+                      {samples.map((s) => {
+                        const detailTooltip = `${t('eval.replaySection.samplesDrawer.refPrice')}: ${formatNullableNumber(s.ref_price, 4)} · ${t('eval.replaySection.samplesDrawer.latency')}: ${formatNullableMs(s.total_ms)} · ${t('eval.replaySection.samplesDrawer.fwd1')}/${t('eval.replaySection.samplesDrawer.fwd4')}/${t('eval.replaySection.samplesDrawer.fwd12')}: ${formatNullablePercent(s.forward_ret_1, { isRatio: true })}/${formatNullablePercent(s.forward_ret_4, { isRatio: true })}/${formatNullablePercent(s.forward_ret_12, { isRatio: true })} · ${t('eval.replaySection.samplesDrawer.hits')}: ${formatHitCell(s.hit_1)}/${formatHitCell(s.hit_4)}/${formatHitCell(s.hit_12)}`;
+                        return (
+                          <Table.Tr key={s.id}>
+                            <Table.Td>
+                              <Badge
+                                size="xs"
+                                variant="filled"
+                                color={s.arm === 'B' ? 'teal' : 'blue'}
+                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                              >
+                                {s.arm}
+                              </Badge>
+                            </Table.Td>
+                            <Table.Td>
+                              <Text size="xs" fw={600} style={{ whiteSpace: 'nowrap' }}>
+                                {s.pair}
+                              </Text>
+                            </Table.Td>
+                            <Table.Td>
+                              <Group gap={6} wrap="nowrap">
+                                <Badge
+                                  size="xs"
+                                  color={actionBadgeColor(s.action)}
+                                  variant="light"
+                                  style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                                >
+                                  {s.action.toUpperCase()}
+                                </Badge>
+                                <Text size="xs" ff="monospace">
+                                  {formatNullablePercent(s.confidence, { isRatio: true, decimals: 1 })}
+                                </Text>
+                              </Group>
+                            </Table.Td>
+                            <Table.Td>
+                              <Badge
+                                size="xs"
+                                color={errorBadgeColor(s.error_class)}
+                                variant="light"
+                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                              >
+                                {s.error_class}
+                              </Badge>
+                            </Table.Td>
+                            <Table.Td>
+                              <Tooltip label={detailTooltip}>
+                                <Text
+                                  size="xs"
+                                  ff="monospace"
+                                  fw={600}
+                                  c={
+                                    s.sim_pnl_bps !== null
+                                      ? s.sim_pnl_bps > 0
+                                        ? 'teal'
+                                        : s.sim_pnl_bps < 0
+                                          ? 'red'
+                                          : undefined
                                       : undefined
-                                  : undefined
-                              }
-                            >
-                              {formatNullableNumber(s.sim_pnl_bps, 2)}
-                            </Text>
-                          </Table.Td>
-                          <Table.Td>
-                            <Button
-                              size="compact-xs"
-                              variant="subtle"
-                              onClick={() => setInspectTraceId(s.source_trace_id)}
-                            >
-                              {shortHash(s.source_trace_id, 8)}
-                            </Button>
-                          </Table.Td>
-                        </Table.Tr>
-                      ))}
+                                  }
+                                >
+                                  {formatNullableNumber(s.sim_pnl_bps, 2)}
+                                </Text>
+                              </Tooltip>
+                            </Table.Td>
+                            <Table.Td>
+                              <Button
+                                size="compact-xs"
+                                variant="subtle"
+                                onClick={() => setInspectTraceId(s.source_trace_id)}
+                              >
+                                {shortHash(s.source_trace_id, 8)}
+                              </Button>
+                            </Table.Td>
+                          </Table.Tr>
+                        );
+                      })}
                     </Table.Tbody>
                   </Table>
                 </Table.ScrollContainer>

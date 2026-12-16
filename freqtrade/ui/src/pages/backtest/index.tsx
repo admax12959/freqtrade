@@ -44,9 +44,7 @@ export function BacktestPage() {
 
   const runMode = runtime?.runMode ?? 'unknown';
   const showConfig = runtime?.showConfig ?? null;
-  const canRunWebserver = Boolean(
-    activeBotId && (runMode === 'webserver' || runMode === 'unknown'),
-  );
+  const canRunWebserver = Boolean(activeBotId && runMode === 'webserver');
 
   const [activeTab, setActiveTab] = useState<string | null>('runner');
   const [strategies, setStrategies] = useState<string[]>([]);
@@ -126,18 +124,21 @@ export function BacktestPage() {
                   size="sm"
                   variant="light"
                   color={runMode === 'webserver' ? 'teal' : 'yellow'}
+                  style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
                 >
                   {tc(`runmode.${runMode}`)}
                 </Badge>
                 {canRunWebserver ? (
-                  <Badge size="sm" variant="outline" color="gray">
+                  <Badge
+                    size="sm"
+                    variant="outline"
+                    color="gray"
+                    style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  >
                     {t('page.availablePairsBadge', { count: availablePairs.length })}
                   </Badge>
                 ) : null}
               </Group>
-              <Text size="xs" c="dimmed">
-                {t('page.subtitle')}
-              </Text>
             </Stack>
 
             <Button
@@ -160,11 +161,11 @@ export function BacktestPage() {
           allowReadOnlyDegraded
         >
           <Tabs
+            key={activeBotId}
             value={activeTab}
             onChange={setActiveTab}
             variant="outline"
             radius="md"
-            keepMounted={false}
           >
             <Tabs.List mb="md">
               <Tabs.Tab value="runner" leftSection={<IconChartCandle size={15} />}>

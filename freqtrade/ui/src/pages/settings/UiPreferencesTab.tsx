@@ -36,24 +36,14 @@ export function UiPreferencesTab() {
   return (
     <Card withBorder radius="md" p="lg">
       <Stack gap="md">
-        <Stack gap={2}>
-          <Title order={5}>{t('settings.ui.sectionTitle')}</Title>
-          <Text size="xs" c="dimmed">
-            {t('settings.ui.sectionDesc')}
-          </Text>
-        </Stack>
+        <Title order={5}>{t('settings.ui.sectionTitle')}</Title>
 
         <Divider />
 
         <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-          <Stack gap={2} maw={480}>
-            <Text size="sm" fw={500}>
-              {t('settings.ui.localeLabel')}
-            </Text>
-            <Text size="xs" c="dimmed">
-              {t('settings.ui.localeDesc')}
-            </Text>
-          </Stack>
+          <Text size="sm" fw={500}>
+            {t('settings.ui.localeLabel')}
+          </Text>
           <SegmentedControl
             aria-label={t('settings.ui.localeLabel')}
             value={locale}
@@ -68,14 +58,9 @@ export function UiPreferencesTab() {
         <Divider />
 
         <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-          <Stack gap={2} maw={480}>
-            <Text size="sm" fw={500}>
-              {t('settings.ui.colorSchemeLabel')}
-            </Text>
-            <Text size="xs" c="dimmed">
-              {t('settings.ui.colorSchemeDesc')}
-            </Text>
-          </Stack>
+          <Text size="sm" fw={500}>
+            {t('settings.ui.colorSchemeLabel')}
+          </Text>
           <SegmentedControl
             aria-label={t('settings.ui.colorSchemeLabel')}
             value={colorScheme}
@@ -91,14 +76,9 @@ export function UiPreferencesTab() {
         <Divider />
 
         <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-          <Stack gap={2} maw={480}>
-            <Text size="sm" fw={500}>
-              {t('settings.ui.tradeLayoutLabel')}
-            </Text>
-            <Text size="xs" c="dimmed">
-              {t('settings.ui.tradeLayoutDesc')}
-            </Text>
-          </Stack>
+          <Text size="sm" fw={500}>
+            {t('settings.ui.tradeLayoutLabel')}
+          </Text>
           <SegmentedControl
             aria-label={t('settings.ui.tradeLayoutLabel')}
             value={tradeLayout}
@@ -114,14 +94,9 @@ export function UiPreferencesTab() {
         <Divider />
 
         <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-          <Stack gap={2} maw={480}>
-            <Text size="sm" fw={500}>
-              {t('settings.ui.autoRefreshLabel')}
-            </Text>
-            <Text size="xs" c="dimmed">
-              {t('settings.ui.autoRefreshDesc')}
-            </Text>
-          </Stack>
+          <Text size="sm" fw={500}>
+            {t('settings.ui.autoRefreshLabel')}
+          </Text>
           <NumberInput
             aria-label={t('settings.ui.autoRefreshLabel')}
             value={autoRefreshMs}
@@ -141,14 +116,9 @@ export function UiPreferencesTab() {
         <Divider />
 
         <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-          <Stack gap={2} maw={480}>
-            <Text size="sm" fw={500}>
-              {t('settings.ui.llmAutoRefreshLabel')}
-            </Text>
-            <Text size="xs" c="dimmed">
-              {t('settings.ui.llmAutoRefreshDesc')}
-            </Text>
-          </Stack>
+          <Text size="sm" fw={500}>
+            {t('settings.ui.llmAutoRefreshLabel')}
+          </Text>
           <Switch
             aria-label={t('settings.ui.llmAutoRefreshLabel')}
             checked={llmLogsAutoRefresh}

@@ -26,7 +26,14 @@ export function buildWsUrl(baseUrl: string, token: string): string {
     const loc = typeof window !== 'undefined' ? window.location : { origin: 'http://127.0.0.1:8080' };
     originUrl = new URL(loc.origin);
   } else {
-    originUrl = new URL(normalized);
+    try {
+      originUrl = new URL(normalized);
+    } catch {
+      throw new Error(`Invalid bot baseUrl: ${baseUrl}`);
+    }
+    if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') {
+      throw new Error(`Invalid bot baseUrl protocol: ${originUrl.protocol}`);
+    }
   }
   const protocol = originUrl.protocol === 'https:' ? 'wss:' : 'ws:';
   const basePath = originUrl.pathname.replace(/\/+$/, '');
@@ -44,8 +51,12 @@ export interface BotWsCallbacks {
 
 interface BotSocketRuntime {
   ws: WebSocket | null;
+  activeUrl: string | null;
   status: BotWsStatus;
   attempt: number;
+  auth1008Count: number;
+  bypassWsToken: boolean;
+  opening: boolean;
   stopped: boolean;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   silenceTimer: ReturnType<typeof setTimeout> | null;
@@ -90,11 +101,26 @@ export class BotWsManager {
     }
 
     let rt = this.sockets.get(botId);
+    if (rt && !rt.stopped) {
+      const candidateToken = (!rt.bypassWsToken && bot.wsToken) ? bot.wsToken : bot.accessToken;
+      if (candidateToken && (rt.opening || (rt.ws && (rt.ws.readyState === WebSocket.OPEN || rt.ws.readyState === WebSocket.CONNECTING)))) {
+        try {
+          const expectedUrl = buildWsUrl(bot.baseUrl, candidateToken);
+          if (rt.activeUrl === expectedUrl) {
+            return;
+          }
+        } catch {
+          // Proceed to openSocket error handling
+        }
+      }
+    }
     if (!rt) {
       rt = this.createRuntime();
       this.sockets.set(botId, rt);
     }
     rt.stopped = false;
+    rt.auth1008Count = 0;
+    rt.bypassWsToken = false;
     void this.openSocket(botId, rt);
   }
 
@@ -149,8 +175,12 @@ export class BotWsManager {
   private createRuntime(): BotSocketRuntime {
     return {
       ws: null,
+      activeUrl: null,
       status: 'disconnected',
       attempt: 0,
+      auth1008Count: 0,
+      bypassWsToken: false,
+      opening: false,
       stopped: false,
       reconnectTimer: null,
       silenceTimer: null,
@@ -203,12 +233,16 @@ export class BotWsManager {
     }, WS_REST_FALLBACK_INTERVAL_MS);
   }
 
-  private async resolveWsToken(botId: string, forceRefresh = false): Promise<string | null> {
+  private async resolveWsToken(
+    botId: string,
+    rt: BotSocketRuntime,
+    forceRefresh = false,
+  ): Promise<string | null> {
     const bot = this.callbacks?.getBot(botId);
     if (!bot) {
       return null;
     }
-    if (bot.wsToken) {
+    if (bot.wsToken && !rt.bypassWsToken) {
       return bot.wsToken;
     }
     if (bot.authMode === 'basic' && !bot.refreshToken) {
@@ -236,9 +270,11 @@ export class BotWsManager {
       return;
     }
 
+    rt.opening = true;
     this.setStatus(botId, rt.attempt > 0 ? 'reconnecting' : 'connecting');
 
-    const token = await this.resolveWsToken(botId, forceRefresh);
+    const token = await this.resolveWsToken(botId, rt, forceRefresh);
+    rt.opening = false;
     if (rt.stopped) {
       return;
     }
@@ -248,13 +284,25 @@ export class BotWsManager {
       return;
     }
 
-    const wsUrl = buildWsUrl(bot.baseUrl, token);
+    let wsUrl: string;
+    try {
+      wsUrl = buildWsUrl(bot.baseUrl, token);
+    } catch {
+      this.startRestFallback(botId, rt);
+      return;
+    }
+    rt.activeUrl = wsUrl;
     if (rt.ws) {
       try {
+        rt.ws.onopen = null;
+        rt.ws.onmessage = null;
+        rt.ws.onerror = null;
+        rt.ws.onclose = null;
         rt.ws.close();
       } catch {
         // Ignore
       }
+      rt.ws = null;
     }
 
     let socket: WebSocket;
@@ -275,9 +323,10 @@ export class BotWsManager {
         rt.restFallbackTimer = null;
       }
       rt.attempt = 0;
+      rt.auth1008Count = 0;
       this.setStatus(botId, 'connected');
       socket.send(JSON.stringify({ type: 'subscribe', data: [...WS_SUBSCRIPTION_TOPICS] }));
-      socket.send(JSON.stringify({ type: 'whitelist', data: '' }));
+      socket.send(JSON.stringify({ type: 'whitelist' }));
       this.armSilenceWatchdog(botId, rt);
     };
 
@@ -308,6 +357,7 @@ export class BotWsManager {
         return;
       }
       rt.ws = null;
+      rt.activeUrl = null;
       if (rt.silenceTimer) {
         clearTimeout(rt.silenceTimer);
         rt.silenceTimer = null;
@@ -317,6 +367,21 @@ export class BotWsManager {
         rt.probeTimeoutTimer = null;
       }
       const isPolicyAuthClose = event.code === 1008;
+      if (isPolicyAuthClose) {
+        rt.auth1008Count += 1;
+        const curBot = cb.getBot(botId);
+        if (curBot?.wsToken && !rt.bypassWsToken) {
+          if (curBot.authMode === 'jwt' && (curBot.accessToken || curBot.refreshToken)) {
+            rt.bypassWsToken = true;
+          } else {
+            this.startRestFallback(botId, rt);
+            return;
+          }
+        } else if (rt.auth1008Count >= 2) {
+          this.startRestFallback(botId, rt);
+          return;
+        }
+      }
       this.scheduleReconnect(botId, rt, isPolicyAuthClose);
     };
   }
@@ -332,7 +397,7 @@ export class BotWsManager {
       // Valid Freqtrade WS request (never illegal {"type":"ping"})
       rt.awaitingProbeReply = true;
       try {
-        rt.ws.send(JSON.stringify({ type: 'whitelist', data: '' }));
+        rt.ws.send(JSON.stringify({ type: 'whitelist' }));
       } catch {
         this.scheduleReconnect(botId, rt, false);
         return;

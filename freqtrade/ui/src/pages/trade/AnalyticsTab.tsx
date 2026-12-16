@@ -132,8 +132,8 @@ export function AnalyticsTab({ botId }: AnalyticsTabProps) {
           type: 'bar',
           data: top
             .map((p) => ({
-              value: Number(p.profit_pct.toFixed(2)),
-              itemStyle: { color: p.profit_pct >= 0 ? 'teal' : 'crimson' },
+              value: Number((p.profit_pct ?? 0).toFixed(2)),
+              itemStyle: { color: (p.profit_pct ?? 0) >= 0 ? 'teal' : 'crimson' },
             }))
             .reverse(),
         },
@@ -198,10 +198,10 @@ export function AnalyticsTab({ botId }: AnalyticsTabProps) {
               <Table striped highlightOnHover verticalSpacing="xs">
                 <Table.Thead>
                   <Table.Tr>
-                    <Table.Th>{t('trade.colPair')}</Table.Th>
-                    <Table.Th>{t('dashboard.trades')}</Table.Th>
-                    <Table.Th>{t('dashboard.relProfit')}</Table.Th>
-                    <Table.Th>{t('dashboard.absProfit')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colPair')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.trades')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.relProfit')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.absProfit')}</Table.Th>
                   </Table.Tr>
                 </Table.Thead>
                 <Table.Tbody>
@@ -243,10 +243,10 @@ export function AnalyticsTab({ botId }: AnalyticsTabProps) {
                 <Table striped verticalSpacing="xs">
                   <Table.Thead>
                     <Table.Tr>
-                      <Table.Th>{t('trade.colEnterTag')}</Table.Th>
-                      <Table.Th>{t('dashboard.trades')}</Table.Th>
-                      <Table.Th>{t('dashboard.relProfit')}</Table.Th>
-                      <Table.Th>{t('dashboard.absProfit')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colEnterTag')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.trades')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.relProfit')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.absProfit')}</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
@@ -283,10 +283,10 @@ export function AnalyticsTab({ botId }: AnalyticsTabProps) {
                 <Table striped verticalSpacing="xs">
                   <Table.Thead>
                     <Table.Tr>
-                      <Table.Th>{t('trade.colExitReason')}</Table.Th>
-                      <Table.Th>{t('dashboard.trades')}</Table.Th>
-                      <Table.Th>{t('dashboard.relProfit')}</Table.Th>
-                      <Table.Th>{t('dashboard.absProfit')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colExitReason')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.trades')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.relProfit')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.absProfit')}</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
@@ -323,10 +323,10 @@ export function AnalyticsTab({ botId }: AnalyticsTabProps) {
                 <Table striped verticalSpacing="xs">
                   <Table.Thead>
                     <Table.Tr>
-                      <Table.Th>{t('trade.analyticsMixTags')}</Table.Th>
-                      <Table.Th>{t('dashboard.trades')}</Table.Th>
-                      <Table.Th>{t('dashboard.relProfit')}</Table.Th>
-                      <Table.Th>{t('dashboard.absProfit')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.analyticsMixTags')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.trades')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.relProfit')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.absProfit')}</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
@@ -364,16 +364,26 @@ export function AnalyticsTab({ botId }: AnalyticsTabProps) {
                 {t('trade.analyticsDurations')}
               </Title>
               <SimpleGrid cols={{ base: 1, sm: 3 }}>
-                {Object.entries(stats.durations ?? {}).map(([bucket, val]) => (
-                  <Stack key={bucket} gap={2}>
-                    <Text size="xs" c="dimmed">
-                      {bucket}
-                    </Text>
-                    <Text size="md" fw={700} ff="monospace">
-                      {formatDurationSeconds(val)}
-                    </Text>
-                  </Stack>
-                ))}
+                {Object.entries(stats.durations ?? {}).map(([bucket, val]) => {
+                  const label =
+                    bucket === 'wins'
+                      ? t('trade.analyticsWins')
+                      : bucket === 'losses'
+                        ? t('trade.analyticsLosses')
+                        : bucket === 'draws'
+                          ? t('trade.analyticsDraws')
+                          : bucket;
+                  return (
+                    <Stack key={bucket} gap={2}>
+                      <Text size="xs" c="dimmed">
+                        {label}
+                      </Text>
+                      <Text size="md" fw={700} ff="monospace">
+                        {formatDurationSeconds(val)}
+                      </Text>
+                    </Stack>
+                  );
+                })}
               </SimpleGrid>
             </Card>
 
@@ -390,10 +400,10 @@ export function AnalyticsTab({ botId }: AnalyticsTabProps) {
                   <Table striped verticalSpacing="xs">
                     <Table.Thead>
                       <Table.Tr>
-                        <Table.Th>{t('trade.colExitReason')}</Table.Th>
-                        <Table.Th>{t('trade.analyticsWins')}</Table.Th>
-                        <Table.Th>{t('trade.analyticsDraws')}</Table.Th>
-                        <Table.Th>{t('trade.analyticsLosses')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colExitReason')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.analyticsWins')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.analyticsDraws')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.analyticsLosses')}</Table.Th>
                       </Table.Tr>
                     </Table.Thead>
                     <Table.Tbody>

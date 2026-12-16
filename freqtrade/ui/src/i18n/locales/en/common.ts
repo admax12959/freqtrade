@@ -67,8 +67,10 @@ export const commonEn = {
     authBasic: 'HTTP Basic',
     wsToken: 'WebSocket Token (Optional)',
     wsTokenPlaceholder: 'Only needed if api_server.ws_token is configured',
-    submit: 'Connect & Sign In',
+    advancedRemote: 'Advanced (Remote Bot)',
+    submit: 'Sign In',
     failed: 'Authentication failed. Check URL and credentials.',
+    invalidBaseUrl: 'Enter a valid http:// or https:// URL, or leave blank for same-origin',
     savedBots: 'Saved Bots',
   },
   capability: {
@@ -81,6 +83,7 @@ export const commonEn = {
   },
   chart: {
     openPlotConfig: 'Plot Config',
+    resetFromStrategy: 'Reset to Strategy',
     plotConfigTitle: 'PlotConfigurator — Overlays & Subplots',
     mainPlot: 'Main Plot Overlays',
     subplots: 'Subplots',

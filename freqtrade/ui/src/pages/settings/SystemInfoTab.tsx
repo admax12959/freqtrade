@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CodeHighlight } from '@mantine/code-highlight';
+import dayjs from 'dayjs';
 import {
   Alert,
   Badge,
@@ -18,7 +19,7 @@ import { IconAlertCircle, IconRefresh } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
 import { ApiError } from '@/core/api/client';
 import { freqtradeApi } from '@/core/api/freqtradeApi';
-import type { ShowConfig, SysInfo } from '@/core/api/types';
+import type { HealthResponse, ShowConfig, SysInfo } from '@/core/api/types';
 import { resourceCoordinator } from '@/core/state/epochResource';
 import { formatNullableNumber, formatNullablePercent } from '@/core/state/selectors';
 import { useDelayedBusy } from '@/core/timing/useDelayedBusy';
@@ -58,6 +59,7 @@ export function SystemInfoTab() {
 
   const [config, setConfig] = useState<ShowConfig | null>(null);
   const [sysinfo, setSysinfo] = useState<SysInfo | null>(null);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
   const [uiVersion, setUiVersion] = useState<string | null>(null);
   const [hasLoaded, setHasLoaded] = useState(false);
   const [isFetching, setIsFetching] = useState(false);
@@ -76,14 +78,19 @@ export function SystemInfoTab() {
         SYS_RESOURCE_KEY,
         activeBotId,
         async (signal) => {
-          const [cfgRes, sysRes, uiVerRes] = await Promise.allSettled([
+          const isWebserver =
+            useBotStore.getState().runtimeByBot[activeBotId]?.runMode === 'webserver';
+          const [cfgRes, sysRes, uiVerRes, healthRes] = await Promise.allSettled([
             freqtradeApi.showConfig(activeBotId, { signal }),
             freqtradeApi.sysinfo(activeBotId, { signal }),
             freqtradeApi.uiVersion(activeBotId, { signal }),
+            isWebserver
+              ? Promise.resolve(null)
+              : freqtradeApi.health(activeBotId, { signal }),
           ]);
-          return { cfgRes, sysRes, uiVerRes };
+          return { cfgRes, sysRes, uiVerRes, healthRes };
         },
-        ({ cfgRes, sysRes, uiVerRes }) => {
+        ({ cfgRes, sysRes, uiVerRes, healthRes }) => {
           if (!mountedRef.current) {
             return;
           }
@@ -104,6 +111,12 @@ export function SystemInfoTab() {
 
           if (uiVerRes.status === 'fulfilled') {
             setUiVersion(uiVerRes.value.version);
+          }
+
+          if (healthRes.status === 'fulfilled') {
+            setHealth(healthRes.value);
+          } else {
+            setHealth(null);
           }
 
           setHasLoaded(true);
@@ -137,6 +150,7 @@ export function SystemInfoTab() {
     const initialRt = activeBotId ? useBotStore.getState().runtimeByBot[activeBotId] : undefined;
     setConfig(initialRt?.showConfig ?? null);
     setSysinfo(null);
+    setHealth(null);
     setUiVersion(initialRt?.uiVersion ?? null);
     setHasLoaded(Boolean(initialRt?.showConfig));
     setError(null);
@@ -303,6 +317,46 @@ export function SystemInfoTab() {
                 </Badge>
               ))}
             </Group>
+          </Stack>
+        </Card>
+      ) : null}
+
+      {health ? (
+        <Card withBorder radius="md" p="md">
+          <Stack gap="sm">
+            <Title order={5}>{t('settings.system.healthTitle')}</Title>
+            <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
+              <Stack gap={2}>
+                <Text size="xs" c="dimmed">
+                  {t('settings.system.lastProcess')}
+                </Text>
+                <Text size="sm" fw={600} ff="monospace">
+                  {health.last_process_ts
+                    ? dayjs(health.last_process_ts * 1000).format('YYYY-MM-DD HH:mm:ss')
+                    : health.last_process || '—'}
+                </Text>
+              </Stack>
+              <Stack gap={2}>
+                <Text size="xs" c="dimmed">
+                  {t('settings.system.botStart')}
+                </Text>
+                <Text size="sm" fw={600} ff="monospace">
+                  {health.bot_start_ts
+                    ? dayjs(health.bot_start_ts * 1000).format('YYYY-MM-DD HH:mm:ss')
+                    : health.bot_start || '—'}
+                </Text>
+              </Stack>
+              <Stack gap={2}>
+                <Text size="xs" c="dimmed">
+                  {t('settings.system.botStartup')}
+                </Text>
+                <Text size="sm" fw={600} ff="monospace">
+                  {health.bot_startup_ts
+                    ? dayjs(health.bot_startup_ts * 1000).format('YYYY-MM-DD HH:mm:ss')
+                    : health.bot_startup || '—'}
+                </Text>
+              </Stack>
+            </SimpleGrid>
           </Stack>
         </Card>
       ) : null}

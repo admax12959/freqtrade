@@ -13,8 +13,18 @@ import {
   Stack,
   Table,
   Text,
+  Tooltip,
 } from '@mantine/core';
-import { IconExternalLink, IconInfoCircle } from '@tabler/icons-react';
+import { notifications } from '@mantine/notifications';
+import {
+  IconBan,
+  IconChartCandle,
+  IconExternalLink,
+  IconInfoCircle,
+  IconLogout,
+  IconRefresh,
+  IconTrash,
+} from '@tabler/icons-react';
 import dayjs from 'dayjs';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
@@ -23,6 +33,7 @@ import type { CustomDataEntry, TradeSchema } from '@/core/api/types';
 import { resourceCoordinator } from '@/core/state/epochResource';
 import { formatNullableNumber, formatNullablePercent } from '@/core/state/selectors';
 import { useDelayedBusy } from '@/core/timing/useDelayedBusy';
+import { useHitstop } from '@/core/timing/useHitstop';
 import { useBotStore } from '@/store/botStore';
 
 export interface TradeDetailDrawerProps {
@@ -31,6 +42,9 @@ export interface TradeDetailDrawerProps {
   tradeId: number | null;
   initialTrade?: TradeSchema | null;
   onClose: () => void;
+  onRequestForceExit?: (trade: TradeSchema) => void;
+  onFocusPair?: (pair: string) => void;
+  onTradeChanged?: () => void;
 }
 
 function formatCustomValue(val: unknown): string {
@@ -59,15 +73,22 @@ export function TradeDetailDrawer({
   tradeId,
   initialTrade,
   onClose,
+  onRequestForceExit,
+  onFocusPair,
+  onTradeChanged,
 }: TradeDetailDrawerProps) {
   const { t } = useTranslation('trading');
   const navigate = useNavigate();
+  const refreshLiveSnapshot = useBotStore((s) => s.refreshLiveSnapshot);
 
   const [trade, setTrade] = useState<TradeSchema | null>(initialTrade ?? null);
   const [customData, setCustomData] = useState<CustomDataEntry[]>([]);
   const [loading, setLoading] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const [notFound, setNotFound] = useState(false);
   const showSkeleton = useDelayedBusy(loading);
+  const cancelOrderHitstop = useHitstop({ durationMs: 400 });
+  const deleteTradeHitstop = useHitstop({ durationMs: 400 });
 
   useEffect(() => {
     if (!opened || tradeId === null) {
@@ -131,6 +152,83 @@ export function TradeDetailDrawer({
     : null;
   const isGain = (pnlAbs ?? pnlPct ?? 0) >= 0;
 
+  const handleReloadTrade = async () => {
+    if (!trade) {
+      return;
+    }
+    setReloading(true);
+    try {
+      const updated = await freqtradeApi.reloadTrade(botId, trade.trade_id);
+      setTrade(updated);
+      notifications.show({
+        color: 'blue',
+        title: t('trade.actionReloadTrade'),
+        message: t('trade.tradeReloaded', { id: trade.trade_id }),
+      });
+      await refreshLiveSnapshot(botId);
+      onTradeChanged?.();
+    } catch (err) {
+      notifications.show({
+        color: 'red',
+        title: t('trade.actionFailed', { action: 'reloadTrade' }),
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setReloading(false);
+    }
+  };
+
+  const handleCancelOrder = () => {
+    if (!trade) {
+      return;
+    }
+    cancelOrderHitstop.trigger(async () => {
+      try {
+        const updated = await freqtradeApi.cancelOpenOrder(botId, trade.trade_id);
+        setTrade(updated);
+        notifications.show({
+          color: 'yellow',
+          title: t('trade.actionCancelOrder'),
+          message: t('trade.orderCancelled', { id: trade.trade_id }),
+        });
+        await refreshLiveSnapshot(botId);
+        onTradeChanged?.();
+      } catch (err) {
+        notifications.show({
+          color: 'red',
+          title: t('trade.actionFailed', { action: 'cancelOpenOrder' }),
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+  };
+
+  const handleDeleteTrade = () => {
+    if (!trade) {
+      return;
+    }
+    const targetId = trade.trade_id;
+    deleteTradeHitstop.trigger(async () => {
+      try {
+        await freqtradeApi.deleteTrade(botId, targetId);
+        notifications.show({
+          color: 'red',
+          title: t('trade.actionDeleteTrade'),
+          message: t('trade.tradeDeleted', { id: targetId }),
+        });
+        await refreshLiveSnapshot(botId);
+        onTradeChanged?.();
+        onClose();
+      } catch (err) {
+        notifications.show({
+          color: 'red',
+          title: t('trade.actionFailed', { action: 'deleteTrade' }),
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+  };
+
   return (
     <Drawer
       opened={opened}
@@ -160,39 +258,123 @@ export function TradeDetailDrawer({
           {/* Tier 1: Headline summary + LLM Logs Deep Link */}
           <Group justify="space-between" wrap="wrap" gap="xs">
             <Group gap="xs" wrap="wrap">
-              <Badge color={trade.is_open ? 'blue' : 'gray'} variant="light">
+              <Badge
+                color={trade.is_open ? 'blue' : 'gray'}
+                variant="light"
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+              >
                 {trade.is_open ? t('trade.openBadge') : t('trade.closedBadge')}
               </Badge>
-              <Badge color={trade.is_short ? 'orange' : 'green'} variant="light">
+              <Badge
+                color={trade.is_short ? 'orange' : 'green'}
+                variant="light"
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+              >
                 {trade.is_short ? t('trade.sideShort') : t('trade.sideLong')}
               </Badge>
               {trade.leverage && trade.leverage > 1 ? (
-                <Badge color="violet" variant="outline">
+                <Badge
+                  color="violet"
+                  variant="outline"
+                  style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                >
                   {trade.leverage}x
                 </Badge>
               ) : null}
               {trade.has_open_orders ? (
-                <Badge color="yellow" variant="light">
+                <Badge
+                  color="yellow"
+                  variant="light"
+                  style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                >
                   {t('trade.hasOpenOrders')}
                 </Badge>
               ) : null}
-              <Badge variant="outline" color="gray">
+              <Badge
+                variant="outline"
+                color="gray"
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+              >
                 {trade.exchange}
               </Badge>
             </Group>
 
-            <Button
-              size="xs"
-              variant="light"
-              rightSection={<IconExternalLink size={14} />}
-              onClick={() => {
-                onClose();
-                navigate(`/llm/logs?trade_id=${trade.trade_id}`);
-              }}
-              data-testid="trade-drawer-llm-logs-link"
-            >
-              {t('trade.drawerOpenLlmLogs')}
-            </Button>
+            <Group gap="xs" wrap="wrap">
+              {trade.is_open && onRequestForceExit ? (
+                <Button
+                  size="xs"
+                  color="red"
+                  variant="light"
+                  leftSection={<IconLogout size={13} />}
+                  onClick={() => onRequestForceExit(trade)}
+                >
+                  {t('trade.actionForceExit')}
+                </Button>
+              ) : null}
+              {trade.is_open ? (
+                <Button
+                  size="xs"
+                  variant="subtle"
+                  leftSection={<IconRefresh size={13} />}
+                  loading={reloading}
+                  onClick={() => void handleReloadTrade()}
+                >
+                  {t('trade.actionReloadTrade')}
+                </Button>
+              ) : null}
+              {trade.is_open && trade.has_open_orders ? (
+                <Button
+                  size="xs"
+                  color={cancelOrderHitstop.isArmed ? 'orange' : 'yellow'}
+                  variant={cancelOrderHitstop.isArmed ? 'filled' : 'light'}
+                  leftSection={<IconBan size={13} />}
+                  loading={cancelOrderHitstop.isExecuting}
+                  onClick={handleCancelOrder}
+                >
+                  {cancelOrderHitstop.isArmed
+                    ? t('trade.armedCancelOrder')
+                    : t('trade.actionCancelOrder')}
+                </Button>
+              ) : null}
+              <Button
+                size="xs"
+                color={deleteTradeHitstop.isArmed ? 'orange' : 'red'}
+                variant={deleteTradeHitstop.isArmed ? 'filled' : 'subtle'}
+                leftSection={<IconTrash size={13} />}
+                loading={deleteTradeHitstop.isExecuting}
+                onClick={handleDeleteTrade}
+              >
+                {deleteTradeHitstop.isArmed
+                  ? t('trade.armedDeleteTrade')
+                  : t('trade.actionDeleteTrade')}
+              </Button>
+              {onFocusPair ? (
+                <Button
+                  size="xs"
+                  variant="subtle"
+                  color="blue"
+                  leftSection={<IconChartCandle size={13} />}
+                  onClick={() => {
+                    onFocusPair(trade.pair);
+                    onClose();
+                  }}
+                >
+                  {t('trade.actionFocusChart')}
+                </Button>
+              ) : null}
+              <Button
+                size="xs"
+                variant="light"
+                rightSection={<IconExternalLink size={14} />}
+                onClick={() => {
+                  onClose();
+                  navigate(`/llm/logs?trade_id=${trade.trade_id}`);
+                }}
+                data-testid="trade-drawer-llm-logs-link"
+              >
+                {t('trade.drawerOpenLlmLogs')}
+              </Button>
+            </Group>
           </Group>
 
           <Card withBorder radius="md" p="md">
@@ -274,6 +456,35 @@ export function TradeDetailDrawer({
                   {trade.enter_tag || '—'} / {trade.exit_reason || '—'}
                 </Text>
               </Stack>
+
+              <Stack gap={2}>
+                <Text size="xs" c="dimmed">
+                  {t('trade.drawerRealizedPnl')}
+                </Text>
+                <Text size="sm" fw={600} ff="monospace">
+                  {formatNullableNumber(trade.realized_profit, 4, ` ${trade.quote_currency}`)}
+                </Text>
+                <Text size="xs" c="dimmed" ff="monospace">
+                  {formatNullableNumber(trade.min_rate, 6)} –{' '}
+                  {formatNullableNumber(trade.max_rate, 6)}
+                </Text>
+              </Stack>
+
+              <Stack gap={2}>
+                <Text size="xs" c="dimmed">
+                  {t('trade.drawerEntriesExits')}
+                </Text>
+                <Text size="sm" fw={600} ff="monospace">
+                  {trade.nr_of_successful_entries} / {trade.nr_of_successful_exits}
+                  {trade.max_stake_amount
+                    ? ` (max ${formatNullableNumber(trade.max_stake_amount, 2)})`
+                    : ''}
+                </Text>
+                <Text size="xs" c="dimmed" ff="monospace">
+                  {formatNullableNumber(trade.fee_open_cost, 4)} /{' '}
+                  {formatNullableNumber(trade.fee_close_cost, 4)}
+                </Text>
+              </Stack>
             </SimpleGrid>
 
             <Text size="xs" c="dimmed" mt="sm" ff="monospace">
@@ -302,54 +513,75 @@ export function TradeDetailDrawer({
                     {t('trade.drawerNoOrders')}
                   </Text>
                 ) : (
-                  <Table.ScrollContainer minWidth={560}>
+                  <Table.ScrollContainer minWidth={640}>
                     <Table striped verticalSpacing="xs">
                       <Table.Thead>
                         <Table.Tr>
-                          <Table.Th>{t('trade.orderColSide')}</Table.Th>
-                          <Table.Th>{t('trade.orderColType')}</Table.Th>
-                          <Table.Th>{t('trade.orderColStatus')}</Table.Th>
-                          <Table.Th>{t('trade.orderColPrice')}</Table.Th>
-                          <Table.Th>{t('trade.orderColFilled')}</Table.Th>
-                          <Table.Th>{t('trade.orderColCost')}</Table.Th>
-                          <Table.Th>{t('trade.orderColTag')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.orderColSide')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.orderColType')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.orderColStatus')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.orderColPrice')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.orderColFilled')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.orderColCost')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.orderColFee')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.orderColTime')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.orderColTag')}</Table.Th>
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
-                        {trade.orders.map((ord) => (
-                          <Table.Tr key={ord.order_id}>
-                            <Table.Td>
-                              <Badge
-                                size="xs"
-                                variant="light"
-                                color={ord.ft_order_side === 'sell' ? 'red' : 'green'}
-                              >
-                                {ord.ft_order_side}
-                              </Badge>
-                            </Table.Td>
-                            <Table.Td>{ord.order_type}</Table.Td>
-                            <Table.Td>
-                              <Badge
-                                size="xs"
-                                variant="outline"
-                                color={ord.is_open ? 'yellow' : 'gray'}
-                              >
-                                {ord.status}
-                              </Badge>
-                            </Table.Td>
-                            <Table.Td ff="monospace">
-                              {formatNullableNumber(ord.safe_price, 6)}
-                            </Table.Td>
-                            <Table.Td ff="monospace">
-                              {formatNullableNumber(ord.filled, 6)} /{' '}
-                              {formatNullableNumber(ord.amount, 6)}
-                            </Table.Td>
-                            <Table.Td ff="monospace">
-                              {formatNullableNumber(ord.cost, 4)}
-                            </Table.Td>
-                            <Table.Td>{ord.ft_order_tag || '—'}</Table.Td>
-                          </Table.Tr>
-                        ))}
+                        {trade.orders.map((ord, idx) => {
+                          const sideColor =
+                            ord.ft_order_side === 'stoploss'
+                              ? 'orange'
+                              : ord.ft_order_side === 'sell'
+                                ? 'red'
+                                : 'green';
+                          const ts = ord.order_filled_timestamp ?? ord.order_timestamp;
+                          return (
+                            <Table.Tr key={ord.order_id || `ord-${idx}`}>
+                              <Table.Td>
+                                <Tooltip label={ord.order_id}>
+                                  <Badge
+                                    size="xs"
+                                    variant="light"
+                                    color={sideColor}
+                                    style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                                  >
+                                    {ord.ft_order_side}
+                                  </Badge>
+                                </Tooltip>
+                              </Table.Td>
+                              <Table.Td>{ord.order_type}</Table.Td>
+                              <Table.Td>
+                                <Badge
+                                  size="xs"
+                                  variant="outline"
+                                  color={ord.is_open ? 'yellow' : 'gray'}
+                                  style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                                >
+                                  {ord.status}
+                                </Badge>
+                              </Table.Td>
+                              <Table.Td ff="monospace">
+                                {formatNullableNumber(ord.safe_price, 6)}
+                              </Table.Td>
+                              <Table.Td ff="monospace">
+                                {formatNullableNumber(ord.filled, 6)} /{' '}
+                                {formatNullableNumber(ord.amount, 6)}
+                              </Table.Td>
+                              <Table.Td ff="monospace">
+                                {formatNullableNumber(ord.cost, 4)}
+                              </Table.Td>
+                              <Table.Td ff="monospace">
+                                {formatNullableNumber(ord.ft_fee_base, 6)}
+                              </Table.Td>
+                              <Table.Td ff="monospace">
+                                {ts ? dayjs(ts).format('MM-DD HH:mm:ss') : '—'}
+                              </Table.Td>
+                              <Table.Td>{ord.ft_order_tag || '—'}</Table.Td>
+                            </Table.Tr>
+                          );
+                        })}
                       </Table.Tbody>
                     </Table>
                   </Table.ScrollContainer>
@@ -373,10 +605,10 @@ export function TradeDetailDrawer({
                     <Table striped verticalSpacing="xs">
                       <Table.Thead>
                         <Table.Tr>
-                          <Table.Th>{t('trade.customColKey')}</Table.Th>
-                          <Table.Th>{t('trade.customColType')}</Table.Th>
-                          <Table.Th>{t('trade.customColValue')}</Table.Th>
-                          <Table.Th>{t('trade.customColUpdated')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.customColKey')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.customColType')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.customColValue')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.customColUpdated')}</Table.Th>
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
@@ -386,7 +618,11 @@ export function TradeDetailDrawer({
                               {item.key}
                             </Table.Td>
                             <Table.Td>
-                              <Badge size="xs" variant="outline">
+                              <Badge
+                                size="xs"
+                                variant="outline"
+                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                              >
                                 {item.type}
                               </Badge>
                             </Table.Td>

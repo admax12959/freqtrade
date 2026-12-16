@@ -175,7 +175,8 @@ export function LogsPage() {
   }, [activeBotId, liveRefresh, autoRefreshMs, fetchLogs]);
 
   const parsedEntries = useMemo<ParsedLogEntry[]>(() => {
-    // Show newest entries first while keeping stable row keys
+    // Show newest entries first while keeping deterministic row keys across sliding-window polls
+    const seenCounts = new Map<string, number>();
     const entries: ParsedLogEntry[] = [];
     for (let i = rawLogs.length - 1; i >= 0; i -= 1) {
       const [datetime, timestamp, logger, level, message] = rawLogs[i];
@@ -183,8 +184,11 @@ export function LogsPage() {
       const nlIdx = msg.indexOf('\n');
       const isExpandable = nlIdx !== -1 || msg.length > 140;
       const firstLine = nlIdx !== -1 ? msg.slice(0, nlIdx) : msg;
+      const baseKey = `${timestamp}-${logger}-${msg.slice(0, 40)}`;
+      const occ = seenCounts.get(baseKey) ?? 0;
+      seenCounts.set(baseKey, occ + 1);
       entries.push({
-        key: `${timestamp}-${logger}-${i}`,
+        key: `${baseKey}-${occ}`,
         datetime: String(datetime ?? ''),
         timestamp: Number(timestamp ?? 0),
         logger: String(logger ?? ''),
@@ -236,23 +240,18 @@ export function LogsPage() {
 
   return (
     <Stack gap="md">
-      <Group justify="space-between" align="flex-end" wrap="wrap" gap="sm">
-        <Stack gap={2}>
-          <Group gap="xs">
-            <Title order={3}>{t('logs.title')}</Title>
-            <Badge
-              size="sm"
-              variant="light"
-              color={liveRefresh ? 'green' : 'gray'}
-              leftSection={liveRefresh ? <IconPlayerPlay size={12} /> : <IconPlayerPause size={12} />}
-            >
-              {liveRefresh ? t('logs.liveBadge') : t('logs.pausedBadge')}
-            </Badge>
-          </Group>
-          <Text size="sm" c="dimmed">
-            {t('logs.subtitle')}
-          </Text>
-        </Stack>
+      <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+        <Group gap="xs">
+          <Title order={3}>{t('logs.title')}</Title>
+          <Badge
+            size="sm"
+            variant="light"
+            color={liveRefresh ? 'green' : 'gray'}
+            leftSection={liveRefresh ? <IconPlayerPlay size={12} /> : <IconPlayerPause size={12} />}
+          >
+            {liveRefresh ? t('logs.liveBadge') : t('logs.pausedBadge')}
+          </Badge>
+        </Group>
 
         <Group gap="xs" wrap="wrap">
           <Switch

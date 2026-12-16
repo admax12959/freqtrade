@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
+  Autocomplete,
   Badge,
   Button,
   Card,
@@ -56,13 +57,13 @@ export function ChartsPage() {
   const setCandleHistory = useBotStore((s) => s.setCandleHistory);
 
   const runMode = runtime?.runMode ?? 'unknown';
+  const isWebserver = runMode === 'webserver';
+  const isTrading = runMode === 'live' || runMode === 'dry_run';
   const showConfig = runtime?.showConfig ?? null;
   const openTrades = runtime?.openTrades ?? [];
   const whitelist = runtime?.whitelist ?? [];
 
-  const [mode, setMode] = useState<ChartSourceMode>(() =>
-    runMode === 'webserver' ? 'history' : 'live',
-  );
+  const [mode, setMode] = useState<ChartSourceMode>(() => (isWebserver ? 'history' : 'live'));
   const [pair, setPair] = useState<string>('');
   const [timeframe, setTimeframe] = useState<string>(showConfig?.timeframe ?? '5m');
   const [candleLimit, setCandleLimit] = useState<number>(500);
@@ -95,12 +96,12 @@ export function ChartsPage() {
 
   // Switch default mode when bot changes between trading and webserver
   useEffect(() => {
-    if (runMode === 'webserver') {
+    if (isWebserver) {
       setMode('history');
-    } else if (runMode === 'live' || runMode === 'dry_run') {
+    } else if (isTrading) {
       setMode('live');
     }
-  }, [activeBotId, runMode]);
+  }, [activeBotId, isTrading, isWebserver]);
 
   useEffect(() => {
     if (showConfig?.timeframe) {
@@ -113,9 +114,15 @@ export function ChartsPage() {
 
   // Reset chart payload when switching bots so zero cross-bot bleed occurs
   useEffect(() => {
+    setPlotConfig(EMPTY_PLOT_CONFIG);
+    setPair('');
+    setStrategy(showConfig?.strategy ?? '');
     setLiveMeta(null);
     setHistoryPayload(null);
     setClosedTrades([]);
+    setStrategies([]);
+    setFreqaiModels([]);
+    setAvailablePairs(null);
     setErrorMsg(null);
     return () => {
       if (activeBotId) {
@@ -126,72 +133,88 @@ export function ChartsPage() {
     };
   }, [activeBotId]);
 
-  // Discover strategies, freqai models, available pairs & closed trades for active bot
+  // Discover strategies/models/pairs (webserver only) and closed trades (trading only)
   useEffect(() => {
-    if (!activeBotId) {
+    if (!activeBotId || runMode === 'unknown') {
       return;
     }
     const key = `charts:meta:${activeBotId}`;
     const token = resourceCoordinator.begin(key, activeBotId);
 
-    void Promise.allSettled([
-      freqtradeApi.strategies(activeBotId, { signal: token.signal }),
-      freqtradeApi.freqaiModels(activeBotId, { signal: token.signal }),
-      freqtradeApi.availablePairs(activeBotId, undefined, { signal: token.signal }),
-      freqtradeApi.trades(activeBotId, { limit: 200, offset: 0 }, { signal: token.signal }),
-    ]).then(([stratRes, modelRes, availRes, tradesRes]) => {
-      if (!resourceCoordinator.isCurrent(token, useBotStore.getState().activeBotId ?? undefined)) {
-        return;
-      }
-      if (stratRes.status === 'fulfilled') {
-        const list = stratRes.value.strategies ?? [];
-        setStrategies(list);
-        setStrategy((prev) => prev || showConfig?.strategy || list[0] || '');
-      }
-      if (modelRes.status === 'fulfilled') {
-        setFreqaiModels(modelRes.value.freqaimodels ?? []);
-      }
-      if (availRes.status === 'fulfilled') {
-        setAvailablePairs(availRes.value);
-      }
-      if (tradesRes.status === 'fulfilled') {
-        setClosedTrades(tradesRes.value.trades.filter((tr) => !tr.is_open));
-      }
-    });
+    if (isWebserver) {
+      void Promise.allSettled([
+        freqtradeApi.strategies(activeBotId, { signal: token.signal }),
+        freqtradeApi.freqaiModels(activeBotId, { signal: token.signal }),
+        freqtradeApi.availablePairs(activeBotId, undefined, { signal: token.signal }),
+      ]).then(([stratRes, modelRes, availRes]) => {
+        if (!resourceCoordinator.isCurrent(token, useBotStore.getState().activeBotId ?? undefined)) {
+          return;
+        }
+        if (stratRes.status === 'fulfilled') {
+          const list = stratRes.value.strategies ?? [];
+          setStrategies(list);
+          setStrategy((prev) => prev || showConfig?.strategy || list[0] || '');
+        }
+        if (modelRes.status === 'fulfilled') {
+          setFreqaiModels(modelRes.value.freqaimodels ?? []);
+        }
+        if (availRes.status === 'fulfilled') {
+          setAvailablePairs(availRes.value);
+        }
+      });
+    } else if (isTrading) {
+      void freqtradeApi
+        .trades(activeBotId, { limit: 200, offset: 0 }, { signal: token.signal })
+        .then((tradesRes) => {
+          if (!resourceCoordinator.isCurrent(token, useBotStore.getState().activeBotId ?? undefined)) {
+            return;
+          }
+          setClosedTrades(tradesRes.trades.filter((tr) => !tr.is_open));
+        })
+        .catch(() => {
+          // Ignore transient closed-trades discovery failure cleanly
+        });
+    }
 
     return () => {
       resourceCoordinator.abort(key);
     };
-  }, [activeBotId, showConfig?.strategy]);
+  }, [activeBotId, isTrading, isWebserver, runMode, showConfig?.strategy]);
 
-  // Load strategy plotConfig whenever bot or strategy changes
-  useEffect(() => {
-    if (!activeBotId) {
-      return;
-    }
-    const key = `charts:plotcfg:${activeBotId}`;
-    const token = resourceCoordinator.begin(key, activeBotId);
-    const activeStrategy = mode === 'history' ? strategy || undefined : showConfig?.strategy || undefined;
-
-    void freqtradeApi
-      .plotConfig(activeBotId, activeStrategy, { signal: token.signal })
-      .then((cfg) => {
-        if (!resourceCoordinator.isCurrent(token, useBotStore.getState().activeBotId ?? undefined)) {
-          return;
-        }
+  const loadStrategyPlotConfig = useCallback(
+    async (targetBotId: string, activeStrategy?: string, signal?: AbortSignal) => {
+      try {
+        const cfg = await freqtradeApi.plotConfig(targetBotId, activeStrategy, { signal });
         setPlotConfig({
           main_plot: cfg.main_plot ?? {},
           subplots: cfg.subplots ?? {},
         });
-      })
-      .catch(() => {
-        // Keep current/empty plotConfig cleanly when strategy has no plot_config
-      });
+      } catch {
+        // Keep empty plotConfig cleanly when strategy has no plot_config
+      }
+    },
+    [],
+  );
+
+  // Load strategy plotConfig whenever bot or strategy changes
+  useEffect(() => {
+    setPlotConfig(EMPTY_PLOT_CONFIG);
+    if (!activeBotId || runMode === 'unknown') {
+      return;
+    }
+    const activeStrategy = mode === 'history' ? strategy || undefined : showConfig?.strategy || undefined;
+    if (isWebserver && !activeStrategy) {
+      return;
+    }
+    const key = `charts:plotcfg:${activeBotId}`;
+    const token = resourceCoordinator.begin(key, activeBotId);
+
+    void loadStrategyPlotConfig(activeBotId, activeStrategy, token.signal);
 
     return () => {
       resourceCoordinator.abort(key);
     };
-  }, [activeBotId, mode, showConfig?.strategy, strategy]);
+  }, [activeBotId, isWebserver, loadStrategyPlotConfig, mode, runMode, showConfig?.strategy, strategy]);
 
   // Build deduplicated pair & timeframe options
   const pairOptions = useMemo(() => {
@@ -322,13 +345,13 @@ export function ChartsPage() {
     [t],
   );
 
-  // Auto-load on live mode pair/timeframe/bot switch
+  // Auto-load on live mode pair/timeframe/bot switch (only in trading mode)
   useEffect(() => {
-    if (!activeBotId || mode !== 'live' || !pair || !timeframe) {
+    if (!activeBotId || !isTrading || mode !== 'live' || !pair || !timeframe) {
       return;
     }
     void loadLiveCandles(activeBotId, pair, timeframe, candleLimit);
-  }, [activeBotId, candleLimit, loadLiveCandles, mode, pair, timeframe]);
+  }, [activeBotId, candleLimit, isTrading, loadLiveCandles, mode, pair, timeframe]);
 
   // Read live WS-patched candle buffer
   const liveBuffer = useMemo(() => {
@@ -350,8 +373,8 @@ export function ChartsPage() {
     if (mode === 'history') {
       return historyPayload?.all_columns ?? historyPayload?.columns ?? [];
     }
-    return liveMeta?.all_columns ?? liveBuffer?.columns ?? [];
-  }, [historyPayload, liveBuffer?.columns, liveMeta?.all_columns, mode]);
+    return liveMeta?.all_columns ?? liveBuffer?.all_columns ?? liveBuffer?.columns ?? [];
+  }, [historyPayload, liveBuffer, liveMeta?.all_columns, mode]);
 
   const activeData = useMemo(() => {
     if (mode === 'history') {
@@ -422,9 +445,13 @@ export function ChartsPage() {
               {
                 value: 'live',
                 label: t('charts.modeLive'),
-                disabled: runMode === 'webserver',
+                disabled: !isTrading,
               },
-              { value: 'history', label: t('charts.modeHistory') },
+              {
+                value: 'history',
+                label: t('charts.modeHistory'),
+                disabled: !isWebserver,
+              },
             ]}
           />
         </Group>
@@ -433,19 +460,14 @@ export function ChartsPage() {
         <Card withBorder radius="md" p="sm">
           <Stack gap="sm">
             <Group align="flex-end" wrap="wrap" gap="sm">
-              <Select
+              <Autocomplete
                 size="xs"
                 w={190}
                 label={t('charts.pair')}
                 placeholder="BTC/USDT"
                 data={pairOptions}
-                value={pair || null}
-                onChange={(v) => {
-                  if (v) {
-                    setPair(v);
-                  }
-                }}
-                searchable
+                value={pair}
+                onChange={setPair}
               />
 
               <Select
@@ -631,12 +653,6 @@ export function ChartsPage() {
           </Stack>
         </Card>
 
-        {pairOptions.length === 0 ? (
-          <Alert color="blue" variant="light" icon={<IconInfoCircle size={16} />}>
-            <Text size="sm">{t('charts.noPairsHint')}</Text>
-          </Alert>
-        ) : null}
-
         {errorMsg ? (
           <Alert color="red" variant="light" icon={<IconInfoCircle size={16} />}>
             <Text size="sm">{errorMsg}</Text>
@@ -651,7 +667,9 @@ export function ChartsPage() {
             data={activeData}
             plotConfig={plotConfig}
             trades={overlayTrades}
-            annotations={activeMeta?.annotations ?? null}
+            annotations={
+              activeMeta?.annotations ?? (mode === 'live' ? liveBuffer?.annotations : null) ?? null
+            }
             pair={pair || undefined}
             timeframe={timeframe}
             height={620}
@@ -665,6 +683,18 @@ export function ChartsPage() {
           plotConfig={plotConfig}
           allColumns={activeAllColumns}
           onApply={setPlotConfig}
+          onResetFromStrategy={
+            activeBotId
+              ? () => {
+                  const activeStrategy =
+                    mode === 'history' ? strategy || undefined : showConfig?.strategy || undefined;
+                  if (isWebserver && !activeStrategy) {
+                    return;
+                  }
+                  void loadStrategyPlotConfig(activeBotId, activeStrategy);
+                }
+              : undefined
+          }
         />
       </Stack>
     </PageErrorBoundary>

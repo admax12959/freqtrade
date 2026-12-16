@@ -25,6 +25,7 @@ import {
   pairHistoryToBufferEntry,
   type CandleBufferEntry,
 } from '@/core/ws/dfPatcher';
+import { useLlmStore } from '@/store/llmStore';
 
 export interface TradeFillPulse {
   seq: number;
@@ -159,12 +160,17 @@ export const useBotStore = create<BotStoreState>()(
 
       removeBot: (botId) => {
         botWsManager.disconnect(botId);
+        resourceCoordinator.abort(`bootstrap:${botId}`);
+        resourceCoordinator.abort(`snapshot:${botId}`);
+        useLlmStore.getState().clearBotLlmState(botId);
         set((state) => {
           const bots = state.bots.filter((b) => b.id !== botId);
           const nextRuntime = { ...state.runtimeByBot };
           delete nextRuntime[botId];
           const activeBotId =
-            state.activeBotId === botId ? (bots[0]?.id ?? null) : state.activeBotId;
+            state.activeBotId === botId
+              ? (bots.find((b) => isBotAuthenticated(b))?.id ?? bots[0]?.id ?? null)
+              : state.activeBotId;
           return { bots, activeBotId, runtimeByBot: nextRuntime };
         });
       },
@@ -174,8 +180,11 @@ export const useBotStore = create<BotStoreState>()(
         if (!target) {
           return;
         }
+        if (get().activeBotId === botId) {
+          void get().bootstrapBot(botId);
+          return;
+        }
         set({ activeBotId: botId });
-        void get().bootstrapBot(botId);
       },
 
       setAccessToken: (botId, accessToken) =>
@@ -219,6 +228,7 @@ export const useBotStore = create<BotStoreState>()(
           autoConnectWs: params.autoConnectWs ?? true,
         };
 
+        const prevActiveId = get().activeBotId;
         get().addOrUpdateBot(profile);
         set({ activeBotId: profile.id });
 
@@ -232,27 +242,40 @@ export const useBotStore = create<BotStoreState>()(
           }
         }
 
-        void get().bootstrapBot(profile.id);
+        if (prevActiveId === profile.id) {
+          void get().bootstrapBot(profile.id);
+        }
         return profile;
       },
 
       logoutBot: (botId) => {
         botWsManager.disconnect(botId);
+        resourceCoordinator.abort(`bootstrap:${botId}`);
+        resourceCoordinator.abort(`snapshot:${botId}`);
+        useLlmStore.getState().clearBotLlmState(botId);
         get().clearTokens(botId);
-        set((state) => ({
-          bots: state.bots.map((b) =>
+        set((state) => {
+          const nextBots = state.bots.map((b) =>
             b.id === botId ? { ...b, basicPassword: undefined } : b,
-          ),
-          runtimeByBot: {
-            ...state.runtimeByBot,
-            [botId]: createEmptyBotRuntime(),
-          },
-        }));
+          );
+          const nextActiveBotId =
+            state.activeBotId === botId
+              ? (nextBots.find((b) => b.id !== botId && isBotAuthenticated(b))?.id ?? null)
+              : state.activeBotId;
+          return {
+            bots: nextBots,
+            activeBotId: nextActiveBotId,
+            runtimeByBot: {
+              ...state.runtimeByBot,
+              [botId]: createEmptyBotRuntime(),
+            },
+          };
+        });
       },
 
       bootstrapBot: async (botId) => {
         const bot = get().bots.find((b) => b.id === botId);
-        if (!bot) {
+        if (!bot || !isBotAuthenticated(bot)) {
           return;
         }
         set((state) => ({
@@ -274,6 +297,10 @@ export const useBotStore = create<BotStoreState>()(
           ]);
 
           if (!resourceCoordinator.isCurrent(token)) {
+            return;
+          }
+          const latestBot = get().bots.find((b) => b.id === botId);
+          if (!isBotAuthenticated(latestBot)) {
             return;
           }
 
@@ -304,6 +331,11 @@ export const useBotStore = create<BotStoreState>()(
           }));
 
           await get().refreshLiveSnapshot(botId);
+
+          const postSnapshotBot = get().bots.find((b) => b.id === botId);
+          if (!resourceCoordinator.isCurrent(token) || !isBotAuthenticated(postSnapshotBot)) {
+            return;
+          }
 
           if (runMode === 'live' || runMode === 'dry_run') {
             botWsManager.connect(botId);
@@ -502,6 +534,19 @@ export const useBotStore = create<BotStoreState>()(
           return;
         }
 
+        if (type === 'new_candle') {
+          set((state) => ({
+            runtimeByBot: {
+              ...state.runtimeByBot,
+              [botId]: {
+                ...(state.runtimeByBot[botId] ?? createEmptyBotRuntime()),
+                lastSyncTs: Date.now(),
+              },
+            },
+          }));
+          return;
+        }
+
         if (type === 'status' && typeof msg.status === 'string') {
           set((state) => ({
             runtimeByBot: {
@@ -565,26 +610,45 @@ export const useBotStore = create<BotStoreState>()(
           return;
         }
 
+        if (type === 'liquidation_warning') {
+          const pair = typeof msg.pair === 'string' ? msg.pair : '';
+          const tradeId = typeof msg.trade_id === 'number' ? `#${msg.trade_id}` : '';
+          const liqPrice =
+            typeof msg.liquidation_price === 'number' ? `Liq ${msg.liquidation_price}` : '';
+          const remRatio =
+            typeof msg.remaining_ratio === 'number'
+              ? `${(msg.remaining_ratio * 100).toFixed(1)}% left`
+              : '';
+          const summary = [pair, tradeId, liqPrice, remRatio].filter(Boolean).join(' · ') || type;
+          notifications.show({
+            color: 'red',
+            title: `${botName} · ${type}`,
+            message: summary,
+          });
+          return;
+        }
+
         if (
           type === 'warning' ||
           type === 'exception' ||
-          type === 'liquidation_warning' ||
           type === 'protection_trigger' ||
           type === 'protection_trigger_global' ||
           type === 'strategy_msg' ||
           type === 'startup'
         ) {
           const text =
-            typeof msg.status === 'string'
-              ? msg.status
-              : typeof msg.reason === 'string'
-                ? msg.reason
-                : typeof msg.data === 'string'
-                  ? msg.data
-                  : type;
+            typeof msg.msg === 'string'
+              ? msg.msg
+              : typeof msg.status === 'string'
+                ? msg.status
+                : typeof msg.reason === 'string'
+                  ? msg.reason
+                  : typeof msg.data === 'string'
+                    ? msg.data
+                    : type;
           notifications.show({
             color:
-              type === 'exception' || type === 'liquidation_warning'
+              type === 'exception'
                 ? 'red'
                 : type === 'warning' || type.startsWith('protection_trigger')
                   ? 'yellow'

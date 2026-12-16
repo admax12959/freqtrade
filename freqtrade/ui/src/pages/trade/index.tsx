@@ -35,7 +35,7 @@ import { useSearchParams } from 'react-router-dom';
 import { CandleChart } from '@/components/charts/CandleChart';
 import { PlotConfiguratorDrawer } from '@/components/charts/PlotConfiguratorDrawer';
 import { freqtradeApi } from '@/core/api/freqtradeApi';
-import type { PlotConfig, TradeSchema } from '@/core/api/types';
+import type { PairHistory, PlotConfig, TradeSchema } from '@/core/api/types';
 import {
   BotCapabilityGuard,
   PageErrorBoundary,
@@ -79,7 +79,9 @@ export function TradePage() {
 
   const [activeTab, setActiveTab] = useState<string>('open');
   const [cmdBusy, setCmdBusy] = useState<string | null>(null);
+  const [closedRefreshNonce, setClosedRefreshNonce] = useState(0);
   const stopHitstop = useHitstop({ durationMs: 400 });
+  const forceExitAllHitstop = useHitstop({ durationMs: 400 });
 
   // Modals & Drawers
   const [forceEnterOpen, setForceEnterOpen] = useState(false);
@@ -93,11 +95,12 @@ export function TradePage() {
     showConfig?.timeframe ?? '5m',
   );
   const [plotConfig, setPlotConfig] = useState<PlotConfig>(EMPTY_PLOT_CONFIG);
+  const [liveMeta, setLiveMeta] = useState<PairHistory | null>(null);
   const [plotDrawerOpen, setPlotDrawerOpen] = useState(false);
   const [chartLoading, setChartLoading] = useState(false);
   const showChartSkeleton = useDelayedBusy(chartLoading);
 
-  // Sync ?tradeId= URL param into TradeDetailDrawer
+  // Sync ?tradeId= URL param into TradeDetailDrawer (without re-triggering on WS openTrades ticks)
   const queryTradeIdRaw = searchParams.get('tradeId');
   useEffect(() => {
     if (!queryTradeIdRaw) {
@@ -106,10 +109,13 @@ export function TradePage() {
     const parsed = Number(queryTradeIdRaw);
     if (Number.isInteger(parsed) && parsed > 0) {
       setDrawerTradeId(parsed);
-      const match = openTrades.find((tr) => tr.trade_id === parsed) ?? null;
+      const currentOpen =
+        (activeBotId ? useBotStore.getState().runtimeByBot[activeBotId]?.openTrades : undefined) ??
+        [];
+      const match = currentOpen.find((tr) => tr.trade_id === parsed) ?? null;
       setDrawerInitialTrade(match);
     }
-  }, [openTrades, queryTradeIdRaw]);
+  }, [activeBotId, queryTradeIdRaw]);
 
   const openTradeDrawer = useCallback(
     (trade: TradeSchema) => {
@@ -156,31 +162,35 @@ export function TradePage() {
     }
   }, [pairOptions, selectedPair]);
 
+  const loadStrategyPlotConfig = useCallback(
+    async (targetBotId: string, strat?: string | null, signal?: AbortSignal) => {
+      try {
+        const cfg = await freqtradeApi.plotConfig(targetBotId, strat ?? undefined, { signal });
+        setPlotConfig({
+          main_plot: cfg.main_plot ?? {},
+          subplots: cfg.subplots ?? {},
+        });
+      } catch {
+        // Strategy may not define plot_config — keep empty cleanly
+      }
+    },
+    [],
+  );
+
   // Fetch strategy plot_config once per bot / strategy
   useEffect(() => {
+    setPlotConfig(EMPTY_PLOT_CONFIG);
+    setLiveMeta(null);
     if (!activeBotId || (runMode !== 'live' && runMode !== 'dry_run')) {
       return;
     }
     const key = `trade:plotconfig:${activeBotId}`;
     const token = resourceCoordinator.begin(key, activeBotId);
-    void freqtradeApi
-      .plotConfig(activeBotId, showConfig?.strategy ?? undefined, { signal: token.signal })
-      .then((cfg) => {
-        if (!resourceCoordinator.isCurrent(token, useBotStore.getState().activeBotId ?? undefined)) {
-          return;
-        }
-        setPlotConfig({
-          main_plot: cfg.main_plot ?? {},
-          subplots: cfg.subplots ?? {},
-        });
-      })
-      .catch(() => {
-        // Strategy may not define plot_config — keep empty cleanly
-      });
+    void loadStrategyPlotConfig(activeBotId, showConfig?.strategy, token.signal);
     return () => {
       resourceCoordinator.abort(key);
     };
-  }, [activeBotId, runMode, showConfig?.strategy]);
+  }, [activeBotId, loadStrategyPlotConfig, runMode, showConfig?.strategy]);
 
   // Fetch live pairCandles for embedded chart
   const loadEmbeddedCandles = useCallback(
@@ -198,6 +208,7 @@ export function TradePage() {
           return;
         }
         setCandleHistory(botId, res);
+        setLiveMeta(res);
       } catch {
         // Ignore abort / transient errors cleanly
       } finally {
@@ -286,6 +297,30 @@ export function TradePage() {
     });
   };
 
+  const handleForceExitAll = () => {
+    if (!activeBotId || openTrades.length === 0) {
+      return;
+    }
+    forceExitAllHitstop.trigger(async () => {
+      try {
+        await freqtradeApi.forceExit(activeBotId, { tradeid: 'all' });
+        notifications.show({
+          color: 'orange',
+          title: t('trade.forceExitAll'),
+          message: t('trade.forceExitAllSuccess'),
+        });
+        await refreshLiveSnapshot(activeBotId);
+        setClosedRefreshNonce((n) => n + 1);
+      } catch (err) {
+        notifications.show({
+          color: 'red',
+          title: t('trade.actionFailed', { action: 'forceExitAll' }),
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+  };
+
   const timeframeOptions = useMemo(() => {
     const set = new Set<string>(COMMON_TIMEFRAMES);
     if (showConfig?.timeframe) {
@@ -336,7 +371,11 @@ export function TradePage() {
         </Tabs.Panel>
 
         <Tabs.Panel value="closed">
-          <ClosedTradesTab botId={activeBotId} onInspectTrade={openTradeDrawer} />
+          <ClosedTradesTab
+            botId={activeBotId}
+            onInspectTrade={openTradeDrawer}
+            refreshSignal={closedRefreshNonce}
+          />
         </Tabs.Panel>
 
         <Tabs.Panel value="locks">
@@ -424,6 +463,7 @@ export function TradePage() {
           data={candleEntry?.data ?? []}
           plotConfig={plotConfig}
           trades={openTrades}
+          annotations={liveMeta?.annotations ?? candleEntry?.annotations ?? null}
           pair={selectedPair ?? undefined}
           timeframe={selectedTimeframe}
           height={tradeLayout === 'chart' ? 560 : 460}
@@ -515,6 +555,20 @@ export function TradePage() {
                   </Button>
                 </Tooltip>
 
+                {openTrades.length > 0 ? (
+                  <Button
+                    size="xs"
+                    color={forceExitAllHitstop.isArmed ? 'orange' : 'red'}
+                    variant={forceExitAllHitstop.isArmed ? 'filled' : 'light'}
+                    loading={forceExitAllHitstop.isExecuting}
+                    onClick={handleForceExitAll}
+                  >
+                    {forceExitAllHitstop.isArmed
+                      ? t('trade.forceExitAllArmed')
+                      : t('trade.forceExitAll')}
+                  </Button>
+                ) : null}
+
                 <Button
                   size="xs"
                   variant="subtle"
@@ -594,14 +648,32 @@ export function TradePage() {
           tradeId={drawerTradeId}
           initialTrade={drawerInitialTrade}
           onClose={closeTradeDrawer}
+          onRequestForceExit={(tr) => {
+            closeTradeDrawer();
+            setForceExitTrade(tr);
+          }}
+          onFocusPair={(p) => {
+            setSelectedPair(p);
+            if (tradeLayout === 'table') {
+              setTradeLayout('split');
+            }
+          }}
+          onTradeChanged={() => setClosedRefreshNonce((n) => n + 1)}
         />
 
         <PlotConfiguratorDrawer
           opened={plotDrawerOpen}
           onClose={() => setPlotDrawerOpen(false)}
           plotConfig={plotConfig}
-          allColumns={candleEntry?.columns ?? []}
+          allColumns={liveMeta?.all_columns ?? candleEntry?.all_columns ?? candleEntry?.columns ?? []}
           onApply={setPlotConfig}
+          onResetFromStrategy={
+            activeBotId
+              ? () => {
+                  void loadStrategyPlotConfig(activeBotId, showConfig?.strategy);
+                }
+              : undefined
+          }
         />
       </BotCapabilityGuard>
     </PageErrorBoundary>

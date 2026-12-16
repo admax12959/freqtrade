@@ -38,6 +38,14 @@ export interface PlotConfiguratorDrawerProps {
   plotConfig: PlotConfig;
   allColumns: string[];
   onApply: (nextConfig: PlotConfig) => void;
+  onResetFromStrategy?: () => void;
+}
+
+function getColorOptions(currentColor?: string): string[] {
+  if (currentColor && !STANDARD_SERIES_COLORS.includes(currentColor)) {
+    return [...STANDARD_SERIES_COLORS, currentColor];
+  }
+  return STANDARD_SERIES_COLORS;
 }
 
 export function PlotConfiguratorDrawer({
@@ -46,6 +54,7 @@ export function PlotConfiguratorDrawer({
   plotConfig,
   allColumns,
   onApply,
+  onResetFromStrategy,
 }: PlotConfiguratorDrawerProps) {
   const { t } = useTranslation('common');
   const customPlotConfigs = useUiStore((s) => s.customPlotConfigs);
@@ -75,7 +84,10 @@ export function PlotConfiguratorDrawer({
   const indicatorColumns = useMemo(
     () =>
       allColumns.filter(
-        (c) => !['date', 'open', 'high', 'low', 'close', 'volume'].includes(c),
+        (c) =>
+          !['date', 'open', 'high', 'low', 'close', 'volume'].includes(c) &&
+          !c.startsWith('__') &&
+          !(c.startsWith('_') && c.endsWith('_signal_close')),
       ),
     [allColumns],
   );
@@ -238,7 +250,7 @@ export function PlotConfiguratorDrawer({
                 size="xs"
                 w={110}
                 label={t('chart.color')}
-                data={STANDARD_SERIES_COLORS}
+                data={getColorOptions(cfg.color)}
                 value={cfg.color ?? null}
                 clearable
                 onChange={(v) => updateMainIndicator(col, { color: v ?? undefined })}
@@ -348,11 +360,23 @@ export function PlotConfiguratorDrawer({
                       <Select
                         size="xs"
                         w={105}
-                        data={STANDARD_SERIES_COLORS}
+                        data={getColorOptions(cfg.color)}
                         value={cfg.color ?? null}
                         clearable
                         onChange={(v) =>
                           updateSubplotIndicator(subName, col, { color: v ?? undefined })
+                        }
+                      />
+                      <Select
+                        size="xs"
+                        w={130}
+                        placeholder={t('chart.fillTo')}
+                        data={indicatorColumns}
+                        value={cfg.fill_to ?? null}
+                        searchable
+                        clearable
+                        onChange={(v) =>
+                          updateSubplotIndicator(subName, col, { fill_to: v ?? undefined })
                         }
                       />
                       <ActionIcon
@@ -442,6 +466,18 @@ export function PlotConfiguratorDrawer({
         </Accordion>
 
         <Group justify="flex-end">
+          {onResetFromStrategy ? (
+            <Button
+              variant="subtle"
+              color="gray"
+              onClick={() => {
+                onResetFromStrategy();
+                onClose();
+              }}
+            >
+              {t('chart.resetFromStrategy')}
+            </Button>
+          ) : null}
           <Button variant="default" onClick={onClose}>
             {t('app.cancel')}
           </Button>

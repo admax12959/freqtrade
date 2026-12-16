@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  Autocomplete,
   Button,
   Group,
   Modal,
@@ -47,7 +48,7 @@ export function ForceEnterModal({
 
   useEffect(() => {
     if (opened) {
-      setPair(defaultPair ?? whitelist[0] ?? '');
+      setPair(defaultPair || whitelist[0] || '');
       setSide('long');
       setOrderType('');
       setPrice('');
@@ -109,27 +110,12 @@ export function ForceEnterModal({
   return (
     <Modal opened={opened} onClose={onClose} title={t('trade.forceEnterTitle')} size="md">
       <Stack gap="sm">
-        {whitelist.length > 0 ? (
-          <Select
-            label={t('trade.forceEnterPair')}
-            placeholder={t('trade.forceEnterPairPlaceholder')}
-            data={whitelist}
-            value={whitelist.includes(pair) ? pair : null}
-            onChange={(v) => {
-              if (v) {
-                setPair(v);
-              }
-            }}
-            searchable
-            clearable
-          />
-        ) : null}
-
-        <TextInput
-          label={whitelist.length > 0 ? undefined : t('trade.forceEnterPair')}
+        <Autocomplete
+          label={t('trade.forceEnterPair')}
           placeholder={t('trade.forceEnterPairPlaceholder')}
+          data={whitelist}
           value={pair}
-          onChange={(e) => setPair(e.currentTarget.value)}
+          onChange={setPair}
           required
         />
 

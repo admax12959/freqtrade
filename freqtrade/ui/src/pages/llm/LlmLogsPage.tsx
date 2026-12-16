@@ -280,13 +280,8 @@ export function LlmLogsPage() {
 
   return (
     <Stack gap="md" miw={0} data-testid="llm-logs-page">
-      <Group justify="space-between" align="flex-start" wrap="wrap" gap="sm">
-        <Stack gap={2} miw={0}>
-          <Title order={3}>{t('logs.title')}</Title>
-          <Text size="sm" c="dimmed">
-            {t('logs.subtitle')}
-          </Text>
-        </Stack>
+      <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+        <Title order={3}>{t('logs.title')}</Title>
         <Group gap="sm" wrap="wrap">
           <Switch
             size="xs"
@@ -320,6 +315,7 @@ export function LlmLogsPage() {
                 color={circuitBadgeColor(status?.circuit_state)}
                 variant="filled"
                 size="sm"
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
                 data-testid="llm-circuit-badge"
               >
                 {status?.circuit_state
@@ -328,7 +324,12 @@ export function LlmLogsPage() {
                     })
                   : '—'}
               </Badge>
-              <Badge size="xs" variant="light" color={status?.runtime_attached ? 'teal' : 'gray'}>
+              <Badge
+                size="xs"
+                variant="light"
+                color={status?.runtime_attached ? 'teal' : 'gray'}
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+              >
                 {status?.runtime_attached
                   ? t('logs.kpi.runtimeAttached')
                   : t('logs.kpi.runtimeStandalone')}
@@ -443,7 +444,13 @@ export function LlmLogsPage() {
             {errorCountBadges.length > 0 ? (
               <Group gap={4} wrap="wrap">
                 {errorCountBadges.slice(0, 4).map(([cls, count]) => (
-                  <Badge key={cls} size="xs" variant="light" color={errorBadgeColor(cls)}>
+                  <Badge
+                    key={cls}
+                    size="xs"
+                    variant="light"
+                    color={errorBadgeColor(cls)}
+                    style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                  >
                     {cls}: {count}
                   </Badge>
                 ))}
@@ -458,7 +465,12 @@ export function LlmLogsPage() {
         <Stack gap="xs" miw={0}>
           <Group justify="space-between" wrap="nowrap">
             <Title order={5}>{t('logs.freshness.title')}</Title>
-            <Badge size="xs" variant="light" color="gray">
+            <Badge
+              size="xs"
+              variant="light"
+              color="gray"
+              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+            >
               {status?.pair_freshness.length ?? 0}
             </Badge>
           </Group>
@@ -467,29 +479,34 @@ export function LlmLogsPage() {
               {t('logs.freshness.empty')}
             </Text>
           ) : (
-            <Table.ScrollContainer minWidth={600}>
+            <Table.ScrollContainer minWidth={660}>
               <Table verticalSpacing="xs" highlightOnHover>
                 <Table.Thead>
                   <Table.Tr>
-                    <Table.Th>{t('logs.freshness.pair')}</Table.Th>
-                    <Table.Th>{t('logs.freshness.action')}</Table.Th>
-                    <Table.Th>{t('logs.freshness.confidence')}</Table.Th>
-                    <Table.Th>{t('logs.freshness.ageSecs')}</Table.Th>
-                    <Table.Th>{t('logs.freshness.actionable')}</Table.Th>
-                    <Table.Th>{t('logs.freshness.errorClass')}</Table.Th>
-                    <Table.Th>{t('logs.freshness.lastCandle')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.freshness.pair')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.freshness.action')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.freshness.confidence')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.freshness.ageSecs')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.freshness.actionable')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.freshness.errorClass')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.freshness.lastCandle')}</Table.Th>
                   </Table.Tr>
                 </Table.Thead>
                 <Table.Tbody>
                   {status.pair_freshness.map((pf) => (
                     <Table.Tr key={pf.pair}>
                       <Table.Td>
-                        <Text size="xs" fw={600}>
+                        <Text size="xs" fw={600} style={{ whiteSpace: 'nowrap' }}>
                           {pf.pair}
                         </Text>
                       </Table.Td>
                       <Table.Td>
-                        <Badge size="xs" color={actionBadgeColor(pf.action)} variant="light">
+                        <Badge
+                          size="xs"
+                          color={actionBadgeColor(pf.action)}
+                          variant="light"
+                          style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                        >
                           {pf.action.toUpperCase()}
                         </Badge>
                       </Table.Td>
@@ -504,17 +521,27 @@ export function LlmLogsPage() {
                         </Text>
                       </Table.Td>
                       <Table.Td>
-                        <Badge size="xs" color={pf.is_actionable ? 'teal' : 'gray'} variant="light">
+                        <Badge
+                          size="xs"
+                          color={pf.is_actionable ? 'teal' : 'gray'}
+                          variant="light"
+                          style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                        >
                           {pf.is_actionable ? t('common.yes') : t('common.no')}
                         </Badge>
                       </Table.Td>
                       <Table.Td>
-                        <Badge size="xs" color={errorBadgeColor(pf.error_class)} variant="light">
+                        <Badge
+                          size="xs"
+                          color={errorBadgeColor(pf.error_class)}
+                          variant="light"
+                          style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                        >
                           {pf.error_class}
                         </Badge>
                       </Table.Td>
                       <Table.Td>
-                        <Text size="xs" c="dimmed" ff="monospace">
+                        <Text size="xs" c="dimmed" ff="monospace" style={{ whiteSpace: 'nowrap' }}>
                           {formatUtcTimestamp(pf.last_candle_ts)}
                         </Text>
                       </Table.Td>
@@ -634,26 +661,22 @@ export function LlmLogsPage() {
           </Text>
         ) : (
           <Stack gap="sm" miw={0}>
-            <Table.ScrollContainer minWidth={960}>
+            <Table.ScrollContainer minWidth={680}>
               <Table striped highlightOnHover verticalSpacing="xs">
                 <Table.Thead>
                   <Table.Tr>
-                    <Table.Th>{t('logs.table.time')}</Table.Th>
-                    <Table.Th>{t('logs.table.pair')}</Table.Th>
-                    <Table.Th>{t('logs.table.action')}</Table.Th>
-                    <Table.Th>{t('logs.table.confidence')}</Table.Th>
-                    <Table.Th>{t('logs.table.riskScale')}</Table.Th>
-                    <Table.Th>{t('logs.table.gateOutcome')}</Table.Th>
-                    <Table.Th>{t('logs.table.errorClass')}</Table.Th>
-                    <Table.Th>{t('logs.table.latency')}</Table.Th>
-                    <Table.Th>{t('logs.table.tokens')}</Table.Th>
-                    <Table.Th>{t('logs.table.promptHash')}</Table.Th>
-                    <Table.Th>{t('logs.table.trade')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.time')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.pair')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.action')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.confidence')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.latency')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.status')}</Table.Th>
                   </Table.Tr>
                 </Table.Thead>
                 <Table.Tbody>
                   {items.map((row) => {
                     const impactBg = getImpactBg(row.trace_id, colorScheme);
+                    const hasError = row.error_class !== 'NONE';
                     return (
                       <Table.Tr
                         key={row.trace_id}
@@ -675,13 +698,22 @@ export function LlmLogsPage() {
                             <Text size="xs" fw={600} style={{ whiteSpace: 'nowrap' }}>
                               {row.pair}
                             </Text>
-                            <Badge size="xs" variant="outline">
+                            <Badge
+                              size="xs"
+                              variant="outline"
+                              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                            >
                               {row.timeframe}
                             </Badge>
                           </Group>
                         </Table.Td>
                         <Table.Td>
-                          <Badge size="xs" color={actionBadgeColor(row.action)} variant="filled">
+                          <Badge
+                            size="xs"
+                            color={actionBadgeColor(row.action)}
+                            variant="filled"
+                            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                          >
                             {row.action.toUpperCase()}
                           </Badge>
                         </Table.Td>
@@ -699,51 +731,42 @@ export function LlmLogsPage() {
                           </Group>
                         </Table.Td>
                         <Table.Td>
-                          <Text size="xs" ff="monospace">
-                            {row.risk_scale.toFixed(2)}
-                          </Text>
-                        </Table.Td>
-                        <Table.Td>
-                          <Badge
-                            size="xs"
-                            variant="light"
-                            color={gateOutcomeBadgeColor(row.gate_outcome)}
-                          >
-                            {row.gate_outcome}
-                          </Badge>
-                        </Table.Td>
-                        <Table.Td>
-                          <Badge
-                            size="xs"
-                            variant="light"
-                            color={errorBadgeColor(row.error_class)}
-                          >
-                            {row.error_class}
-                          </Badge>
-                        </Table.Td>
-                        <Table.Td>
                           <Text size="xs" ff="monospace" style={{ whiteSpace: 'nowrap' }}>
                             {formatNullableMs(row.total_ms)}
                           </Text>
                         </Table.Td>
                         <Table.Td>
-                          <Text size="xs" ff="monospace" style={{ whiteSpace: 'nowrap' }}>
-                            {row.prompt_tokens}/{row.completion_tokens}
-                          </Text>
-                        </Table.Td>
-                        <Table.Td>
-                          <Code>{shortHash(row.prompt_hash, 8)}</Code>
-                        </Table.Td>
-                        <Table.Td>
-                          {row.linked_trade_id !== null ? (
-                            <Badge size="xs" variant="outline" color="blue">
-                              #{row.linked_trade_id}
-                            </Badge>
-                          ) : (
-                            <Text size="xs" c="dimmed">
-                              —
-                            </Text>
-                          )}
+                          <Group gap={4} wrap="nowrap">
+                            {hasError ? (
+                              <Badge
+                                size="xs"
+                                variant="light"
+                                color={errorBadgeColor(row.error_class)}
+                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                              >
+                                {row.error_class}
+                              </Badge>
+                            ) : (
+                              <Badge
+                                size="xs"
+                                variant="light"
+                                color={gateOutcomeBadgeColor(row.gate_outcome)}
+                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                              >
+                                {row.gate_outcome}
+                              </Badge>
+                            )}
+                            {row.linked_trade_id !== null ? (
+                              <Badge
+                                size="xs"
+                                variant="outline"
+                                color="blue"
+                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                              >
+                                #{row.linked_trade_id}
+                              </Badge>
+                            ) : null}
+                          </Group>
                         </Table.Td>
                       </Table.Tr>
                     );

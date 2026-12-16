@@ -6,7 +6,6 @@ import {
   Button,
   Card,
   Checkbox,
-  Code,
   Group,
   Modal,
   NumberInput,
@@ -370,13 +369,8 @@ export function LlmProvidersPage() {
 
   return (
     <Stack gap="md" miw={0} data-testid="llm-providers-page">
-      <Group justify="space-between" align="flex-start" wrap="wrap" gap="sm">
-        <Stack gap={2} miw={0}>
-          <Title order={3}>{t('providers.title')}</Title>
-          <Text size="sm" c="dimmed">
-            {t('providers.subtitle')}
-          </Text>
-        </Stack>
+      <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+        <Title order={3}>{t('providers.title')}</Title>
         <Group gap="xs" wrap="wrap">
           <Button
             size="xs"
@@ -436,16 +430,27 @@ export function LlmProvidersPage() {
         >
           <Stack gap="xs">
             <Group gap="xs" wrap="wrap">
-              <Badge variant="outline" size="sm" color={testResult.result.ok ? 'teal' : 'red'}>
+              <Badge
+                variant="outline"
+                size="sm"
+                color={testResult.result.ok ? 'teal' : 'red'}
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+              >
                 {t('providers.testHttpStatus')}: {testResult.result.http_status ?? '—'}
               </Badge>
-              <Badge variant="light" size="sm" color="blue">
+              <Badge
+                variant="light"
+                size="sm"
+                color="blue"
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+              >
                 {t('providers.testLatency')}: {formatNullableMs(testResult.result.latency_ms)}
               </Badge>
               <Badge
                 variant="light"
                 size="sm"
                 color={testResult.result.json_supported ? 'teal' : 'orange'}
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
               >
                 {t('providers.testJsonSupported')}:{' '}
                 {testResult.result.json_supported ? t('common.yes') : t('common.no')}
@@ -454,6 +459,7 @@ export function LlmProvidersPage() {
                 variant="light"
                 size="sm"
                 color={errorBadgeColor(testResult.result.error_class)}
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
               >
                 {t('providers.testErrorClass')}: {testResult.result.error_class}
               </Badge>
@@ -475,18 +481,15 @@ export function LlmProvidersPage() {
             {t('providers.empty')}
           </Text>
         ) : (
-          <Table.ScrollContainer minWidth={880}>
+          <Table.ScrollContainer minWidth={720}>
             <Table striped highlightOnHover verticalSpacing="xs">
               <Table.Thead>
                 <Table.Tr>
-                  <Table.Th>{t('providers.columns.name')}</Table.Th>
-                  <Table.Th>{t('providers.columns.roleSlot')}</Table.Th>
-                  <Table.Th>{t('providers.columns.model')}</Table.Th>
-                  <Table.Th>{t('providers.columns.baseUrl')}</Table.Th>
-                  <Table.Th>{t('providers.columns.apiKey')}</Table.Th>
-                  <Table.Th>{t('providers.columns.protocol')}</Table.Th>
-                  <Table.Th>{t('providers.columns.limits')}</Table.Th>
-                  <Table.Th>{t('providers.columns.actions')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.columns.name')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.columns.roleSlot')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.columns.model')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.columns.baseUrl')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.columns.actions')}</Table.Th>
                 </Table.Tr>
               </Table.Thead>
               <Table.Tbody>
@@ -494,77 +497,46 @@ export function LlmProvidersPage() {
                   <Table.Tr key={prov.id} data-testid={`provider-row-${prov.id}`}>
                     <Table.Td>
                       <Group gap="xs" wrap="nowrap">
-                        <Text size="sm" fw={600} truncate="end" maw={180}>
-                          {prov.name}
-                        </Text>
+                        <Tooltip label={prov.name}>
+                          <Text size="sm" fw={600} truncate="end" maw={180}>
+                            {prov.name}
+                          </Text>
+                        </Tooltip>
                         {prov.is_active ? (
-                          <Badge size="xs" color="teal" variant="filled">
+                          <Badge
+                            size="xs"
+                            color="teal"
+                            variant="filled"
+                            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                          >
                             {t('common.active')}
                           </Badge>
                         ) : null}
                       </Group>
                     </Table.Td>
                     <Table.Td>
-                      <Badge size="xs" variant="light" color="blue">
+                      <Badge
+                        size="xs"
+                        variant="light"
+                        color="blue"
+                        style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                      >
                         {prov.role_slot}
                       </Badge>
                     </Table.Td>
                     <Table.Td>
                       <Tooltip label={prov.model}>
-                        <Text size="xs" ff="monospace" truncate="end" maw={200}>
+                        <Text size="xs" ff="monospace" truncate="end" maw={220}>
                           {prov.model}
                         </Text>
                       </Tooltip>
                     </Table.Td>
                     <Table.Td>
                       <Tooltip label={prov.base_url}>
-                        <Text size="xs" ff="monospace" truncate="end" maw={200}>
+                        <Text size="xs" ff="monospace" truncate="end" maw={240}>
                           {prov.base_url}
                         </Text>
                       </Tooltip>
-                    </Table.Td>
-                    <Table.Td>
-                      <Group gap={6} wrap="nowrap">
-                        <Badge
-                          size="xs"
-                          variant="light"
-                          color={prov.has_api_key ? 'teal' : 'gray'}
-                        >
-                          {prov.has_api_key
-                            ? t('providers.apiKeySet')
-                            : t('providers.apiKeyEmpty')}
-                        </Badge>
-                        {prov.api_key_masked ? <Code>{prov.api_key_masked}</Code> : null}
-                      </Group>
-                    </Table.Td>
-                    <Table.Td>
-                      <Stack gap={2}>
-                        <Badge size="xs" variant="outline" w="fit-content">
-                          {prov.response_format_mode}
-                        </Badge>
-                        <Text size="xs" c="dimmed">
-                          {prov.send_chat_template_kwargs
-                            ? t('providers.chatTemplateKwargsOn')
-                            : t('providers.chatTemplateKwargsOff')}
-                        </Text>
-                      </Stack>
-                    </Table.Td>
-                    <Table.Td>
-                      <Stack gap={2}>
-                        <Text size="xs" ff="monospace">
-                          {t('providers.limitsSummary', {
-                            connect: prov.timeout_connect_s,
-                            read: prov.timeout_read_s,
-                            maxTokens: prov.max_tokens,
-                            rpm: prov.rpm_limit,
-                          })}
-                        </Text>
-                        <Text size="xs" c="dimmed" ff="monospace">
-                          {t('providers.dailyLimit', {
-                            limit: prov.daily_token_limit.toLocaleString(),
-                          })}
-                        </Text>
-                      </Stack>
                     </Table.Td>
                     <Table.Td>
                       <Group gap={4} wrap="nowrap">
@@ -642,28 +614,18 @@ export function LlmProvidersPage() {
       >
         <form onSubmit={handleSubmit}>
           <Stack gap="sm">
-            <Card withBorder radius="sm" p="xs">
-              <Group justify="space-between" align="center" wrap="wrap" gap="xs">
-                <Stack gap={2} miw={0}>
-                  <Text size="xs" fw={600}>
-                    {t('providers.modal.presetButton')}
-                  </Text>
-                  <Text size="xs" c="dimmed" ff="monospace">
-                    {t('providers.modal.presetHint')}
-                  </Text>
-                </Stack>
-                <Button
-                  size="xs"
-                  variant="light"
-                  color="teal"
-                  leftSection={<IconBolt size={14} />}
-                  onClick={applyColabPreset}
-                  data-testid="modal-colab-preset-btn"
-                >
-                  {t('providers.modal.presetButton')}
-                </Button>
-              </Group>
-            </Card>
+            <Group justify="flex-end">
+              <Button
+                size="xs"
+                variant="light"
+                color="teal"
+                leftSection={<IconBolt size={14} />}
+                onClick={applyColabPreset}
+                data-testid="modal-colab-preset-btn"
+              >
+                {t('providers.modal.presetButton')}
+              </Button>
+            </Group>
 
             <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
               <TextInput
@@ -709,16 +671,11 @@ export function LlmProvidersPage() {
             />
 
             {editingProvider ? (
-              <Alert color="blue" variant="light" p="xs">
-                <Stack gap="xs">
-                  <Text size="xs">{t('providers.modal.apiKeyEditNote')}</Text>
-                  <Checkbox
-                    size="xs"
-                    label={t('providers.modal.clearApiKeyLabel')}
-                    {...form.getInputProps('clear_api_key', { type: 'checkbox' })}
-                  />
-                </Stack>
-              </Alert>
+              <Checkbox
+                size="xs"
+                label={t('providers.modal.clearApiKeyLabel')}
+                {...form.getInputProps('clear_api_key', { type: 'checkbox' })}
+              />
             ) : null}
 
             <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
@@ -742,32 +699,36 @@ export function LlmProvidersPage() {
             <SimpleGrid cols={{ base: 2, sm: 3 }} spacing="sm">
               <NumberInput
                 label={t('providers.modal.timeoutConnectLabel')}
-                min={1}
-                max={60}
+                min={0.2}
+                max={30}
+                step={0.5}
+                decimalScale={1}
                 {...form.getInputProps('timeout_connect_s')}
               />
               <NumberInput
                 label={t('providers.modal.timeoutReadLabel')}
-                min={5}
-                max={300}
+                min={1}
+                max={120}
+                step={1}
                 {...form.getInputProps('timeout_read_s')}
               />
               <NumberInput
                 label={t('providers.modal.maxTokensLabel')}
-                min={64}
-                max={32768}
+                min={32}
+                max={8192}
                 step={128}
                 {...form.getInputProps('max_tokens')}
               />
               <NumberInput
                 label={t('providers.modal.rpmLimitLabel')}
                 min={1}
-                max={10000}
+                max={6000}
                 {...form.getInputProps('rpm_limit')}
               />
               <NumberInput
                 label={t('providers.modal.dailyTokenLimitLabel')}
                 min={1000}
+                max={1_000_000_000}
                 step={100000}
                 {...form.getInputProps('daily_token_limit')}
               />

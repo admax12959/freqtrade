@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  Accordion,
   Alert,
   Badge,
   Button,
@@ -19,7 +20,6 @@ import { useForm } from '@mantine/form';
 import { IconAlertCircle, IconPlugConnected } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import type { BotAuthMode } from '@/core/api/types';
 import { changeAppLocale } from '@/i18n';
 import { isBotAuthenticated, useBotStore } from '@/store/botStore';
 import { useUiStore } from '@/store/uiStore';
@@ -29,7 +29,6 @@ interface LoginFormValues {
   baseUrl: string;
   username: string;
   password: string;
-  authMode: BotAuthMode;
   wsToken: string;
 }
 
@@ -51,10 +50,16 @@ export function LoginView() {
       baseUrl: '',
       username: 'freqtrader',
       password: '',
-      authMode: 'jwt',
       wsToken: '',
     },
     validate: {
+      baseUrl: (v) => {
+        const trimmed = v.trim();
+        if (!trimmed) {
+          return null;
+        }
+        return /^https?:\/\/.+/.test(trimmed) ? null : t('auth.invalidBaseUrl');
+      },
       username: (v) => (v.trim().length > 0 ? null : t('auth.username')),
       password: (v) => (v.length > 0 ? null : t('auth.password')),
     },
@@ -69,7 +74,7 @@ export function LoginView() {
         baseUrl: values.baseUrl,
         username: values.username,
         password: values.password,
-        authMode: values.authMode,
+        authMode: 'jwt',
         wsToken: values.wsToken,
       });
       navigate('/', { replace: true });
@@ -87,13 +92,8 @@ export function LoginView() {
       <Container size="xs" w="100%">
         <Paper withBorder shadow="sm" p="xl" radius="md">
           <Stack gap="md">
-            <Group justify="space-between" align="flex-start">
-              <Stack gap={2}>
-                <Title order={3}>{t('auth.title')}</Title>
-                <Text size="xs" c="dimmed">
-                  {t('auth.subtitle')}
-                </Text>
-              </Stack>
+            <Group justify="space-between" align="center">
+              <Title order={3}>{t('app.brand')}</Title>
               <SegmentedControl
                 size="xs"
                 value={locale}
@@ -118,16 +118,6 @@ export function LoginView() {
             <form onSubmit={handleSubmit}>
               <Stack gap="sm">
                 <TextInput
-                  label={t('auth.botName')}
-                  placeholder={t('auth.botNamePlaceholder')}
-                  {...form.getInputProps('name')}
-                />
-                <TextInput
-                  label={t('auth.apiUrl')}
-                  placeholder={t('auth.apiUrlPlaceholder')}
-                  {...form.getInputProps('baseUrl')}
-                />
-                <TextInput
                   required
                   label={t('auth.username')}
                   autoComplete="username"
@@ -139,20 +129,34 @@ export function LoginView() {
                   autoComplete="current-password"
                   {...form.getInputProps('password')}
                 />
-                <SegmentedControl
-                  fullWidth
-                  data={[
-                    { label: t('auth.authJwt'), value: 'jwt' },
-                    { label: t('auth.authBasic'), value: 'basic' },
-                  ]}
-                  value={form.values.authMode}
-                  onChange={(v) => form.setFieldValue('authMode', v as BotAuthMode)}
-                />
-                <TextInput
-                  label={t('auth.wsToken')}
-                  placeholder={t('auth.wsTokenPlaceholder')}
-                  {...form.getInputProps('wsToken')}
-                />
+                <Accordion variant="default">
+                  <Accordion.Item value="advanced">
+                    <Accordion.Control>
+                      <Text size="xs" c="dimmed">
+                        {t('auth.advancedRemote')}
+                      </Text>
+                    </Accordion.Control>
+                    <Accordion.Panel>
+                      <Stack gap="xs">
+                        <TextInput
+                          label={t('auth.apiUrl')}
+                          placeholder={t('auth.apiUrlPlaceholder')}
+                          {...form.getInputProps('baseUrl')}
+                        />
+                        <TextInput
+                          label={t('auth.botName')}
+                          placeholder={t('auth.botNamePlaceholder')}
+                          {...form.getInputProps('name')}
+                        />
+                        <TextInput
+                          label={t('auth.wsToken')}
+                          placeholder={t('auth.wsTokenPlaceholder')}
+                          {...form.getInputProps('wsToken')}
+                        />
+                      </Stack>
+                    </Accordion.Panel>
+                  </Accordion.Item>
+                </Accordion>
                 <Button
                   type="submit"
                   loading={submitting}

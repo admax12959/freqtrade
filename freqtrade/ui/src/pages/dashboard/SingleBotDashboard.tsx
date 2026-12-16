@@ -56,6 +56,7 @@ interface DashboardDataState {
   historicBalance: WalletHistoryResponse | null;
   count: CountResponse | null;
   closedTrades: TradeSchema[];
+  totalClosedTrades: number;
   periodData: DailyWeeklyMonthlyResponse | null;
 }
 
@@ -65,6 +66,7 @@ const EMPTY_DATA: DashboardDataState = {
   historicBalance: null,
   count: null,
   closedTrades: [],
+  totalClosedTrades: 0,
   periodData: null,
 };
 
@@ -95,11 +97,14 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
   const navigate = useNavigate();
 
   const runtime = useBotStore((s) => s.runtimeByBot[botId]);
+  const runMode = runtime?.runMode ?? 'unknown';
+  const isTradingMode = runMode === 'live' || runMode === 'dry_run';
   const openTrades = runtime?.openTrades ?? [];
   const stakeCurrency = runtime?.showConfig?.stake_currency ?? 'USDT';
 
   const [profitScope, setProfitScope] = useState<ProfitScope>('all');
   const [periodKind, setPeriodKind] = useState<PeriodKind>('daily');
+  const [showAllPeriods, setShowAllPeriods] = useState(false);
   const [data, setData] = useState<DashboardDataState>(EMPTY_DATA);
   const [loading, setLoading] = useState(false);
   const [periodLoading, setPeriodLoading] = useState(false);
@@ -151,7 +156,7 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
             freqtradeApi.balance(targetBotId, { signal: token.signal }),
             freqtradeApi.historicBalance(targetBotId, { signal: token.signal }),
             freqtradeApi.count(targetBotId, { signal: token.signal }),
-            freqtradeApi.trades(targetBotId, { limit: 500, offset: 0 }, { signal: token.signal }),
+            freqtradeApi.trades(targetBotId, { limit: 1000, offset: 0 }, { signal: token.signal }),
           ]);
 
         if (!resourceCoordinator.isCurrent(token, useBotStore.getState().activeBotId ?? undefined)) {
@@ -169,6 +174,8 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
           tradesRes.status === 'fulfilled'
             ? tradesRes.value.trades.filter((tr) => !tr.is_open)
             : [];
+        const totalClosedTrades =
+          tradesRes.status === 'fulfilled' ? tradesRes.value.total_trades : 0;
 
         const allFailed =
           !resolvedProfitAll &&
@@ -190,6 +197,7 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
           historicBalance: histRes.status === 'fulfilled' ? histRes.value : null,
           count: countRes.status === 'fulfilled' ? countRes.value : null,
           closedTrades,
+          totalClosedTrades,
         }));
       } finally {
         if (resourceCoordinator.isCurrent(token)) {
@@ -204,14 +212,21 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
 
   useEffect(() => {
     setProfitScope('all');
+    setShowAllPeriods(false);
     setData(EMPTY_DATA);
+    if (!isTradingMode) {
+      return () => {
+        resourceCoordinator.abort(`dashboard:main:${botId}`);
+        resourceCoordinator.abort(`dashboard:period:${botId}`);
+      };
+    }
     void fetchAll(botId, periodKind);
     return () => {
       resourceCoordinator.abort(`dashboard:main:${botId}`);
       resourceCoordinator.abort(`dashboard:period:${botId}`);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [botId]);
+  }, [botId, isTradingMode]);
 
   const handlePeriodChange = (next: string) => {
     const kind = next as PeriodKind;
@@ -269,14 +284,14 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
     for (const row of hb.data) {
       const ms = toEpochMs(row[dateIdx]) ?? 0;
       timestamps.push(ms);
-      labels.push(ms ? dayjs(ms).format('MM-DD HH:mm') : String(row[dateIdx] ?? ''));
+      labels.push(ms ? dayjs(ms).format('YYYY-MM-DD HH:mm') : String(row[dateIdx] ?? ''));
       totalSeries.push(toFiniteNumber(row[totalIdx]));
       if (botIdx >= 0) {
         botSeries.push(toFiniteNumber(row[botIdx]));
       }
     }
 
-    let captureMarkLabel: string | null = null;
+    let captureMarkIdx: number | null = null;
     if (hb.capture_start_ts) {
       const targetMs = toEpochMs(hb.capture_start_ts);
       if (targetMs !== null && timestamps.length > 0) {
@@ -289,7 +304,7 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
             bestIdx = i;
           }
         }
-        captureMarkLabel = labels[bestIdx] ?? null;
+        captureMarkIdx = bestIdx;
       }
     }
 
@@ -303,14 +318,15 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
         areaStyle: { opacity: 0.14 },
         lineStyle: { width: 2, color: 'teal' },
         itemStyle: { color: 'teal' },
-        markLine: captureMarkLabel
-          ? {
-              symbol: 'none',
-              label: { formatter: t('dashboard.captureStartMarker') },
-              lineStyle: { type: 'dashed', color: 'orange' },
-              data: [{ xAxis: captureMarkLabel }],
-            }
-          : undefined,
+        markLine:
+          captureMarkIdx !== null
+            ? {
+                symbol: 'none',
+                label: { formatter: t('dashboard.captureStartMarker') },
+                lineStyle: { type: 'dashed', color: 'orange' },
+                data: [{ xAxis: captureMarkIdx }],
+              }
+            : undefined,
       },
     ];
 
@@ -619,6 +635,7 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
                       : 'red'
                     : 'gray'
                 }
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
               >
                 {formatNullablePercent(activeProfit?.profit_closed_percent)}
               </Badge>
@@ -679,14 +696,9 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
       )}
 
       <Card withBorder radius="md" p="md">
-        <Group justify="space-between" mb="xs" wrap="wrap">
-          <Title order={5}>{t('dashboard.riskMetricsTitle')}</Title>
-          {closedTradeCount === 0 ? (
-            <Badge size="sm" variant="light" color="gray">
-              {t('dashboard.zeroTradesHint')}
-            </Badge>
-          ) : null}
-        </Group>
+        <Title order={5} mb="xs">
+          {t('dashboard.riskMetricsTitle')}
+        </Title>
         <SimpleGrid cols={{ base: 2, sm: 5 }}>
           {riskMetrics.map((m) => (
             <Stack key={m.label} gap={2}>
@@ -710,29 +722,46 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
                 <Title order={5}>{t('dashboard.balanceTitle')}</Title>
               </Group>
               {data.balance ? (
-                <Group gap="xs">
-                  <Badge variant="light" color="teal">
+                <Group gap="xs" wrap="wrap">
+                  <Badge variant="light" color="teal" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
                     {t('dashboard.totalBalance')}:{' '}
                     {formatNullableNumber(data.balance.total, 2, ` ${data.balance.stake}`)}
                   </Badge>
-                  <Badge variant="outline" color="blue">
-                    {t('dashboard.startingCapital')}:{' '}
-                    {formatNullableNumber(data.balance.starting_capital, 2)}
+                  <Badge variant="light" color="blue" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+                    {t('dashboard.botManagedBalance')}:{' '}
+                    {formatNullableNumber(data.balance.total_bot, 2, ` ${data.balance.stake}`)}
                   </Badge>
+                  {data.balance.symbol ? (
+                    <Badge variant="outline" color="gray" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+                      {formatNullableNumber(data.balance.value, 2, ` ${data.balance.symbol}`)}
+                    </Badge>
+                  ) : null}
+                  <Badge variant="outline" color="blue" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+                    {t('dashboard.startingCapital')}:{' '}
+                    {formatNullableNumber(data.balance.starting_capital, 2)} (
+                    {formatNullablePercent(data.balance.starting_capital_pct)})
+                  </Badge>
+                  {data.balance.note ? (
+                    <Badge variant="outline" color="yellow" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+                      {data.balance.note}
+                    </Badge>
+                  ) : null}
                 </Group>
               ) : null}
             </Group>
 
             {data.balance && data.balance.currencies.length > 0 ? (
-              <Table.ScrollContainer minWidth={380}>
+              <Table.ScrollContainer minWidth={420}>
                 <Table striped highlightOnHover verticalSpacing="xs">
                   <Table.Thead>
                     <Table.Tr>
-                      <Table.Th>{t('dashboard.currency')}</Table.Th>
-                      <Table.Th>{t('dashboard.free')}</Table.Th>
-                      <Table.Th>{t('dashboard.used')}</Table.Th>
-                      <Table.Th>{t('dashboard.balance')}</Table.Th>
-                      <Table.Th>{t('dashboard.estStake')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.currency')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.free')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.used')}</Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                        {t('dashboard.balance')} / {t('dashboard.positionLabel')}
+                      </Table.Th>
+                      <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.estStake')}</Table.Th>
                     </Table.Tr>
                   </Table.Thead>
                   <Table.Tbody>
@@ -744,15 +773,26 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
                               {c.currency}
                             </Text>
                             {c.is_position ? (
-                              <Badge size="xs" variant="light" color={c.side === 'short' ? 'orange' : 'green'}>
+                              <Badge
+                                size="xs"
+                                variant="light"
+                                color={c.side === 'short' ? 'orange' : 'green'}
+                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                              >
                                 {c.side}
                               </Badge>
                             ) : null}
                           </Group>
                         </Table.Td>
-                        <Table.Td ff="monospace">{formatNullableNumber(c.free, 4)}</Table.Td>
-                        <Table.Td ff="monospace">{formatNullableNumber(c.used, 4)}</Table.Td>
-                        <Table.Td ff="monospace">{formatNullableNumber(c.balance, 4)}</Table.Td>
+                        <Table.Td ff="monospace">
+                          {c.is_position ? '—' : formatNullableNumber(c.free, 4)}
+                        </Table.Td>
+                        <Table.Td ff="monospace">
+                          {c.is_position ? '—' : formatNullableNumber(c.used, 4)}
+                        </Table.Td>
+                        <Table.Td ff="monospace">
+                          {formatNullableNumber(c.is_position ? c.position : c.balance, 4)}
+                        </Table.Td>
                         <Table.Td ff="monospace">
                           {formatNullableNumber(c.est_stake, 2, ` ${c.stake}`)}
                         </Table.Td>
@@ -812,15 +852,18 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
               <Table striped highlightOnHover verticalSpacing="xs">
                 <Table.Thead>
                   <Table.Tr>
-                    <Table.Th>{t('dashboard.periodDate')}</Table.Th>
-                    <Table.Th>{t('dashboard.absProfit')}</Table.Th>
-                    <Table.Th>{t('dashboard.relProfit')}</Table.Th>
-                    <Table.Th>{t('dashboard.fiatValue')}</Table.Th>
-                    <Table.Th>{t('dashboard.trades')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.periodDate')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.absProfit')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.relProfit')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.fiatValue')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('dashboard.trades')}</Table.Th>
                   </Table.Tr>
                 </Table.Thead>
                 <Table.Tbody>
-                  {(data.periodData?.data ?? []).slice(0, 14).map((row) => (
+                  {(showAllPeriods
+                    ? (data.periodData?.data ?? [])
+                    : (data.periodData?.data ?? []).slice(0, 14)
+                  ).map((row) => (
                     <Table.Tr key={row.date}>
                       <Table.Td ff="monospace">{row.date}</Table.Td>
                       <Table.Td ff="monospace">
@@ -850,6 +893,19 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
                 </Table.Tbody>
               </Table>
             </Table.ScrollContainer>
+            {(data.periodData?.data?.length ?? 0) > 14 ? (
+              <Group justify="flex-end">
+                <Button
+                  size="xs"
+                  variant="subtle"
+                  onClick={() => setShowAllPeriods((prev) => !prev)}
+                >
+                  {showAllPeriods
+                    ? t('dashboard.showRecentPeriods')
+                    : t('dashboard.showAllPeriods', { count: data.periodData?.data.length ?? 0 })}
+                </Button>
+              </Group>
+            ) : null}
           </Stack>
         ) : (
           <Text size="sm" c="dimmed">
@@ -875,9 +931,17 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
         </Grid.Col>
         <Grid.Col span={{ base: 12, lg: 6 }}>
           <Card withBorder radius="md" p="md">
-            <Title order={5} mb="xs">
-              {t('dashboard.cumProfitTitle')}
-            </Title>
+            <Group justify="space-between" mb="xs" wrap="wrap">
+              <Title order={5}>{t('dashboard.cumProfitTitle')}</Title>
+              {data.totalClosedTrades > data.closedTrades.length ? (
+                <Badge size="xs" variant="light" color="gray" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+                  {t('dashboard.closedTradesPartial', {
+                    shown: data.closedTrades.length,
+                    total: data.totalClosedTrades,
+                  })}
+                </Badge>
+              ) : null}
+            </Group>
             {cumProfitOption ? (
               <EChartBox option={cumProfitOption} height={240} />
             ) : (
@@ -913,13 +977,13 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
             <Table striped highlightOnHover verticalSpacing="xs">
               <Table.Thead>
                 <Table.Tr>
-                  <Table.Th>{t('trade.colId')}</Table.Th>
-                  <Table.Th>{t('trade.colPair')}</Table.Th>
-                  <Table.Th>{t('trade.colSide')}</Table.Th>
-                  <Table.Th>{t('trade.colOpenRate')}</Table.Th>
-                  <Table.Th>{t('trade.colCurrentRate')}</Table.Th>
-                  <Table.Th>{t('trade.colPnl')}</Table.Th>
-                  <Table.Th>{t('trade.colActions')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colId')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colPair')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colSide')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colOpenRate')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colCurrentRate')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colPnl')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('trade.colActions')}</Table.Th>
                 </Table.Tr>
               </Table.Thead>
               <Table.Tbody>
@@ -940,6 +1004,7 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
                           size="xs"
                           variant="light"
                           color={tr.is_short ? 'orange' : 'green'}
+                          style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
                         >
                           {tr.is_short ? t('trade.sideShort') : t('trade.sideLong')}
                         </Badge>

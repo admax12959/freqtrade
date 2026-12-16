@@ -9,7 +9,6 @@ import {
   Group,
   Modal,
   Paper,
-  ScrollArea,
   Select,
   Skeleton,
   Stack,
@@ -138,6 +137,7 @@ export function BacktestHistoryTab({
   // Archive inspection & .zip replay
   const [inspectedEntry, setInspectedEntry] = useState<BacktestHistoryEntry | null>(null);
   const [inspectedResult, setInspectedResult] = useState<ParsedStrategyResult | null>(null);
+  const [inspectError, setInspectError] = useState<string | null>(null);
   const [marketChange, setMarketChange] = useState<BacktestMarketChange | null>(null);
   const [marketChangeError, setMarketChangeError] = useState<string | null>(null);
   const [walletHistory, setWalletHistory] = useState<WalletHistoryResponse | null>(null);
@@ -232,6 +232,7 @@ export function BacktestHistoryTab({
         entry: BacktestHistoryEntry;
         parsed: ParsedStrategyResult;
       }> = [];
+      let failedCount = 0;
       for (const r of settled) {
         if (r.status === 'fulfilled' && r.value.parsed) {
           loaded.push({
@@ -239,7 +240,16 @@ export function BacktestHistoryTab({
             entry: r.value.entry,
             parsed: r.value.parsed,
           });
+        } else {
+          failedCount += 1;
         }
+      }
+      if (failedCount > 0) {
+        notifications.show({
+          color: 'yellow',
+          title: t('common.errorTitle'),
+          message: t('history.comparePartialError', { count: failedCount }),
+        });
       }
       setComparedResults(loaded);
     } catch (err) {
@@ -349,8 +359,11 @@ export function BacktestHistoryTab({
     }
     setInspectedEntry(entry);
     setLoadingInspect(true);
+    setInspectError(null);
+    setInspectedResult(null);
     setReplayHistory(null);
     setReplayError(null);
+    setPlotConfig({ main_plot: {}, subplots: {} });
     setMarketChange(null);
     setMarketChangeError(null);
     setWalletHistory(null);
@@ -385,6 +398,9 @@ export function BacktestHistoryTab({
         setReplayPair(firstPair);
       } else {
         setInspectedResult(null);
+        const reason =
+          resResult.reason instanceof Error ? resResult.reason.message : String(resResult.reason);
+        setInspectError(t('history.inspectError', { message: reason }));
       }
 
       if (mcResult.status === 'fulfilled') {
@@ -491,9 +507,6 @@ export function BacktestHistoryTab({
               <Text fw={600} size="sm">
                 {t('history.listTitle')}
               </Text>
-              <Text size="xs" c="dimmed">
-                {t('history.listSubtitle')}
-              </Text>
             </Stack>
             <Group gap="xs">
               <Button
@@ -546,17 +559,17 @@ export function BacktestHistoryTab({
               {t('history.emptyHistory')}
             </Text>
           ) : (
-            <ScrollArea>
+            <Table.ScrollContainer minWidth={720}>
               <Table striped highlightOnHover withTableBorder>
                 <Table.Thead>
                   <Table.Tr>
-                    <Table.Th w={40} />
-                    <Table.Th>{t('history.colStrategy')}</Table.Th>
-                    <Table.Th>{t('history.colFilename')}</Table.Th>
-                    <Table.Th>{t('history.colTimeframe')}</Table.Th>
-                    <Table.Th>{t('history.colRunTime')}</Table.Th>
-                    <Table.Th>{t('history.colNotes')}</Table.Th>
-                    <Table.Th>{t('common.actions')}</Table.Th>
+                    <Table.Th w={40} style={{ whiteSpace: 'nowrap' }} />
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('history.colStrategy')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('history.colFilename')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('history.colTimeframe')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('history.colRunTime')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('history.colNotes')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('common.actions')}</Table.Th>
                   </Table.Tr>
                 </Table.Thead>
                 <Table.Tbody>
@@ -579,7 +592,11 @@ export function BacktestHistoryTab({
                           {entry.filename}
                         </Table.Td>
                         <Table.Td>
-                          <Badge size="xs" variant="light">
+                          <Badge
+                            size="xs"
+                            variant="light"
+                            style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                          >
                             {entry.timeframe || '—'}
                           </Badge>
                         </Table.Td>
@@ -629,7 +646,7 @@ export function BacktestHistoryTab({
                   })}
                 </Table.Tbody>
               </Table>
-            </ScrollArea>
+            </Table.ScrollContainer>
           )}
         </Stack>
       </Paper>
@@ -641,21 +658,18 @@ export function BacktestHistoryTab({
             <Text fw={600} size="sm">
               {t('history.comparisonTitle')}
             </Text>
-            <ScrollArea>
+            <Table.ScrollContainer minWidth={560}>
               <Table striped withTableBorder>
                 <Table.Thead>
                   <Table.Tr>
-                    <Table.Th>{t('history.colMetric')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('history.colMetric')}</Table.Th>
                     {comparedResults.map((item) => (
-                      <Table.Th key={item.key}>
-                        <Stack gap={0}>
+                      <Table.Th key={item.key} style={{ whiteSpace: 'nowrap' }}>
+                        <Tooltip label={item.entry.filename}>
                           <Text size="xs" fw={700}>
                             {item.entry.strategy}
                           </Text>
-                          <Text size="xs" c="dimmed" ff="monospace">
-                            {item.entry.filename}
-                          </Text>
-                        </Stack>
+                        </Tooltip>
                       </Table.Th>
                     ))}
                   </Table.Tr>
@@ -750,7 +764,7 @@ export function BacktestHistoryTab({
                   </Table.Tr>
                 </Table.Tbody>
               </Table>
-            </ScrollArea>
+            </Table.ScrollContainer>
           </Stack>
         </Paper>
       ) : null}
@@ -773,18 +787,28 @@ export function BacktestHistoryTab({
               </Stack>
               {inspectedResult ? (
                 <Group gap="xs">
-                  <Badge variant="light">
+                  <Badge
+                    variant="light"
+                    style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  >
                     {t('runner.kpiTotalTrades')}: {inspectedResult.totalTrades}
                   </Badge>
                   <Badge
                     variant="light"
                     color={inspectedResult.profitTotal >= 0 ? 'teal' : 'red'}
+                    style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
                   >
                     {formatNullablePercent(inspectedResult.profitTotal, { isRatio: true })}
                   </Badge>
                 </Group>
               ) : null}
             </Group>
+
+            {inspectError ? (
+              <Alert color="red" variant="light" title={t('common.errorTitle')}>
+                {inspectError}
+              </Alert>
+            ) : null}
 
             {showInspectSkeleton ? (
               <Skeleton height={220} radius="md" />
@@ -799,17 +823,17 @@ export function BacktestHistoryTab({
 
                 <Divider />
 
-                <Text size="xs" c="dimmed">
-                  {t('history.replayHint')}
-                </Text>
-
                 <Group align="flex-end" wrap="wrap">
                   <Select
                     label={t('history.replayPairLabel')}
                     placeholder={t('history.replayPairPlaceholder')}
                     data={replayPairOptions}
                     value={replayPair}
-                    onChange={setReplayPair}
+                    onChange={(v) => {
+                      setReplayPair(v);
+                      setReplayHistory(null);
+                      setReplayError(null);
+                    }}
                     searchable
                     w={220}
                   />

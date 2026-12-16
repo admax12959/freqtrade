@@ -102,15 +102,20 @@ export function ForceExitModal({ trade, botId, onClose }: ForceExitModalProps) {
       {trade ? (
         <Stack gap="sm">
           <Group gap="xs" wrap="wrap">
-            <Badge color={trade.is_short ? 'orange' : 'green'} variant="light">
+            <Badge
+              color={trade.is_short ? 'orange' : 'green'}
+              variant="light"
+              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+            >
               {trade.is_short ? t('trade.sideShort') : t('trade.sideLong')}
             </Badge>
-            <Badge variant="outline">
+            <Badge variant="outline" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
               {t('trade.colAmount')}: {formatNullableNumber(trade.amount, 6)}
             </Badge>
             <Badge
               variant="light"
               color={(pnlPct ?? 0) >= 0 ? 'green' : 'red'}
+              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
             >
               {t('trade.colPnl')}: {formatNullablePercent(pnlPct)}
             </Badge>
@@ -129,9 +134,6 @@ export function ForceExitModal({ trade, botId, onClose }: ForceExitModalProps) {
 
           <NumberInput
             label={t('trade.forceExitAmount')}
-            description={t('trade.forceExitAmountHint', {
-              amount: formatNullableNumber(trade.amount, 6),
-            })}
             value={amount}
             onChange={setAmount}
             min={0}

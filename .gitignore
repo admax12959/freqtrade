@@ -121,3 +121,7 @@ target/
 !config_examples/config_freqai.example.json
 
 docker-compose-*.yml
+
+# Local LLM master key and audit sqlite
+user_data/.llm_master.key
+user_data/llm_audit.sqlite*

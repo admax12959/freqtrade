@@ -1,0 +1,19 @@
+profile = "binance_perps_v1"
+prompt_version = "1.0.0"
+system_file = "system.md"
+user_file = "user.md"
+required_vars = [
+  "pair",
+  "timeframe",
+  "close",
+  "rsi",
+  "ema_trend",
+  "atr_pct",
+  "funding_rate",
+  "candidate_side",
+  "position_side",
+]
+temperature = 0.0
+max_tokens = 384
+allow_thinking = false
+output_schema_version = "v1"

@@ -1,0 +1,101 @@
+{
+  "$schema": "https://schema.freqtrade.io/schema.json",
+  "locale": "zh-CN",
+  "trading_mode": "futures",
+  "margin_mode": "isolated",
+  "max_open_trades": 3,
+  "stake_currency": "USDT",
+  "stake_amount": 50,
+  "tradable_balance_ratio": 0.99,
+  "fiat_display_currency": "USD",
+  "dry_run": true,
+  "dry_run_wallet": 1000,
+  "cancel_open_orders_on_exit": false,
+  "timeframe": "5m",
+  "strategy": "QwenBinancePerpsStrategy",
+  "ignore_buying_expired_candle_after": 60,
+  "order_types": {
+    "entry": "limit",
+    "exit": "limit",
+    "stoploss": "market",
+    "stoploss_on_exchange": true,
+    "stoploss_on_exchange_interval": 60,
+    "stoploss_price_type": "mark"
+  },
+  "exchange": {
+    "name": "binance",
+    "key": "",
+    "secret": "",
+    "ccxt_config": {},
+    "ccxt_async_config": {},
+    "pair_whitelist": [
+      "BTC/USDT:USDT",
+      "ETH/USDT:USDT",
+      "SOL/USDT:USDT"
+    ],
+    "pair_blacklist": []
+  },
+  "pairlists": [
+    {
+      "method": "StaticPairList"
+    }
+  ],
+  "entry_pricing": {
+    "price_side": "same",
+    "use_order_book": true,
+    "order_book_top": 1,
+    "price_last_balance": 0.0,
+    "check_depth_of_market": {
+      "enabled": false,
+      "bids_to_ask_delta": 1
+    }
+  },
+  "exit_pricing": {
+    "price_side": "same",
+    "use_order_book": true,
+    "order_book_top": 1
+  },
+  "llm": {
+    "enabled": true,
+    "provider_name": "Colab Qwen 4 35B (llama.cpp 8001)",
+    "base_url": "http://127.0.0.1:8001/v1",
+    "api_key": "",
+    "model": "himalaya-qwen4-35b-a3b-uncensored",
+    "role_slot": "fast",
+    "active_prompt": "binance_perps_v1",
+    "decision_ttl_secs": 300,
+    "min_confidence": 0.55,
+    "response_format_mode": "json_schema",
+    "send_chat_template_kwargs": true,
+    "timeout_connect_s": 3.0,
+    "timeout_read_s": 15.0,
+    "max_tokens": 384,
+    "max_concurrency": 2,
+    "rpm_limit": 60,
+    "daily_token_limit": 2000000,
+    "circuit_failure_threshold": 3,
+    "circuit_cooldown_secs": 60,
+    "alert_cooldown_secs": 900,
+    "allow_private_urls": false,
+    "allow_shared_live_provider": false,
+    "eval_min_delay_secs": 2.0
+  },
+  "api_server": {
+    "enabled": true,
+    "listen_ip_address": "127.0.0.1",
+    "listen_port": 8080,
+    "verbosity": "error",
+    "enable_openapi": false,
+    "jwt_secret_key": "change-me-to-a-long-random-secret",
+    "ws_token": "change-me-ws-token",
+    "CORS_origins": [],
+    "username": "freqtrader",
+    "password": "change-me-password"
+  },
+  "bot_name": "freqtrade-qwen-perps",
+  "initial_state": "running",
+  "force_entry_enable": false,
+  "internals": {
+    "process_throttle_secs": 5
+  }
+}

@@ -44,6 +44,16 @@ DISCORD_ALERT_MESSAGE_TYPES: frozenset[RPCMessageType] = frozenset(
 )
 
 DEFAULT_DISCORD_FIELDS: dict[str, list[dict[str, str]]] = {
+    RPCMessageType.ENTRY.value: [
+        {"Trade ID": "{trade_id}"},
+        {"Exchange": "{exchange}"},
+        {"Pair": "{pair}"},
+        {"Direction": "{direction}"},
+        {"Open rate": "{order_rate}"},
+        {"Amount": "{amount}"},
+        {"Enter tag": "{enter_tag}"},
+        {"Strategy": "{strategy} {timeframe}"},
+    ],
     RPCMessageType.ENTRY_FILL.value: [
         {"Trade ID": "{trade_id}"},
         {"Exchange": "{exchange}"},
@@ -53,6 +63,23 @@ DEFAULT_DISCORD_FIELDS: dict[str, list[dict[str, str]]] = {
         {"Amount": "{amount}"},
         {"Open date": "{open_date:%Y-%m-%d %H:%M:%S}"},
         {"Enter tag": "{enter_tag}"},
+        {"Strategy": "{strategy} {timeframe}"},
+    ],
+    RPCMessageType.ENTRY_CANCEL.value: [
+        {"Trade ID": "{trade_id}"},
+        {"Exchange": "{exchange}"},
+        {"Pair": "{pair}"},
+        {"Direction": "{direction}"},
+        {"Reason": "{reason}"},
+    ],
+    RPCMessageType.EXIT.value: [
+        {"Trade ID": "{trade_id}"},
+        {"Exchange": "{exchange}"},
+        {"Pair": "{pair}"},
+        {"Direction": "{direction}"},
+        {"Close rate": "{order_rate}"},
+        {"Amount": "{amount}"},
+        {"Exit Reason": "{exit_reason}"},
         {"Strategy": "{strategy} {timeframe}"},
     ],
     RPCMessageType.EXIT_FILL.value: [
@@ -71,6 +98,16 @@ DEFAULT_DISCORD_FIELDS: dict[str, list[dict[str, str]]] = {
         {"Exit Reason": "{exit_reason}"},
         {"Strategy": "{strategy}"},
         {"Timeframe": "{timeframe}"},
+    ],
+    RPCMessageType.EXIT_CANCEL.value: [
+        {"Trade ID": "{trade_id}"},
+        {"Exchange": "{exchange}"},
+        {"Pair": "{pair}"},
+        {"Direction": "{direction}"},
+        {"Reason": "{reason}"},
+    ],
+    RPCMessageType.STATUS.value: [
+        {"Status": "{status}"},
     ],
     RPCMessageType.WARNING.value: [
         {"Status": "{status}"},

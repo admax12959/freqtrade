@@ -953,3 +953,426 @@ def test_discord_rpchandler_init_redirects_disabled_and_env_mode_inference(
     discord.send_msg({"type": RPCMessageType.WARNING, "status": "redirect check"})
     assert post_mock.call_count == 1
     assert post_mock.call_args[1]["allow_redirects"] is False
+
+
+def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
+    live_notif_client, mocker, monkeypatch
+):
+    """Verify brief_style, disable_emoji, interactions, auth users, and all 14 unified events."""
+    import json
+
+    ftbot, _, client, tmp_path = live_notif_client
+    ftbot.config["discord"] = {
+        "enabled": True,
+        "mode": "bot_app",
+        "brief_style": "decision",
+        "disable_emoji": True,
+        "enable_interactions": False,
+        "authorized_user_ids": ["111222333444555666"],
+    }
+    ftbot.config["telegram"] = {
+        "enabled": True,
+        "token": "",
+        "chat_id": "",
+        "brief_style": "pentagon",
+        "disable_emoji": True,
+        "notification_settings": {
+            "status": "silent",
+            "strategy_msg": "off",
+            "exception": "silent",
+        },
+    }
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "111222333:ENV_TG_FALLBACK_TOKEN")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "998877665")
+
+    # Simulate an older notifications.enc.json lacking new fields
+    store_path = tmp_path / NOTIFICATIONS_STORE_FILENAME
+    store_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "discord": {
+                    "enabled": True,
+                    "mode": "bot_app",
+                    "application_id": "",
+                    "bot_token_enc": "",
+                    "guild_id": "1581893105001693369",
+                    "channel_id": "1581893375949537400",
+                    "alert_channel_id": "",
+                    "owner_id": "955100667528216627",
+                    "webhook_url_enc": "",
+                    "alert_webhook_url_enc": "",
+                    "timeout": 10,
+                    "allow_custom_messages": True,
+                    "events": {"entry_fill": True, "protection_trigger": False},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    resp = client.get(BASE_URI, headers=_auth_headers())
+    assert resp.status_code == 200
+    data = resp.json()
+
+    # Legacy Discord store inherits missing fields from config & mirrors protection_trigger_global
+    assert data["discord"]["brief_style"] == "decision"
+    assert data["discord"]["disable_emoji"] is True
+    assert data["discord"]["enable_interactions"] is False
+    assert data["discord"]["authorized_user_ids"] == ["111222333444555666"]
+    assert data["discord"]["events"]["protection_trigger"] is False
+    assert data["discord"]["events"]["protection_trigger_global"] is False
+    assert data["discord"]["events"]["entry"] is False
+    assert len(data["discord"]["events"]) == 14
+
+    # Telegram echoes env fallback + config brief_style/disable_emoji + all 14 settings
+    assert data["telegram"]["has_token"] is True
+    assert data["telegram"]["chat_id"] == "998877665"
+    assert data["telegram"]["brief_style"] == "pentagon"
+    assert data["telegram"]["disable_emoji"] is True
+    assert data["telegram"]["notification_settings"]["status"] == "silent"
+    assert data["telegram"]["notification_settings"]["strategy_msg"] == "off"
+    assert data["telegram"]["notification_settings"]["exception"] == "silent"
+    assert len(data["telegram"]["notification_settings"]) == 14
+
+    # Reject non-snowflake in Discord authorized_user_ids
+    bad_auth = client.put(
+        f"{BASE_URI}/discord",
+        json={
+            "enabled": True,
+            "mode": "bot_app",
+            "authorized_user_ids": ["admin"],
+        },
+        headers=_auth_headers(),
+    )
+    assert bad_auth.status_code == 400
+
+    # Save valid unified Discord & Telegram settings and verify full round-trip
+    put_d = client.put(
+        f"{BASE_URI}/discord",
+        json={
+            "enabled": True,
+            "mode": "bot_app",
+            "application_id": "123456789012345678",
+            "authorized_user_ids": ["222333444555666777", "222333444555666777"],
+            "enable_interactions": True,
+            "disable_emoji": False,
+            "brief_style": "pentagon",
+            "events": {
+                "entry": True,
+                "entry_fill": True,
+                "entry_cancel": False,
+                "exit": True,
+                "exit_fill": True,
+                "exit_cancel": False,
+                "protection_trigger": True,
+                "protection_trigger_global": False,
+                "liquidation_warning": True,
+                "warning": True,
+                "exception": True,
+                "startup": True,
+                "status": True,
+                "strategy_msg": True,
+            },
+        },
+        headers=_auth_headers(),
+    )
+    assert put_d.status_code == 200
+    d_out = put_d.json()["discord"]
+    assert d_out["application_id"] == "123456789012345678"
+    assert d_out["authorized_user_ids"] == ["222333444555666777"]
+    assert d_out["enable_interactions"] is True
+    assert d_out["disable_emoji"] is False
+    assert d_out["brief_style"] == "pentagon"
+    assert d_out["events"]["entry"] is True
+    assert d_out["events"]["status"] is True
+    assert d_out["events"]["protection_trigger_global"] is False
+    assert ftbot.config["discord"]["brief_style"] == "pentagon"
+    assert ftbot.config["discord"]["authorized_user_ids"] == ["222333444555666777"]
+
+    put_t = client.put(
+        f"{BASE_URI}/telegram",
+        json={
+            "enabled": False,
+            "chat_id": "998877665",
+            "brief_style": "decision",
+            "disable_emoji": False,
+            "notification_settings": {
+                "entry": "on",
+                "entry_fill": "on",
+                "entry_cancel": "silent",
+                "exit": "on",
+                "exit_fill": "on",
+                "exit_cancel": "silent",
+                "protection_trigger": "on",
+                "protection_trigger_global": "on",
+                "liquidation_warning": "on",
+                "warning": "on",
+                "exception": "on",
+                "startup": "on",
+                "status": "silent",
+                "strategy_msg": "silent",
+            },
+        },
+        headers=_auth_headers(),
+    )
+    assert put_t.status_code == 200
+    t_out = put_t.json()["telegram"]
+    assert t_out["brief_style"] == "decision"
+    assert t_out["disable_emoji"] is False
+    assert t_out["notification_settings"]["strategy_msg"] == "silent"
+    assert t_out["notification_settings"]["exception"] == "on"
+    assert ftbot.config["telegram"]["brief_style"] == "decision"
+    assert ftbot.config["telegram"]["notification_settings"]["strategy_msg"] == "silent"
+
+    # Verify /test uses stored brief_style + disable_emoji (strips emojis in decision mode)
+    client.put(
+        f"{BASE_URI}/discord",
+        json={
+            "enabled": True,
+            "mode": "bot_app",
+            "bot_token": "TEST_STYLE_TOKEN_123456",
+            "channel_id": "1581893375949537400",
+            "brief_style": "decision",
+            "disable_emoji": True,
+        },
+        headers=_auth_headers(),
+    )
+    captured: list[dict] = []
+
+    async def fake_style_post(self, url, **kwargs):
+        captured.append({"url": str(url), **kwargs})
+        req = httpx.Request("POST", str(url))
+        return httpx.Response(200, json={"id": "msg-style"}, request=req)
+
+    mocker.patch("httpx.AsyncClient.post", fake_style_post)
+    r_test = client.post(f"{BASE_URI}/discord/test", json={}, headers=_auth_headers())
+    assert r_test.status_code == 200
+    assert r_test.json()["ok"] is True
+    embed_title = captured[-1]["json"]["embeds"][0]["title"]
+    assert "Discord 主频道连通测试" in embed_title
+    assert "✅" not in embed_title
+
+
+def test_partial_put_preserves_omitted_fields_telegram_validation_and_env_auth_users(
+    live_notif_client, default_conf, tmp_path, mocker, monkeypatch
+):
+    """Cover partial PUT preservation, Telegram ID validation, legacy auth, and env fill."""
+    import json
+
+    from freqtrade.rpc.notifications_store import apply_stored_notifications_to_config
+
+    ftbot, _, client, live_tmp = live_notif_client
+
+    # 1. Telegram rejects autofilled/non-numeric chat_id, topic_id, authorized_users -> 400
+    for bad_payload in (
+        {"enabled": True, "chat_id": "admin"},
+        {"enabled": True, "chat_id": "-100123", "topic_id": "abc"},
+        {"enabled": True, "chat_id": "-100123", "authorized_users": ["admin"]},
+    ):
+        r_bad = client.put(f"{BASE_URI}/telegram", json=bad_payload, headers=_auth_headers())
+        assert r_bad.status_code == 400
+
+    # 2. Seed full Telegram & Discord state, then send partial/legacy PUTs and confirm no clobber
+    assert (
+        client.put(
+            f"{BASE_URI}/discord",
+            json={
+                "enabled": True,
+                "mode": "bot_app",
+                "channel_id": "1581893375949537400",
+                "authorized_user_ids": ["111222333444555666"],
+                "brief_style": "pentagon",
+                "disable_emoji": True,
+                "events": {
+                    "entry": True,
+                    "status": True,
+                    "protection_trigger": True,
+                    "protection_trigger_global": True,
+                },
+            },
+            headers=_auth_headers(),
+        ).status_code
+        == 200
+    )
+
+    # Partial PUT omitting `events` and `authorized_user_ids` preserves them
+    r_d_partial = client.put(
+        f"{BASE_URI}/discord",
+        json={
+            "enabled": True,
+            "mode": "bot_app",
+            "channel_id": "1581893375949537400",
+        },
+        headers=_auth_headers(),
+    )
+    assert r_d_partial.status_code == 200
+    d_part = r_d_partial.json()["discord"]
+    assert d_part["authorized_user_ids"] == ["111222333444555666"]
+    assert d_part["events"]["entry"] is True
+    assert d_part["events"]["status"] is True
+
+    # Legacy Discord PUT sets protection_trigger=False without protection_trigger_global
+    # -> mirrors to protection_trigger_global while preserving entry=True and status=True
+    r_d_legacy = client.put(
+        f"{BASE_URI}/discord",
+        json={
+            "enabled": True,
+            "mode": "bot_app",
+            "channel_id": "1581893375949537400",
+            "events": {"protection_trigger": False},
+        },
+        headers=_auth_headers(),
+    )
+    assert r_d_legacy.status_code == 200
+    d_leg = r_d_legacy.json()["discord"]
+    assert d_leg["events"]["protection_trigger"] is False
+    assert d_leg["events"]["protection_trigger_global"] is False
+    assert d_leg["events"]["entry"] is True
+    assert d_leg["events"]["status"] is True
+
+    # Telegram full save, then partial legacy PUT (omits authorized_users/strategy_msg/exception)
+    assert (
+        client.put(
+            f"{BASE_URI}/telegram",
+            json={
+                "enabled": False,
+                "chat_id": "1314876364",
+                "authorized_users": ["1314876364"],
+                "notification_settings": {
+                    "status": "silent",
+                    "strategy_msg": "off",
+                    "exception": "silent",
+                },
+            },
+            headers=_auth_headers(),
+        ).status_code
+        == 200
+    )
+    r_t_partial = client.put(
+        f"{BASE_URI}/telegram",
+        json={
+            "enabled": False,
+            "chat_id": "1314876364",
+            "notification_settings": {"warning": "silent"},
+        },
+        headers=_auth_headers(),
+    )
+    assert r_t_partial.status_code == 200
+    t_part = r_t_partial.json()["telegram"]
+    assert t_part["authorized_users"] == ["1314876364"]
+    assert t_part["notification_settings"]["warning"] == "silent"
+    assert t_part["notification_settings"]["status"] == "silent"
+    assert t_part["notification_settings"]["strategy_msg"] == "off"
+    assert t_part["notification_settings"]["exception"] == "silent"
+
+    # 3. Legacy telegram store lacking authorized_users falls back to config
+    store_path = live_tmp / NOTIFICATIONS_STORE_FILENAME
+    raw_store = json.loads(store_path.read_text(encoding="utf-8"))
+    raw_store["telegram"].pop("authorized_users", None)
+    store_path.write_text(json.dumps(raw_store), encoding="utf-8")
+    ftbot.config["telegram"]["authorized_users"] = ["777888999"]
+    r_get = client.get(BASE_URI, headers=_auth_headers())
+    assert r_get.status_code == 200
+    assert r_get.json()["telegram"]["authorized_users"] == ["777888999"]
+
+    # 4. Startup env defaults fill authorized_users & authorized_user_ids for unstored channels
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:ENV_TOK")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "1314876364")
+    monkeypatch.setenv("TELEGRAM_AUTHORIZED_USERS", "1314876364, 999888")
+    monkeypatch.setenv("DISCORD_AUTHORIZED_USER_IDS", "111222333444555666")
+    startup_conf = default_conf.copy()
+    startup_conf["user_data_dir"] = tmp_path / "env_auth"
+    startup_conf["telegram"] = {"enabled": True, "token": "", "chat_id": ""}
+    startup_conf["discord"] = {"enabled": True}
+    apply_stored_notifications_to_config(startup_conf)
+    assert startup_conf["telegram"]["authorized_users"] == ["1314876364", "999888"]
+    assert startup_conf["discord"]["authorized_user_ids"] == ["111222333444555666"]
+
+
+def test_discord_renders_five_newly_exposed_events_in_default_and_decision_styles(
+    default_conf, mocker
+):
+    """Verify Discord.send_msg renders entry, entry_cancel, exit, exit_cancel, and status."""
+    from datetime import UTC, datetime
+
+    post_mock = MagicMock()
+    post_mock.return_value.status_code = 200
+    post_mock.return_value.raise_for_status = MagicMock()
+    mocker.patch("freqtrade.rpc.discord.post", post_mock)
+
+    base_events = {
+        "enabled": True,
+        "mode": "bot_app",
+        "bot_token": "TEST_TOKEN_123456",
+        "channel_id": "1581893375949537400",
+        "entry": True,
+        "entry_cancel": True,
+        "exit": True,
+        "exit_cancel": True,
+        "status": True,
+    }
+    sample_messages = [
+        {
+            "type": RPCMessageType.ENTRY,
+            "trade_id": 10,
+            "exchange": "Binance",
+            "pair": "BTC/USDT:USDT",
+            "direction": "Long",
+            "order_rate": 65000.5,
+            "limit": 65000.5,
+            "amount": 0.01,
+            "enter_tag": "qwen_long",
+            "open_date": datetime(2026, 1, 1, tzinfo=UTC),
+        },
+        {
+            "type": RPCMessageType.ENTRY_CANCEL,
+            "trade_id": 10,
+            "exchange": "Binance",
+            "pair": "BTC/USDT:USDT",
+            "direction": "Long",
+            "reason": "timeout",
+        },
+        {
+            "type": RPCMessageType.EXIT,
+            "trade_id": 10,
+            "exchange": "Binance",
+            "pair": "BTC/USDT:USDT",
+            "direction": "Long",
+            "order_rate": 66000.0,
+            "limit": 66000.0,
+            "amount": 0.01,
+            "profit_ratio": 0.015,
+            "exit_reason": "roi",
+            "close_date": datetime(2026, 1, 1, tzinfo=UTC),
+        },
+        {
+            "type": RPCMessageType.EXIT_CANCEL,
+            "trade_id": 10,
+            "exchange": "Binance",
+            "pair": "BTC/USDT:USDT",
+            "direction": "Long",
+            "reason": "cancelled on exchange",
+        },
+        {
+            "type": RPCMessageType.STATUS,
+            "status": "running",
+        },
+    ]
+
+    for style in ("default", "decision"):
+        post_mock.reset_mock()
+        conf = default_conf.copy()
+        conf["discord"] = {**base_events, "brief_style": style}
+        rpc = RPC(get_patched_freqtradebot(mocker, conf))
+        discord = Discord(rpc, conf)
+        try:
+            for msg in sample_messages:
+                discord.send_msg(msg)
+            assert post_mock.call_count == 5
+            for call in post_mock.call_args_list:
+                embeds = call.kwargs["json"]["embeds"]
+                assert len(embeds) == 1
+                assert embeds[0]["title"]
+        finally:
+            discord.cleanup()

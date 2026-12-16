@@ -45,19 +45,26 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/notifications", tags=["Notifications"])
 
 TelegramSettingValue = Literal["on", "silent", "off"]
+BriefStyleValue = Literal["default", "decision", "pentagon"]
 
 
 # --- Pydantic Schemas ---
 
 
 class DiscordEventsModel(BaseModel):
+    entry: bool = False
     entry_fill: bool = True
+    entry_cancel: bool = False
+    exit: bool = False
     exit_fill: bool = True
+    exit_cancel: bool = False
     protection_trigger: bool = True
+    protection_trigger_global: bool = True
     liquidation_warning: bool = True
     warning: bool = True
     exception: bool = True
     startup: bool = True
+    status: bool = False
     strategy_msg: bool = True
 
 
@@ -71,12 +78,16 @@ class DiscordNotificationOut(BaseModel):
     channel_id: str
     alert_channel_id: str
     owner_id: str
+    authorized_user_ids: list[str]
+    enable_interactions: bool
     has_webhook_url: bool
     webhook_url_masked: str
     has_alert_webhook_url: bool
     alert_webhook_url_masked: str
     timeout: int
     allow_custom_messages: bool
+    disable_emoji: bool
+    brief_style: BriefStyleValue
     events: DiscordEventsModel
 
 
@@ -90,19 +101,20 @@ class DiscordNotificationUpdate(BaseModel):
     channel_id: str = ""
     alert_channel_id: str = ""
     owner_id: str = ""
+    authorized_user_ids: list[str] | None = None
+    enable_interactions: bool | None = None
     webhook_url: str | None = None
     clear_webhook_url: bool = False
     alert_webhook_url: str | None = None
     clear_alert_webhook_url: bool = False
     timeout: int = Field(default=10, ge=1, le=60)
     allow_custom_messages: bool = True
+    disable_emoji: bool | None = None
+    brief_style: BriefStyleValue | None = None
     events: DiscordEventsModel = Field(default_factory=DiscordEventsModel)
 
 
 class TelegramNotificationSettingsModel(BaseModel):
-    status: TelegramSettingValue = "on"
-    warning: TelegramSettingValue = "on"
-    startup: TelegramSettingValue = "on"
     entry: TelegramSettingValue = "on"
     entry_fill: TelegramSettingValue = "on"
     entry_cancel: TelegramSettingValue = "on"
@@ -112,6 +124,11 @@ class TelegramNotificationSettingsModel(BaseModel):
     protection_trigger: TelegramSettingValue = "on"
     protection_trigger_global: TelegramSettingValue = "on"
     liquidation_warning: TelegramSettingValue = "on"
+    warning: TelegramSettingValue = "on"
+    exception: TelegramSettingValue = "on"
+    startup: TelegramSettingValue = "on"
+    status: TelegramSettingValue = "on"
+    strategy_msg: TelegramSettingValue = "on"
 
 
 class TelegramNotificationOut(BaseModel):
@@ -122,6 +139,8 @@ class TelegramNotificationOut(BaseModel):
     topic_id: str
     authorized_users: list[str]
     allow_custom_messages: bool
+    disable_emoji: bool
+    brief_style: BriefStyleValue
     balance_dust_level: float
     reload: bool
     notification_settings: TelegramNotificationSettingsModel
@@ -133,8 +152,10 @@ class TelegramNotificationUpdate(BaseModel):
     clear_token: bool = False
     chat_id: str = ""
     topic_id: str = ""
-    authorized_users: list[str] = Field(default_factory=list)
+    authorized_users: list[str] | None = None
     allow_custom_messages: bool = True
+    disable_emoji: bool | None = None
+    brief_style: BriefStyleValue | None = None
     balance_dust_level: float = Field(default=0.01, ge=0.0)
     reload: bool = True
     notification_settings: TelegramNotificationSettingsModel = Field(
@@ -387,7 +408,12 @@ def update_discord_notifications(
     config: Config = Depends(get_config),
 ) -> NotificationsUpdateOut:
     try:
-        effective = save_discord_config(config, payload.model_dump())
+        data = payload.model_dump(exclude_none=True)
+        if "events" in payload.model_fields_set:
+            data["events"] = payload.events.model_dump(exclude_unset=True)
+        else:
+            data.pop("events", None)
+        effective = save_discord_config(config, data)
     except (SSRFBlockedError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _apply_and_build_update(config, effective)
@@ -399,7 +425,14 @@ def update_telegram_notifications(
     config: Config = Depends(get_config),
 ) -> NotificationsUpdateOut:
     try:
-        effective = save_telegram_config(config, payload.model_dump())
+        data = payload.model_dump(exclude_none=True)
+        if "notification_settings" in payload.model_fields_set:
+            data["notification_settings"] = payload.notification_settings.model_dump(
+                exclude_unset=True
+            )
+        else:
+            data.pop("notification_settings", None)
+        effective = save_telegram_config(config, data)
     except (SSRFBlockedError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _apply_and_build_update(config, effective)
@@ -411,7 +444,12 @@ def update_webhook_notifications(
     config: Config = Depends(get_config),
 ) -> NotificationsUpdateOut:
     try:
-        effective = save_webhook_config(config, payload.model_dump())
+        data = payload.model_dump(exclude_none=True)
+        if "events" in payload.model_fields_set:
+            data["events"] = payload.events.model_dump(exclude_unset=True)
+        else:
+            data.pop("events", None)
+        effective = save_webhook_config(config, data)
     except (SSRFBlockedError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _apply_and_build_update(config, effective)
@@ -430,24 +468,24 @@ async def test_notification_channel(
     bot_name = str(config.get("bot_name") or "")
 
     if channel == "discord":
-        d_cfg = config.get("discord", {})
+        d_eff = effective["discord"]
         return await _test_discord(
-            effective["discord"],
+            d_eff,
             target,
             custom_message,
             bot_name,
-            disable_emoji=bool(d_cfg.get("disable_emoji", False)),
-            brief_style=str(d_cfg.get("brief_style") or "default"),
+            disable_emoji=bool(d_eff.get("disable_emoji", False)),
+            brief_style=str(d_eff.get("brief_style") or "default"),
         )
     if channel == "telegram":
-        t_cfg = config.get("telegram", {})
+        t_eff = effective["telegram"]
         return await _test_telegram(
-            effective["telegram"],
+            t_eff,
             target,
             custom_message,
             bot_name,
-            disable_emoji=bool(t_cfg.get("disable_emoji", False)),
-            brief_style=str(t_cfg.get("brief_style") or "default"),
+            disable_emoji=bool(t_eff.get("disable_emoji", False)),
+            brief_style=str(t_eff.get("brief_style") or "default"),
         )
     return await _test_webhook(effective["webhook"], config, target, custom_message, bot_name)
 

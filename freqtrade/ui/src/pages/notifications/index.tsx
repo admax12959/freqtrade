@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ActionIcon,
   Alert,
   Badge,
+  Box,
   Button,
   Card,
   Divider,
   Group,
   NumberInput,
-  PasswordInput,
   SegmentedControl,
   SimpleGrid,
   Skeleton,
@@ -25,6 +26,8 @@ import { notifications } from '@mantine/notifications';
 import {
   IconAlertTriangle,
   IconCheck,
+  IconEye,
+  IconEyeOff,
   IconInfoCircle,
   IconRefresh,
   IconSend,
@@ -37,15 +40,16 @@ import type {
   DiscordNotificationEvents,
   DiscordNotificationMode,
   DiscordNotificationUpdatePayload,
+  NotificationBriefStyle,
   NotificationChannelName,
   NotificationsConfigResponse,
   NotificationsUpdateResponse,
   NotificationTestTarget,
   TelegramNotificationConfig,
   TelegramNotificationSetting,
-  TelegramNotificationSettingKey,
   TelegramNotificationSettings,
   TelegramNotificationUpdatePayload,
+  UnifiedNotificationEventKey,
   WebhookFormat,
   WebhookNotificationConfig,
   WebhookNotificationEvents,
@@ -57,30 +61,28 @@ import { useBotStore } from '@/store/botStore';
 
 const NOTIF_RESOURCE_KEY = 'ops:notifications';
 
-const DISCORD_EVENT_KEYS: readonly (keyof DiscordNotificationEvents)[] = [
-  'entry_fill',
-  'exit_fill',
-  'protection_trigger',
-  'liquidation_warning',
-  'warning',
-  'exception',
-  'startup',
-  'strategy_msg',
-];
-
-const TELEGRAM_SETTING_KEYS: readonly TelegramNotificationSettingKey[] = [
-  'status',
-  'warning',
-  'startup',
-  'entry',
-  'entry_fill',
-  'entry_cancel',
-  'exit',
-  'exit_fill',
-  'exit_cancel',
-  'protection_trigger',
-  'protection_trigger_global',
-  'liquidation_warning',
+const UNIFIED_EVENT_GROUPS: readonly {
+  groupKey: 'trading' | 'risk' | 'system';
+  keys: readonly UnifiedNotificationEventKey[];
+}[] = [
+  {
+    groupKey: 'trading',
+    keys: ['entry', 'entry_fill', 'entry_cancel', 'exit', 'exit_fill', 'exit_cancel'],
+  },
+  {
+    groupKey: 'risk',
+    keys: [
+      'protection_trigger',
+      'protection_trigger_global',
+      'liquidation_warning',
+      'warning',
+      'exception',
+    ],
+  },
+  {
+    groupKey: 'system',
+    keys: ['startup', 'status', 'strategy_msg'],
+  },
 ];
 
 const WEBHOOK_EVENT_KEYS: readonly (keyof WebhookNotificationEvents)[] = [
@@ -90,6 +92,16 @@ const WEBHOOK_EVENT_KEYS: readonly (keyof WebhookNotificationEvents)[] = [
   'exception',
   'startup',
 ];
+
+const NON_AUTH_INPUT_PROPS = {
+  autoComplete: 'off',
+  autoCorrect: 'off',
+  autoCapitalize: 'none',
+  spellCheck: false,
+  'data-1p-ignore': 'true',
+  'data-lpignore': 'true',
+  'data-bwignore': 'true',
+} as const;
 
 interface DiscordFormValues {
   enabled: boolean;
@@ -101,12 +113,16 @@ interface DiscordFormValues {
   channel_id: string;
   alert_channel_id: string;
   owner_id: string;
+  authorized_user_ids: string[];
+  enable_interactions: boolean;
   webhook_url: string;
   clear_webhook_url: boolean;
   alert_webhook_url: string;
   clear_alert_webhook_url: boolean;
   timeout: number;
   allow_custom_messages: boolean;
+  disable_emoji: boolean;
+  brief_style: NotificationBriefStyle;
   events: DiscordNotificationEvents;
 }
 
@@ -118,6 +134,8 @@ interface TelegramFormValues {
   topic_id: string;
   authorized_users: string[];
   allow_custom_messages: boolean;
+  disable_emoji: boolean;
+  brief_style: NotificationBriefStyle;
   balance_dust_level: number;
   reload: boolean;
   notification_settings: TelegramNotificationSettings;
@@ -135,6 +153,40 @@ interface WebhookFormValues {
   events: WebhookNotificationEvents;
 }
 
+const DEFAULT_DISCORD_EVENTS: DiscordNotificationEvents = {
+  entry: false,
+  entry_fill: true,
+  entry_cancel: false,
+  exit: false,
+  exit_fill: true,
+  exit_cancel: false,
+  protection_trigger: true,
+  protection_trigger_global: true,
+  liquidation_warning: true,
+  warning: true,
+  exception: true,
+  startup: true,
+  status: false,
+  strategy_msg: true,
+};
+
+const DEFAULT_TELEGRAM_SETTINGS: TelegramNotificationSettings = {
+  entry: 'on',
+  entry_fill: 'on',
+  entry_cancel: 'on',
+  exit: 'on',
+  exit_fill: 'on',
+  exit_cancel: 'on',
+  protection_trigger: 'on',
+  protection_trigger_global: 'on',
+  liquidation_warning: 'on',
+  warning: 'on',
+  exception: 'on',
+  startup: 'on',
+  status: 'on',
+  strategy_msg: 'on',
+};
+
 const DEFAULT_DISCORD_FORM: DiscordFormValues = {
   enabled: false,
   mode: 'bot_app',
@@ -145,22 +197,17 @@ const DEFAULT_DISCORD_FORM: DiscordFormValues = {
   channel_id: '',
   alert_channel_id: '',
   owner_id: '',
+  authorized_user_ids: [],
+  enable_interactions: true,
   webhook_url: '',
   clear_webhook_url: false,
   alert_webhook_url: '',
   clear_alert_webhook_url: false,
   timeout: 10,
   allow_custom_messages: true,
-  events: {
-    entry_fill: true,
-    exit_fill: true,
-    protection_trigger: true,
-    liquidation_warning: true,
-    warning: true,
-    exception: true,
-    startup: true,
-    strategy_msg: true,
-  },
+  disable_emoji: false,
+  brief_style: 'default',
+  events: { ...DEFAULT_DISCORD_EVENTS },
 };
 
 const DEFAULT_TELEGRAM_FORM: TelegramFormValues = {
@@ -171,22 +218,11 @@ const DEFAULT_TELEGRAM_FORM: TelegramFormValues = {
   topic_id: '',
   authorized_users: [],
   allow_custom_messages: true,
-  balance_dust_level: 0.0001,
-  reload: false,
-  notification_settings: {
-    status: 'on',
-    warning: 'on',
-    startup: 'on',
-    entry: 'on',
-    entry_fill: 'on',
-    entry_cancel: 'on',
-    exit: 'on',
-    exit_fill: 'on',
-    exit_cancel: 'on',
-    protection_trigger: 'on',
-    protection_trigger_global: 'on',
-    liquidation_warning: 'on',
-  },
+  disable_emoji: false,
+  brief_style: 'default',
+  balance_dust_level: 0.01,
+  reload: true,
+  notification_settings: { ...DEFAULT_TELEGRAM_SETTINGS },
 };
 
 const DEFAULT_WEBHOOK_FORM: WebhookFormValues = {
@@ -194,16 +230,16 @@ const DEFAULT_WEBHOOK_FORM: WebhookFormValues = {
   url: '',
   clear_url: false,
   format: 'json',
-  retries: 0,
+  retries: 1,
   retry_delay: 0.1,
   timeout: 10,
-  allow_custom_messages: true,
+  allow_custom_messages: false,
   events: {
     entry_fill: true,
     exit_fill: true,
     warning: true,
     exception: true,
-    startup: true,
+    startup: false,
   },
 };
 
@@ -218,13 +254,17 @@ function toDiscordFormValues(cfg: DiscordNotificationConfig): DiscordFormValues 
     channel_id: cfg.channel_id,
     alert_channel_id: cfg.alert_channel_id,
     owner_id: cfg.owner_id,
+    authorized_user_ids: [...(cfg.authorized_user_ids ?? [])],
+    enable_interactions: cfg.enable_interactions ?? true,
     webhook_url: '',
     clear_webhook_url: false,
     alert_webhook_url: '',
     clear_alert_webhook_url: false,
     timeout: cfg.timeout,
     allow_custom_messages: cfg.allow_custom_messages,
-    events: { ...cfg.events },
+    disable_emoji: cfg.disable_emoji ?? false,
+    brief_style: cfg.brief_style ?? 'default',
+    events: { ...DEFAULT_DISCORD_EVENTS, ...cfg.events },
   };
 }
 
@@ -235,11 +275,13 @@ function toTelegramFormValues(cfg: TelegramNotificationConfig): TelegramFormValu
     clear_token: false,
     chat_id: cfg.chat_id,
     topic_id: cfg.topic_id,
-    authorized_users: [...cfg.authorized_users],
+    authorized_users: [...(cfg.authorized_users ?? [])],
     allow_custom_messages: cfg.allow_custom_messages,
+    disable_emoji: cfg.disable_emoji ?? false,
+    brief_style: cfg.brief_style ?? 'default',
     balance_dust_level: cfg.balance_dust_level,
     reload: cfg.reload,
-    notification_settings: { ...cfg.notification_settings },
+    notification_settings: { ...DEFAULT_TELEGRAM_SETTINGS, ...cfg.notification_settings },
   };
 }
 
@@ -287,14 +329,33 @@ function assignSecretField<T extends Record<string, unknown>>(
   }
 }
 
+function mergePendingTags(current: string[], draft: string): string[] {
+  const pending = draft
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (pending.length === 0) {
+    return Array.from(new Set(current.map((s) => s.trim()).filter(Boolean)));
+  }
+  return Array.from(new Set([...current.map((s) => s.trim()).filter(Boolean), ...pending]));
+}
+
 interface SecretFieldProps {
+  name: string;
   label: string;
   hasSecret: boolean;
   maskedSecret: string;
   emptyPlaceholder: string;
+  savedPlaceholder: string;
   clearedPlaceholder: string;
+  savedBadgeText: string;
+  modifiedBadgeText: string;
+  clearedBadgeText: string;
+  notSetBadgeText: string;
   clearLabel: string;
   undoLabel: string;
+  showInputLabel: string;
+  hideInputLabel: string;
   value: string;
   cleared: boolean;
   onChange: (next: string) => void;
@@ -302,49 +363,312 @@ interface SecretFieldProps {
   testId?: string;
 }
 
+/**
+ * Autofill-resistant secret input:
+ * - Permanently renders `type="text"` with `autoComplete="off"` (never `type="password"` or
+ *   `autocomplete="new-password"`) so Chrome/Safari password managers never inject saved login
+ *   credentials (`admin` / password), never offer Strong Password generation, and never prompt
+ *   to overwrite the site login password on Save.
+ * - Visually masks typed input with CSS `-webkit-text-security: disc` (toggleable via eye button).
+ * - Displays an explicit status badge (`已配置 · MTU••••qYK0`) so saved secrets always echo back.
+ */
 function SecretField({
+  name,
   label,
   hasSecret,
   maskedSecret,
   emptyPlaceholder,
+  savedPlaceholder,
   clearedPlaceholder,
+  savedBadgeText,
+  modifiedBadgeText,
+  clearedBadgeText,
+  notSetBadgeText,
   clearLabel,
   undoLabel,
+  showInputLabel,
+  hideInputLabel,
   value,
   cleared,
   onChange,
   onToggleClear,
   testId,
 }: SecretFieldProps) {
+  const [revealed, setRevealed] = useState(false);
+
+  useEffect(() => {
+    if (!value) {
+      setRevealed(false);
+    }
+  }, [value]);
+
+  const hasTypedValue = !cleared && value.length > 0;
+  const isMasked = hasTypedValue && !revealed;
   const placeholder = cleared
     ? clearedPlaceholder
     : hasSecret && maskedSecret
-      ? maskedSecret
+      ? savedPlaceholder
       : emptyPlaceholder;
 
+  const badge = cleared ? (
+    <Badge size="xs" variant="light" color="red" data-testid={testId ? `${testId}-status` : undefined}>
+      {clearedBadgeText}
+    </Badge>
+  ) : hasTypedValue ? (
+    <Badge size="xs" variant="light" color="blue" data-testid={testId ? `${testId}-status` : undefined}>
+      {modifiedBadgeText}
+    </Badge>
+  ) : hasSecret ? (
+    <Badge size="xs" variant="light" color="teal" data-testid={testId ? `${testId}-status` : undefined}>
+      {savedBadgeText}
+    </Badge>
+  ) : (
+    <Badge size="xs" variant="light" color="gray" data-testid={testId ? `${testId}-status` : undefined}>
+      {notSetBadgeText}
+    </Badge>
+  );
+
   return (
-    <Group gap="xs" align="flex-end" wrap="nowrap">
-      <PasswordInput
-        style={{ flex: 1 }}
-        label={label}
-        placeholder={placeholder}
-        value={cleared ? '' : value}
-        disabled={cleared}
-        onChange={(e) => onChange(e.currentTarget.value)}
+    <Stack gap={4}>
+      <Group justify="space-between" align="center" gap="xs" wrap="nowrap">
+        <Text component="label" htmlFor={name} size="sm" fw={500}>
+          {label}
+        </Text>
+        {badge}
+      </Group>
+      <Group gap="xs" align="center" wrap="nowrap">
+        <TextInput
+          id={name}
+          name={name}
+          style={{ flex: 1 }}
+          type="text"
+          placeholder={placeholder}
+          value={cleared ? '' : value}
+          disabled={cleared}
+          styles={
+            isMasked
+              ? { input: { WebkitTextSecurity: 'disc' } as CSSProperties }
+              : undefined
+          }
+          data-masked={isMasked ? 'true' : 'false'}
+          onChange={(e) => onChange(e.currentTarget.value)}
+          data-testid={testId}
+          rightSection={
+            hasTypedValue ? (
+              <ActionIcon
+                type="button"
+                variant="subtle"
+                color="gray"
+                size="sm"
+                aria-label={revealed ? hideInputLabel : showInputLabel}
+                aria-pressed={revealed}
+                onClick={() => setRevealed((prev) => !prev)}
+              >
+                {revealed ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+              </ActionIcon>
+            ) : null
+          }
+          {...NON_AUTH_INPUT_PROPS}
+        />
+        {hasSecret ? (
+          <Button
+            type="button"
+            size="sm"
+            variant={cleared ? 'light' : 'default'}
+            color={cleared ? 'red' : 'gray'}
+            onClick={() => {
+              setRevealed(false);
+              onToggleClear(!cleared);
+            }}
+            data-testid={testId ? `${testId}-clear` : undefined}
+          >
+            {cleared ? undoLabel : clearLabel}
+          </Button>
+        ) : null}
+      </Group>
+    </Stack>
+  );
+}
+
+interface AuthorizedUsersInputProps {
+  name: string;
+  label: string;
+  placeholder: string;
+  description: string;
+  value: string[];
+  draft: string;
+  onChange: (next: string[]) => void;
+  onDraftChange: (nextDraft: string) => void;
+  testId?: string;
+}
+
+function AuthorizedUsersInput({
+  name,
+  label,
+  placeholder,
+  description,
+  value,
+  draft,
+  onChange,
+  onDraftChange,
+  testId,
+}: AuthorizedUsersInputProps) {
+  return (
+    <TagsInput
+      id={name}
+      name={name}
+      label={label}
+      placeholder={placeholder}
+      description={description}
+      value={value}
+      searchValue={draft}
+      onSearchChange={onDraftChange}
+      onChange={onChange}
+      splitChars={[',', ' ', ';']}
+      onBlur={() => {
+        if (draft.trim()) {
+          onChange(mergePendingTags(value, draft));
+          onDraftChange('');
+        }
+      }}
+      data-testid={testId}
+      {...NON_AUTH_INPUT_PROPS}
+    />
+  );
+}
+
+interface SectionBlockProps {
+  title: string;
+  hint?: string;
+  children: ReactNode;
+}
+
+function SectionBlock({ title, hint, children }: SectionBlockProps) {
+  return (
+    <Stack gap="sm">
+      <Group justify="space-between" align="baseline" wrap="wrap" gap="xs">
+        <Text size="xs" fw={700} tt="uppercase" c="dimmed" lts={0.5}>
+          {title}
+        </Text>
+        {hint ? (
+          <Text size="xs" c="dimmed">
+            {hint}
+          </Text>
+        ) : null}
+      </Group>
+      {children}
+    </Stack>
+  );
+}
+
+interface ChannelHeaderProps {
+  switchNode: ReactNode;
+  dirty: boolean;
+  dirtyLabel: string;
+  rightControl: ReactNode;
+}
+
+function ChannelHeader({ switchNode, dirty, dirtyLabel, rightControl }: ChannelHeaderProps) {
+  return (
+    <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+      <Group gap="sm" align="center">
+        {switchNode}
+        {dirty ? (
+          <Badge size="xs" variant="light" color="yellow">
+            {dirtyLabel}
+          </Badge>
+        ) : null}
+      </Group>
+      {rightControl}
+    </Group>
+  );
+}
+
+interface BriefStyleControlProps {
+  label: string;
+  value: NotificationBriefStyle;
+  onChange: (next: NotificationBriefStyle) => void;
+  labels: { default: string; decision: string; pentagon: string };
+  testId: string;
+}
+
+function BriefStyleControl({ label, value, onChange, labels, testId }: BriefStyleControlProps) {
+  return (
+    <Stack gap={4}>
+      <Text size="sm" fw={500}>
+        {label}
+      </Text>
+      <SegmentedControl
+        fullWidth
+        size="sm"
+        value={value}
+        onChange={(val) => onChange(val as NotificationBriefStyle)}
+        data={[
+          { label: labels.default, value: 'default' },
+          { label: labels.decision, value: 'decision' },
+          { label: labels.pentagon, value: 'pentagon' },
+        ]}
         data-testid={testId}
       />
-      {hasSecret ? (
-        <Button
+    </Stack>
+  );
+}
+
+interface EventRuleRowProps {
+  label: string;
+  value: string;
+  options: { label: string; value: string }[];
+  onChange: (next: string) => void;
+  testId?: string;
+}
+
+function EventRuleRow({ label, value, options, onChange, testId }: EventRuleRowProps) {
+  return (
+    <Box
+      px="sm"
+      py={6}
+      style={{
+        border: '1px solid var(--mantine-color-default-border)',
+        borderRadius: 'var(--mantine-radius-sm)',
+      }}
+    >
+      <Group justify="space-between" align="center" wrap="nowrap" gap="sm">
+        <Text size="xs" fw={500} truncate miw={0}>
+          {label}
+        </Text>
+        <SegmentedControl
           size="xs"
-          variant={cleared ? 'light' : 'default'}
-          color={cleared ? 'red' : 'gray'}
-          onClick={() => onToggleClear(!cleared)}
-          data-testid={testId ? `${testId}-clear` : undefined}
-        >
-          {cleared ? undoLabel : clearLabel}
-        </Button>
-      ) : null}
-    </Group>
+          value={value}
+          onChange={onChange}
+          data={options}
+          data-testid={testId}
+          style={{ flexShrink: 0 }}
+        />
+      </Group>
+    </Box>
+  );
+}
+
+interface ChannelFooterProps {
+  dirty: boolean;
+  dirtyHint: string;
+  syncedHint: string;
+  actions: ReactNode;
+}
+
+function ChannelFooter({ dirty, dirtyHint, syncedHint, actions }: ChannelFooterProps) {
+  return (
+    <>
+      <Divider />
+      <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+        <Text size="xs" c={dirty ? 'yellow' : 'dimmed'}>
+          {dirty ? dirtyHint : syncedHint}
+        </Text>
+        <Group justify="flex-end" gap="xs" wrap="wrap">
+          {actions}
+        </Group>
+      </Group>
+    </>
   );
 }
 
@@ -359,6 +683,8 @@ export function NotificationsPage() {
   const [error, setError] = useState<string | null>(null);
   const [savingChannel, setSavingChannel] = useState<NotificationChannelName | null>(null);
   const [testingKey, setTestingKey] = useState<string | null>(null);
+  const [discordAuthDraft, setDiscordAuthDraft] = useState('');
+  const [telegramAuthDraft, setTelegramAuthDraft] = useState('');
 
   const mountedRef = useRef(true);
   const showSkeleton = useDelayedBusy(loading && !config);
@@ -372,10 +698,12 @@ export function NotificationsPage() {
       const discordVals = toDiscordFormValues(next.discord);
       discordForm.setValues(discordVals);
       discordForm.resetDirty(discordVals);
+      setDiscordAuthDraft('');
 
       const telegramVals = toTelegramFormValues(next.telegram);
       telegramForm.setValues(telegramVals);
       telegramForm.resetDirty(telegramVals);
+      setTelegramAuthDraft('');
 
       const webhookVals = toWebhookFormValues(next.webhook);
       webhookForm.setValues(webhookVals);
@@ -439,10 +767,12 @@ export function NotificationsPage() {
       const vals = toDiscordFormValues(res.discord);
       discordForm.setValues(vals);
       discordForm.resetDirty(vals);
+      setDiscordAuthDraft('');
     } else if (channel === 'telegram') {
       const vals = toTelegramFormValues(res.telegram);
       telegramForm.setValues(vals);
       telegramForm.resetDirty(vals);
+      setTelegramAuthDraft('');
     } else {
       const vals = toWebhookFormValues(res.webhook);
       webhookForm.setValues(vals);
@@ -466,6 +796,7 @@ export function NotificationsPage() {
     }
     setSavingChannel('discord');
     try {
+      const mergedAuthorizedUsers = mergePendingTags(values.authorized_user_ids, discordAuthDraft);
       const payload: DiscordNotificationUpdatePayload = {
         enabled: values.enabled,
         mode: values.mode,
@@ -474,8 +805,12 @@ export function NotificationsPage() {
         channel_id: values.channel_id.trim(),
         alert_channel_id: values.alert_channel_id.trim(),
         owner_id: values.owner_id.trim(),
+        authorized_user_ids: mergedAuthorizedUsers,
+        enable_interactions: values.enable_interactions,
         timeout: clampInt(values.timeout, 1, 60, 10),
         allow_custom_messages: values.allow_custom_messages,
+        disable_emoji: values.disable_emoji,
+        brief_style: values.brief_style,
         events: { ...values.events },
       };
       assignSecretField(
@@ -523,12 +858,15 @@ export function NotificationsPage() {
     }
     setSavingChannel('telegram');
     try {
+      const mergedAuthorizedUsers = mergePendingTags(values.authorized_users, telegramAuthDraft);
       const payload: TelegramNotificationUpdatePayload = {
         enabled: values.enabled,
         chat_id: values.chat_id.trim(),
         topic_id: values.topic_id.trim(),
-        authorized_users: values.authorized_users.map((u) => u.trim()).filter(Boolean),
+        authorized_users: mergedAuthorizedUsers,
         allow_custom_messages: values.allow_custom_messages,
+        disable_emoji: values.disable_emoji,
+        brief_style: values.brief_style,
         balance_dust_level: clampFloat(values.balance_dust_level, 0, Number.MAX_SAFE_INTEGER, 0),
         reload: values.reload,
         notification_settings: { ...values.notification_settings },
@@ -649,16 +987,45 @@ export function NotificationsPage() {
       ? t('notifications.saveConfig')
       : t('notifications.saveAndReload');
 
-  const discordDirty = discordForm.isDirty();
-  const telegramDirty = telegramForm.isDirty();
+  const discordDirty = discordForm.isDirty() || discordAuthDraft.trim().length > 0;
+  const telegramDirty = telegramForm.isDirty() || telegramAuthDraft.trim().length > 0;
   const webhookDirty = webhookForm.isDirty();
 
   const hasDiscordAlertTarget =
     config?.discord.mode === 'bot_app'
-      ? Boolean(config.discord.alert_channel_id.trim())
+      ? Boolean((config.discord.alert_channel_id ?? '').trim())
       : config?.discord.mode === 'webhook'
         ? Boolean(config.discord.has_alert_webhook_url)
         : false;
+
+  const briefStyleLabels = {
+    default: t('notifications.briefStyles.default'),
+    decision: t('notifications.briefStyles.decision'),
+    pentagon: t('notifications.briefStyles.pentagon'),
+  };
+
+  const binaryEventOptions = [
+    { label: t('notifications.modes.on'), value: 'on' },
+    { label: t('notifications.modes.off'), value: 'off' },
+  ];
+
+  const triStateEventOptions = [
+    { label: t('notifications.modes.on'), value: 'on' },
+    { label: t('notifications.modes.silent'), value: 'silent' },
+    { label: t('notifications.modes.off'), value: 'off' },
+  ];
+
+  const secretSharedCopy = {
+    emptyPlaceholder: t('notifications.secretEmptyPlaceholder'),
+    clearedPlaceholder: t('notifications.clearedPlaceholder'),
+    modifiedBadgeText: t('notifications.secretModifiedBadge'),
+    clearedBadgeText: t('notifications.secretClearedBadge'),
+    notSetBadgeText: t('notifications.secretNotSetBadge'),
+    clearLabel: t('notifications.clearSecret'),
+    undoLabel: t('notifications.undoClearSecret'),
+    showInputLabel: t('notifications.secretShowInput'),
+    hideInputLabel: t('notifications.secretHideInput'),
+  };
 
   const renderTabBadge = (enabled: boolean) => (
     <Badge size="xs" variant={enabled ? 'filled' : 'light'} color={enabled ? 'green' : 'gray'}>
@@ -684,6 +1051,7 @@ export function NotificationsPage() {
         </Group>
 
         <Button
+          type="button"
           size="xs"
           variant="default"
           leftSection={<IconRefresh size={14} />}
@@ -749,180 +1117,290 @@ export function NotificationsPage() {
           {/* Discord Tab */}
           <Tabs.Panel value="discord">
             <Card withBorder radius="md" p="md">
-              <form onSubmit={handleSaveDiscord}>
+              <form
+                onSubmit={handleSaveDiscord}
+                autoComplete="off"
+                aria-label={t('notifications.tabs.discord')}
+                data-testid="discord-config-form"
+              >
                 <Stack gap="md">
-                  <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-                    <Switch
-                      label={t('notifications.discord.enabled')}
-                      {...discordForm.getInputProps('enabled', { type: 'checkbox' })}
-                      data-testid="discord-enabled-switch"
-                    />
-                    <SegmentedControl
-                      size="xs"
-                      value={discordForm.values.mode}
-                      onChange={(val) =>
-                        discordForm.setFieldValue('mode', val as DiscordNotificationMode)
-                      }
-                      data={[
-                        { label: t('notifications.discord.modeBotApp'), value: 'bot_app' },
-                        { label: t('notifications.discord.modeWebhook'), value: 'webhook' },
-                      ]}
-                      data-testid="discord-mode-control"
-                    />
-                  </Group>
-
-                  {discordForm.values.mode === 'bot_app' ? (
-                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                      <TextInput
-                        label={t('notifications.discord.applicationId')}
-                        {...discordForm.getInputProps('application_id')}
+                  <ChannelHeader
+                    switchNode={
+                      <Switch
+                        label={t('notifications.discord.enabled')}
+                        {...discordForm.getInputProps('enabled', { type: 'checkbox' })}
+                        data-testid="discord-enabled-switch"
                       />
-                      <SecretField
-                        label={t('notifications.discord.botToken')}
-                        hasSecret={Boolean(config?.discord.has_bot_token)}
-                        maskedSecret={config?.discord.bot_token_masked ?? ''}
-                        emptyPlaceholder={t('notifications.secretEmptyPlaceholder')}
-                        clearedPlaceholder={t('notifications.clearedPlaceholder')}
-                        clearLabel={t('notifications.clearSecret')}
-                        undoLabel={t('notifications.undoClearSecret')}
-                        value={discordForm.values.bot_token}
-                        cleared={discordForm.values.clear_bot_token}
-                        onChange={(v) => discordForm.setFieldValue('bot_token', v)}
-                        onToggleClear={(c) => discordForm.setFieldValue('clear_bot_token', c)}
-                        testId="discord-bot-token"
-                      />
-                      <TextInput
-                        label={t('notifications.discord.guildId')}
-                        {...discordForm.getInputProps('guild_id')}
-                      />
-                      <TextInput
-                        label={t('notifications.discord.channelId')}
-                        {...discordForm.getInputProps('channel_id')}
-                      />
-                      <TextInput
-                        label={t('notifications.discord.alertChannelId')}
-                        {...discordForm.getInputProps('alert_channel_id')}
-                      />
-                      <TextInput
-                        label={t('notifications.discord.ownerId')}
-                        {...discordForm.getInputProps('owner_id')}
-                      />
-                    </SimpleGrid>
-                  ) : (
-                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                      <SecretField
-                        label={t('notifications.discord.webhookUrl')}
-                        hasSecret={Boolean(config?.discord.has_webhook_url)}
-                        maskedSecret={config?.discord.webhook_url_masked ?? ''}
-                        emptyPlaceholder={t('notifications.secretEmptyPlaceholder')}
-                        clearedPlaceholder={t('notifications.clearedPlaceholder')}
-                        clearLabel={t('notifications.clearSecret')}
-                        undoLabel={t('notifications.undoClearSecret')}
-                        value={discordForm.values.webhook_url}
-                        cleared={discordForm.values.clear_webhook_url}
-                        onChange={(v) => discordForm.setFieldValue('webhook_url', v)}
-                        onToggleClear={(c) => discordForm.setFieldValue('clear_webhook_url', c)}
-                        testId="discord-webhook-url"
-                      />
-                      <SecretField
-                        label={t('notifications.discord.alertWebhookUrl')}
-                        hasSecret={Boolean(config?.discord.has_alert_webhook_url)}
-                        maskedSecret={config?.discord.alert_webhook_url_masked ?? ''}
-                        emptyPlaceholder={t('notifications.secretEmptyPlaceholder')}
-                        clearedPlaceholder={t('notifications.clearedPlaceholder')}
-                        clearLabel={t('notifications.clearSecret')}
-                        undoLabel={t('notifications.undoClearSecret')}
-                        value={discordForm.values.alert_webhook_url}
-                        cleared={discordForm.values.clear_alert_webhook_url}
-                        onChange={(v) => discordForm.setFieldValue('alert_webhook_url', v)}
-                        onToggleClear={(c) =>
-                          discordForm.setFieldValue('clear_alert_webhook_url', c)
+                    }
+                    dirty={discordDirty}
+                    dirtyLabel={t('notifications.dirtyBadge')}
+                    rightControl={
+                      <SegmentedControl
+                        size="xs"
+                        value={discordForm.values.mode}
+                        onChange={(val) =>
+                          discordForm.setFieldValue('mode', val as DiscordNotificationMode)
                         }
-                        testId="discord-alert-webhook-url"
+                        data={[
+                          { label: t('notifications.discord.modeBotApp'), value: 'bot_app' },
+                          { label: t('notifications.discord.modeWebhook'), value: 'webhook' },
+                        ]}
+                        data-testid="discord-mode-control"
+                      />
+                    }
+                  />
+
+                  <Divider />
+
+                  <SectionBlock title={t('notifications.sections.connection')}>
+                    {discordForm.values.mode === 'bot_app' ? (
+                      <Stack gap="sm">
+                        <SecretField
+                          name="discord_bot_token"
+                          label={t('notifications.discord.botToken')}
+                          hasSecret={Boolean(config?.discord.has_bot_token)}
+                          maskedSecret={config?.discord.bot_token_masked ?? ''}
+                          savedPlaceholder={t('notifications.secretSavedPlaceholder', {
+                            masked: config?.discord.bot_token_masked ?? '',
+                          })}
+                          savedBadgeText={t('notifications.secretSavedBadge', {
+                            masked: config?.discord.bot_token_masked ?? '',
+                          })}
+                          value={discordForm.values.bot_token}
+                          cleared={discordForm.values.clear_bot_token}
+                          onChange={(v) => discordForm.setFieldValue('bot_token', v)}
+                          onToggleClear={(c) => discordForm.setFieldValue('clear_bot_token', c)}
+                          testId="discord-bot-token"
+                          {...secretSharedCopy}
+                        />
+                        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
+                          <TextInput
+                            id="discord_channel_id"
+                            name="discord_channel_id"
+                            label={t('notifications.discord.channelId')}
+                            {...discordForm.getInputProps('channel_id')}
+                            {...NON_AUTH_INPUT_PROPS}
+                          />
+                          <TextInput
+                            id="discord_alert_channel_id"
+                            name="discord_alert_channel_id"
+                            label={t('notifications.discord.alertChannelId')}
+                            {...discordForm.getInputProps('alert_channel_id')}
+                            {...NON_AUTH_INPUT_PROPS}
+                          />
+                          <TextInput
+                            id="discord_guild_id"
+                            name="discord_guild_id"
+                            label={t('notifications.discord.guildId')}
+                            {...discordForm.getInputProps('guild_id')}
+                            {...NON_AUTH_INPUT_PROPS}
+                          />
+                          <TextInput
+                            id="discord_owner_id"
+                            name="discord_owner_id"
+                            label={t('notifications.discord.ownerId')}
+                            {...discordForm.getInputProps('owner_id')}
+                            {...NON_AUTH_INPUT_PROPS}
+                          />
+                          <TextInput
+                            id="discord_application_id"
+                            name="discord_application_id"
+                            label={t('notifications.discord.applicationId')}
+                            {...discordForm.getInputProps('application_id')}
+                            {...NON_AUTH_INPUT_PROPS}
+                          />
+                        </SimpleGrid>
+
+                        <AuthorizedUsersInput
+                          name="discord_authorized_user_ids"
+                          label={t('notifications.discord.authorizedUsers')}
+                          placeholder={t('notifications.discord.authorizedUsersPlaceholder')}
+                          description={t('notifications.discord.authorizedUsersHint')}
+                          value={discordForm.values.authorized_user_ids}
+                          draft={discordAuthDraft}
+                          onChange={(next) => discordForm.setFieldValue('authorized_user_ids', next)}
+                          onDraftChange={setDiscordAuthDraft}
+                          testId="discord-authorized-users"
+                        />
+                      </Stack>
+                    ) : (
+                      <Stack gap="sm">
+                        <SecretField
+                          name="discord_webhook_url"
+                          label={t('notifications.discord.webhookUrl')}
+                          hasSecret={Boolean(config?.discord.has_webhook_url)}
+                          maskedSecret={config?.discord.webhook_url_masked ?? ''}
+                          savedPlaceholder={t('notifications.secretSavedPlaceholder', {
+                            masked: config?.discord.webhook_url_masked ?? '',
+                          })}
+                          savedBadgeText={t('notifications.secretSavedBadge', {
+                            masked: config?.discord.webhook_url_masked ?? '',
+                          })}
+                          value={discordForm.values.webhook_url}
+                          cleared={discordForm.values.clear_webhook_url}
+                          onChange={(v) => discordForm.setFieldValue('webhook_url', v)}
+                          onToggleClear={(c) => discordForm.setFieldValue('clear_webhook_url', c)}
+                          testId="discord-webhook-url"
+                          {...secretSharedCopy}
+                        />
+                        <SecretField
+                          name="discord_alert_webhook_url"
+                          label={t('notifications.discord.alertWebhookUrl')}
+                          hasSecret={Boolean(config?.discord.has_alert_webhook_url)}
+                          maskedSecret={config?.discord.alert_webhook_url_masked ?? ''}
+                          savedPlaceholder={t('notifications.secretSavedPlaceholder', {
+                            masked: config?.discord.alert_webhook_url_masked ?? '',
+                          })}
+                          savedBadgeText={t('notifications.secretSavedBadge', {
+                            masked: config?.discord.alert_webhook_url_masked ?? '',
+                          })}
+                          value={discordForm.values.alert_webhook_url}
+                          cleared={discordForm.values.clear_alert_webhook_url}
+                          onChange={(v) => discordForm.setFieldValue('alert_webhook_url', v)}
+                          onToggleClear={(c) =>
+                            discordForm.setFieldValue('clear_alert_webhook_url', c)
+                          }
+                          testId="discord-alert-webhook-url"
+                          {...secretSharedCopy}
+                        />
+                      </Stack>
+                    )}
+                  </SectionBlock>
+
+                  <Divider />
+
+                  <SectionBlock title={t('notifications.sections.delivery')}>
+                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
+                      <BriefStyleControl
+                        label={t('notifications.briefStyleLabel')}
+                        value={discordForm.values.brief_style}
+                        onChange={(val) => discordForm.setFieldValue('brief_style', val)}
+                        labels={briefStyleLabels}
+                        testId="discord-brief-style"
+                      />
+                      <NumberInput
+                        id="discord_timeout"
+                        name="discord_timeout"
+                        label={t('notifications.discord.timeout')}
+                        min={1}
+                        max={60}
+                        step={1}
+                        allowDecimal={false}
+                        {...discordForm.getInputProps('timeout')}
                       />
                     </SimpleGrid>
-                  )}
-
-                  <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                    <NumberInput
-                      label={t('notifications.discord.timeout')}
-                      min={1}
-                      max={60}
-                      step={1}
-                      allowDecimal={false}
-                      {...discordForm.getInputProps('timeout')}
-                    />
-                    <Stack justify="flex-end" pb={6}>
+                    <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
                       <Switch
                         label={t('notifications.allowCustomMessages')}
                         {...discordForm.getInputProps('allow_custom_messages', {
                           type: 'checkbox',
                         })}
                       />
-                    </Stack>
-                  </SimpleGrid>
+                      <Switch
+                        label={t('notifications.disableEmoji')}
+                        {...discordForm.getInputProps('disable_emoji', {
+                          type: 'checkbox',
+                        })}
+                        data-testid="discord-disable-emoji-switch"
+                      />
+                      {discordForm.values.mode === 'bot_app' ? (
+                        <Switch
+                          label={t('notifications.discord.enableInteractions')}
+                          {...discordForm.getInputProps('enable_interactions', {
+                            type: 'checkbox',
+                          })}
+                          data-testid="discord-enable-interactions-switch"
+                        />
+                      ) : null}
+                    </SimpleGrid>
+                  </SectionBlock>
 
                   <Divider />
 
-                  <Stack gap="xs">
-                    <Text size="sm" fw={600}>
-                      {t('notifications.eventsTitle')}
-                    </Text>
-                    <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="xs">
-                      {DISCORD_EVENT_KEYS.map((key) => (
-                        <Switch
-                          key={key}
-                          size="sm"
-                          label={t(`notifications.eventNames.${key}`)}
-                          {...discordForm.getInputProps(`events.${key}`, { type: 'checkbox' })}
-                        />
+                  <SectionBlock
+                    title={t('notifications.sections.events')}
+                    hint={t('notifications.eventsHintBinary')}
+                  >
+                    <Stack gap="sm">
+                      {UNIFIED_EVENT_GROUPS.map((group) => (
+                        <Stack key={group.groupKey} gap={6}>
+                          <Text size="xs" fw={600} c="dimmed">
+                            {t(`notifications.eventGroups.${group.groupKey}`)}
+                          </Text>
+                          <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
+                            {group.keys.map((key) => (
+                              <EventRuleRow
+                                key={key}
+                                label={t(`notifications.eventNames.${key}`)}
+                                value={discordForm.values.events[key] ? 'on' : 'off'}
+                                options={binaryEventOptions}
+                                onChange={(val) =>
+                                  discordForm.setFieldValue(`events.${key}`, val === 'on')
+                                }
+                                testId={`discord-event-${key}`}
+                              />
+                            ))}
+                          </SimpleGrid>
+                        </Stack>
                       ))}
-                    </SimpleGrid>
-                  </Stack>
+                    </Stack>
+                  </SectionBlock>
 
-                  <Group justify="flex-end" gap="xs" wrap="wrap">
-                    <Tooltip label={t('notifications.saveBeforeTest')} disabled={!discordDirty}>
-                      <span>
+                  <ChannelFooter
+                    dirty={discordDirty}
+                    dirtyHint={t('notifications.saveBeforeTest')}
+                    syncedHint={t('notifications.syncedHint')}
+                    actions={
+                      <>
+                        <Tooltip label={t('notifications.saveBeforeTest')} disabled={!discordDirty}>
+                          <span>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="default"
+                              leftSection={<IconSend size={14} />}
+                              disabled={discordDirty}
+                              loading={testingKey === 'discord:primary'}
+                              onClick={() => void handleTest('discord', 'primary')}
+                              data-testid="discord-test-primary-btn"
+                            >
+                              {t('notifications.testPrimary')}
+                            </Button>
+                          </span>
+                        </Tooltip>
+                        {hasDiscordAlertTarget ? (
+                          <Tooltip
+                            label={t('notifications.saveBeforeTest')}
+                            disabled={!discordDirty}
+                          >
+                            <span>
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="default"
+                                leftSection={<IconSend size={14} />}
+                                disabled={discordDirty}
+                                loading={testingKey === 'discord:alert'}
+                                onClick={() => void handleTest('discord', 'alert')}
+                                data-testid="discord-test-alert-btn"
+                              >
+                                {t('notifications.testAlert')}
+                              </Button>
+                            </span>
+                          </Tooltip>
+                        ) : null}
                         <Button
                           size="xs"
-                          variant="default"
-                          leftSection={<IconSend size={14} />}
-                          disabled={discordDirty}
-                          loading={testingKey === 'discord:primary'}
-                          onClick={() => void handleTest('discord', 'primary')}
-                          data-testid="discord-test-primary-btn"
+                          type="submit"
+                          leftSection={<IconCheck size={14} />}
+                          loading={savingChannel === 'discord'}
+                          data-testid="discord-save-btn"
                         >
-                          {t('notifications.testPrimary')}
+                          {saveLabel}
                         </Button>
-                      </span>
-                    </Tooltip>
-                    {hasDiscordAlertTarget ? (
-                      <Tooltip label={t('notifications.saveBeforeTest')} disabled={!discordDirty}>
-                        <span>
-                          <Button
-                            size="xs"
-                            variant="default"
-                            leftSection={<IconSend size={14} />}
-                            disabled={discordDirty}
-                            loading={testingKey === 'discord:alert'}
-                            onClick={() => void handleTest('discord', 'alert')}
-                            data-testid="discord-test-alert-btn"
-                          >
-                            {t('notifications.testAlert')}
-                          </Button>
-                        </span>
-                      </Tooltip>
-                    ) : null}
-                    <Button
-                      size="xs"
-                      type="submit"
-                      leftSection={<IconCheck size={14} />}
-                      loading={savingChannel === 'discord'}
-                      data-testid="discord-save-btn"
-                    >
-                      {saveLabel}
-                    </Button>
-                  </Group>
+                      </>
+                    }
+                  />
                 </Stack>
               </form>
             </Card>
@@ -931,128 +1409,196 @@ export function NotificationsPage() {
           {/* Telegram Tab */}
           <Tabs.Panel value="telegram">
             <Card withBorder radius="md" p="md">
-              <form onSubmit={handleSaveTelegram}>
+              <form
+                onSubmit={handleSaveTelegram}
+                autoComplete="off"
+                aria-label={t('notifications.tabs.telegram')}
+                data-testid="telegram-config-form"
+              >
                 <Stack gap="md">
-                  <Switch
-                    label={t('notifications.telegram.enabled')}
-                    {...telegramForm.getInputProps('enabled', { type: 'checkbox' })}
-                    data-testid="telegram-enabled-switch"
+                  <ChannelHeader
+                    switchNode={
+                      <Switch
+                        label={t('notifications.telegram.enabled')}
+                        {...telegramForm.getInputProps('enabled', { type: 'checkbox' })}
+                        data-testid="telegram-enabled-switch"
+                      />
+                    }
+                    dirty={telegramDirty}
+                    dirtyLabel={t('notifications.dirtyBadge')}
+                    rightControl={
+                      <Badge size="sm" variant="default">
+                        {t('notifications.telegram.modeBadge')}
+                      </Badge>
+                    }
                   />
 
-                  <SecretField
-                    label={t('notifications.telegram.botToken')}
-                    hasSecret={Boolean(config?.telegram.has_token)}
-                    maskedSecret={config?.telegram.token_masked ?? ''}
-                    emptyPlaceholder={t('notifications.secretEmptyPlaceholder')}
-                    clearedPlaceholder={t('notifications.clearedPlaceholder')}
-                    clearLabel={t('notifications.clearSecret')}
-                    undoLabel={t('notifications.undoClearSecret')}
-                    value={telegramForm.values.token}
-                    cleared={telegramForm.values.clear_token}
-                    onChange={(v) => telegramForm.setFieldValue('token', v)}
-                    onToggleClear={(c) => telegramForm.setFieldValue('clear_token', c)}
-                    testId="telegram-bot-token"
-                  />
+                  <Divider />
 
-                  <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                    <TextInput
-                      label={t('notifications.telegram.chatId')}
-                      {...telegramForm.getInputProps('chat_id')}
-                    />
-                    <TextInput
-                      label={t('notifications.telegram.topicId')}
-                      {...telegramForm.getInputProps('topic_id')}
-                    />
-                  </SimpleGrid>
+                  <SectionBlock title={t('notifications.sections.connection')}>
+                    <Stack gap="sm">
+                      <SecretField
+                        name="telegram_bot_token"
+                        label={t('notifications.telegram.botToken')}
+                        hasSecret={Boolean(config?.telegram.has_token)}
+                        maskedSecret={config?.telegram.token_masked ?? ''}
+                        savedPlaceholder={t('notifications.secretSavedPlaceholder', {
+                          masked: config?.telegram.token_masked ?? '',
+                        })}
+                        savedBadgeText={t('notifications.secretSavedBadge', {
+                          masked: config?.telegram.token_masked ?? '',
+                        })}
+                        value={telegramForm.values.token}
+                        cleared={telegramForm.values.clear_token}
+                        onChange={(v) => telegramForm.setFieldValue('token', v)}
+                        onToggleClear={(c) => telegramForm.setFieldValue('clear_token', c)}
+                        testId="telegram-bot-token"
+                        {...secretSharedCopy}
+                      />
+                      <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
+                        <TextInput
+                          id="telegram_chat_id"
+                          name="telegram_chat_id"
+                          label={t('notifications.telegram.chatId')}
+                          {...telegramForm.getInputProps('chat_id')}
+                          {...NON_AUTH_INPUT_PROPS}
+                        />
+                        <TextInput
+                          id="telegram_topic_id"
+                          name="telegram_topic_id"
+                          label={t('notifications.telegram.topicId')}
+                          {...telegramForm.getInputProps('topic_id')}
+                          {...NON_AUTH_INPUT_PROPS}
+                        />
+                      </SimpleGrid>
 
-                  <TagsInput
-                    label={t('notifications.telegram.authorizedUsers')}
-                    placeholder={t('notifications.telegram.authorizedUsersPlaceholder')}
-                    {...telegramForm.getInputProps('authorized_users')}
-                  />
+                      <AuthorizedUsersInput
+                        name="telegram_authorized_users"
+                        label={t('notifications.telegram.authorizedUsers')}
+                        placeholder={t('notifications.telegram.authorizedUsersPlaceholder')}
+                        description={t('notifications.telegram.authorizedUsersHint')}
+                        value={telegramForm.values.authorized_users}
+                        draft={telegramAuthDraft}
+                        onChange={(next) => telegramForm.setFieldValue('authorized_users', next)}
+                        onDraftChange={setTelegramAuthDraft}
+                        testId="telegram-authorized-users"
+                      />
+                    </Stack>
+                  </SectionBlock>
 
-                  <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
-                    <NumberInput
-                      label={t('notifications.telegram.balanceDustLevel')}
-                      min={0}
-                      step={0.0001}
-                      decimalScale={6}
-                      {...telegramForm.getInputProps('balance_dust_level')}
-                    />
-                    <Stack justify="flex-end" pb={6}>
+                  <Divider />
+
+                  <SectionBlock title={t('notifications.sections.delivery')}>
+                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
+                      <BriefStyleControl
+                        label={t('notifications.briefStyleLabel')}
+                        value={telegramForm.values.brief_style}
+                        onChange={(val) => telegramForm.setFieldValue('brief_style', val)}
+                        labels={briefStyleLabels}
+                        testId="telegram-brief-style"
+                      />
+                      <NumberInput
+                        id="telegram_balance_dust_level"
+                        name="telegram_balance_dust_level"
+                        label={t('notifications.telegram.balanceDustLevel')}
+                        min={0}
+                        step={0.0001}
+                        decimalScale={6}
+                        {...telegramForm.getInputProps('balance_dust_level')}
+                      />
+                    </SimpleGrid>
+                    <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
                       <Switch
                         label={t('notifications.allowCustomMessages')}
                         {...telegramForm.getInputProps('allow_custom_messages', {
                           type: 'checkbox',
                         })}
                       />
-                    </Stack>
-                    <Stack justify="flex-end" pb={6}>
+                      <Switch
+                        label={t('notifications.disableEmoji')}
+                        {...telegramForm.getInputProps('disable_emoji', {
+                          type: 'checkbox',
+                        })}
+                        data-testid="telegram-disable-emoji-switch"
+                      />
                       <Switch
                         label={t('notifications.telegram.reload')}
                         {...telegramForm.getInputProps('reload', { type: 'checkbox' })}
                       />
-                    </Stack>
-                  </SimpleGrid>
+                    </SimpleGrid>
+                  </SectionBlock>
 
                   <Divider />
 
-                  <Stack gap="xs">
-                    <Text size="sm" fw={600}>
-                      {t('notifications.telegram.settingsTitle')}
-                    </Text>
-                    <SimpleGrid cols={{ base: 1, sm: 2, md: 3 }} spacing="xs">
-                      {TELEGRAM_SETTING_KEYS.map((key) => (
-                        <Group key={key} justify="space-between" wrap="nowrap" gap="xs">
-                          <Text size="xs" fw={500} truncate>
-                            {t(`notifications.telegram.settingKeys.${key}`)}
+                  <SectionBlock
+                    title={t('notifications.sections.events')}
+                    hint={t('notifications.eventsHintTriState')}
+                  >
+                    <Stack gap="sm">
+                      {UNIFIED_EVENT_GROUPS.map((group) => (
+                        <Stack key={group.groupKey} gap={6}>
+                          <Text size="xs" fw={600} c="dimmed">
+                            {t(`notifications.eventGroups.${group.groupKey}`)}
                           </Text>
-                          <SegmentedControl
-                            size="xs"
-                            value={telegramForm.values.notification_settings[key]}
-                            onChange={(val) =>
-                              telegramForm.setFieldValue(
-                                `notification_settings.${key}`,
-                                val as TelegramNotificationSetting,
-                              )
-                            }
-                            data={[
-                              { label: t('notifications.telegram.modes.on'), value: 'on' },
-                              { label: t('notifications.telegram.modes.silent'), value: 'silent' },
-                              { label: t('notifications.telegram.modes.off'), value: 'off' },
-                            ]}
-                          />
-                        </Group>
+                          <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
+                            {group.keys.map((key) => (
+                              <EventRuleRow
+                                key={key}
+                                label={t(`notifications.eventNames.${key}`)}
+                                value={telegramForm.values.notification_settings[key]}
+                                options={triStateEventOptions}
+                                onChange={(val) =>
+                                  telegramForm.setFieldValue(
+                                    `notification_settings.${key}`,
+                                    val as TelegramNotificationSetting,
+                                  )
+                                }
+                                testId={`telegram-event-${key}`}
+                              />
+                            ))}
+                          </SimpleGrid>
+                        </Stack>
                       ))}
-                    </SimpleGrid>
-                  </Stack>
+                    </Stack>
+                  </SectionBlock>
 
-                  <Group justify="flex-end" gap="xs" wrap="wrap">
-                    <Tooltip label={t('notifications.saveBeforeTest')} disabled={!telegramDirty}>
-                      <span>
+                  <ChannelFooter
+                    dirty={telegramDirty}
+                    dirtyHint={t('notifications.saveBeforeTest')}
+                    syncedHint={t('notifications.syncedHint')}
+                    actions={
+                      <>
+                        <Tooltip
+                          label={t('notifications.saveBeforeTest')}
+                          disabled={!telegramDirty}
+                        >
+                          <span>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="default"
+                              leftSection={<IconSend size={14} />}
+                              disabled={telegramDirty}
+                              loading={testingKey === 'telegram:primary'}
+                              onClick={() => void handleTest('telegram', 'primary')}
+                              data-testid="telegram-test-btn"
+                            >
+                              {t('notifications.testSend')}
+                            </Button>
+                          </span>
+                        </Tooltip>
                         <Button
                           size="xs"
-                          variant="default"
-                          leftSection={<IconSend size={14} />}
-                          disabled={telegramDirty}
-                          loading={testingKey === 'telegram:primary'}
-                          onClick={() => void handleTest('telegram', 'primary')}
-                          data-testid="telegram-test-btn"
+                          type="submit"
+                          leftSection={<IconCheck size={14} />}
+                          loading={savingChannel === 'telegram'}
+                          data-testid="telegram-save-btn"
                         >
-                          {t('notifications.testSend')}
+                          {saveLabel}
                         </Button>
-                      </span>
-                    </Tooltip>
-                    <Button
-                      size="xs"
-                      type="submit"
-                      leftSection={<IconCheck size={14} />}
-                      loading={savingChannel === 'telegram'}
-                      data-testid="telegram-save-btn"
-                    >
-                      {saveLabel}
-                    </Button>
-                  </Group>
+                      </>
+                    }
+                  />
                 </Stack>
               </form>
             </Card>
@@ -1061,120 +1607,161 @@ export function NotificationsPage() {
           {/* Webhook Tab */}
           <Tabs.Panel value="webhook">
             <Card withBorder radius="md" p="md">
-              <form onSubmit={handleSaveWebhook}>
+              <form
+                onSubmit={handleSaveWebhook}
+                autoComplete="off"
+                aria-label={t('notifications.tabs.webhook')}
+                data-testid="webhook-config-form"
+              >
                 <Stack gap="md">
-                  <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-                    <Switch
-                      label={t('notifications.webhook.enabled')}
-                      {...webhookForm.getInputProps('enabled', { type: 'checkbox' })}
-                      data-testid="webhook-enabled-switch"
-                    />
-                    <SegmentedControl
-                      size="xs"
-                      value={webhookForm.values.format}
-                      onChange={(val) =>
-                        webhookForm.setFieldValue('format', val as WebhookFormat)
-                      }
-                      data={[
-                        { label: t('notifications.webhook.formatJson'), value: 'json' },
-                        { label: t('notifications.webhook.formatForm'), value: 'form' },
-                        { label: t('notifications.webhook.formatRaw'), value: 'raw' },
-                      ]}
-                      data-testid="webhook-format-control"
-                    />
-                  </Group>
-
-                  <SecretField
-                    label={t('notifications.webhook.url')}
-                    hasSecret={Boolean(config?.webhook.has_url)}
-                    maskedSecret={config?.webhook.url_masked ?? ''}
-                    emptyPlaceholder={t('notifications.secretEmptyPlaceholder')}
-                    clearedPlaceholder={t('notifications.clearedPlaceholder')}
-                    clearLabel={t('notifications.clearSecret')}
-                    undoLabel={t('notifications.undoClearSecret')}
-                    value={webhookForm.values.url}
-                    cleared={webhookForm.values.clear_url}
-                    onChange={(v) => webhookForm.setFieldValue('url', v)}
-                    onToggleClear={(c) => webhookForm.setFieldValue('clear_url', c)}
-                    testId="webhook-url"
-                  />
-
-                  <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
-                    <NumberInput
-                      label={t('notifications.webhook.retries')}
-                      min={0}
-                      max={10}
-                      step={1}
-                      allowDecimal={false}
-                      {...webhookForm.getInputProps('retries')}
-                    />
-                    <NumberInput
-                      label={t('notifications.webhook.retryDelay')}
-                      min={0}
-                      max={60}
-                      step={0.1}
-                      decimalScale={2}
-                      {...webhookForm.getInputProps('retry_delay')}
-                    />
-                    <NumberInput
-                      label={t('notifications.webhook.timeout')}
-                      min={1}
-                      max={60}
-                      step={1}
-                      allowDecimal={false}
-                      {...webhookForm.getInputProps('timeout')}
-                    />
-                  </SimpleGrid>
-
-                  <Switch
-                    label={t('notifications.allowCustomMessages')}
-                    {...webhookForm.getInputProps('allow_custom_messages', { type: 'checkbox' })}
+                  <ChannelHeader
+                    switchNode={
+                      <Switch
+                        label={t('notifications.webhook.enabled')}
+                        {...webhookForm.getInputProps('enabled', { type: 'checkbox' })}
+                        data-testid="webhook-enabled-switch"
+                      />
+                    }
+                    dirty={webhookDirty}
+                    dirtyLabel={t('notifications.dirtyBadge')}
+                    rightControl={
+                      <SegmentedControl
+                        size="xs"
+                        value={webhookForm.values.format}
+                        onChange={(val) =>
+                          webhookForm.setFieldValue('format', val as WebhookFormat)
+                        }
+                        data={[
+                          { label: t('notifications.webhook.formatJson'), value: 'json' },
+                          { label: t('notifications.webhook.formatForm'), value: 'form' },
+                          { label: t('notifications.webhook.formatRaw'), value: 'raw' },
+                        ]}
+                        data-testid="webhook-format-control"
+                      />
+                    }
                   />
 
                   <Divider />
 
-                  <Stack gap="xs">
-                    <Text size="sm" fw={600}>
-                      {t('notifications.eventsTitle')}
-                    </Text>
-                    <SimpleGrid cols={{ base: 2, sm: 5 }} spacing="xs">
+                  <SectionBlock title={t('notifications.sections.connection')}>
+                    <SecretField
+                      name="webhook_url"
+                      label={t('notifications.webhook.url')}
+                      hasSecret={Boolean(config?.webhook.has_url)}
+                      maskedSecret={config?.webhook.url_masked ?? ''}
+                      savedPlaceholder={t('notifications.secretSavedPlaceholder', {
+                        masked: config?.webhook.url_masked ?? '',
+                      })}
+                      savedBadgeText={t('notifications.secretSavedBadge', {
+                        masked: config?.webhook.url_masked ?? '',
+                      })}
+                      value={webhookForm.values.url}
+                      cleared={webhookForm.values.clear_url}
+                      onChange={(v) => webhookForm.setFieldValue('url', v)}
+                      onToggleClear={(c) => webhookForm.setFieldValue('clear_url', c)}
+                      testId="webhook-url"
+                      {...secretSharedCopy}
+                    />
+                  </SectionBlock>
+
+                  <Divider />
+
+                  <SectionBlock title={t('notifications.sections.delivery')}>
+                    <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
+                      <NumberInput
+                        id="webhook_retries"
+                        name="webhook_retries"
+                        label={t('notifications.webhook.retries')}
+                        min={0}
+                        max={10}
+                        step={1}
+                        allowDecimal={false}
+                        {...webhookForm.getInputProps('retries')}
+                      />
+                      <NumberInput
+                        id="webhook_retry_delay"
+                        name="webhook_retry_delay"
+                        label={t('notifications.webhook.retryDelay')}
+                        min={0}
+                        max={60}
+                        step={0.1}
+                        decimalScale={2}
+                        {...webhookForm.getInputProps('retry_delay')}
+                      />
+                      <NumberInput
+                        id="webhook_timeout"
+                        name="webhook_timeout"
+                        label={t('notifications.webhook.timeout')}
+                        min={1}
+                        max={60}
+                        step={1}
+                        allowDecimal={false}
+                        {...webhookForm.getInputProps('timeout')}
+                      />
+                    </SimpleGrid>
+
+                    <Switch
+                      label={t('notifications.allowCustomMessages')}
+                      {...webhookForm.getInputProps('allow_custom_messages', { type: 'checkbox' })}
+                    />
+                  </SectionBlock>
+
+                  <Divider />
+
+                  <SectionBlock
+                    title={t('notifications.sections.events')}
+                    hint={t('notifications.eventsHintBinary')}
+                  >
+                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
                       {WEBHOOK_EVENT_KEYS.map((key) => (
-                        <Switch
+                        <EventRuleRow
                           key={key}
-                          size="sm"
                           label={t(`notifications.eventNames.${key}`)}
-                          {...webhookForm.getInputProps(`events.${key}`, { type: 'checkbox' })}
+                          value={webhookForm.values.events[key] ? 'on' : 'off'}
+                          options={binaryEventOptions}
+                          onChange={(val) =>
+                            webhookForm.setFieldValue(`events.${key}`, val === 'on')
+                          }
+                          testId={`webhook-event-${key}`}
                         />
                       ))}
                     </SimpleGrid>
-                  </Stack>
+                  </SectionBlock>
 
-                  <Group justify="flex-end" gap="xs" wrap="wrap">
-                    <Tooltip label={t('notifications.saveBeforeTest')} disabled={!webhookDirty}>
-                      <span>
+                  <ChannelFooter
+                    dirty={webhookDirty}
+                    dirtyHint={t('notifications.saveBeforeTest')}
+                    syncedHint={t('notifications.syncedHint')}
+                    actions={
+                      <>
+                        <Tooltip label={t('notifications.saveBeforeTest')} disabled={!webhookDirty}>
+                          <span>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="default"
+                              leftSection={<IconSend size={14} />}
+                              disabled={webhookDirty}
+                              loading={testingKey === 'webhook:primary'}
+                              onClick={() => void handleTest('webhook', 'primary')}
+                              data-testid="webhook-test-btn"
+                            >
+                              {t('notifications.testSend')}
+                            </Button>
+                          </span>
+                        </Tooltip>
                         <Button
                           size="xs"
-                          variant="default"
-                          leftSection={<IconSend size={14} />}
-                          disabled={webhookDirty}
-                          loading={testingKey === 'webhook:primary'}
-                          onClick={() => void handleTest('webhook', 'primary')}
-                          data-testid="webhook-test-btn"
+                          type="submit"
+                          leftSection={<IconCheck size={14} />}
+                          loading={savingChannel === 'webhook'}
+                          data-testid="webhook-save-btn"
                         >
-                          {t('notifications.testSend')}
+                          {saveLabel}
                         </Button>
-                      </span>
-                    </Tooltip>
-                    <Button
-                      size="xs"
-                      type="submit"
-                      leftSection={<IconCheck size={14} />}
-                      loading={savingChannel === 'webhook'}
-                      data-testid="webhook-save-btn"
-                    >
-                      {saveLabel}
-                    </Button>
-                  </Group>
+                      </>
+                    }
+                  />
                 </Stack>
               </form>
             </Card>

@@ -27,27 +27,37 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
     discord: {
       enabled: true,
       mode: 'bot_app',
-      application_id: 'app-123',
+      application_id: '111222333444555666',
       has_bot_token: true,
       bot_token_masked: '****abcd',
-      guild_id: 'guild-1',
-      channel_id: 'chan-1',
-      alert_channel_id: 'alert-1',
-      owner_id: 'owner-1',
+      guild_id: '222333444555666777',
+      channel_id: '333444555666777888',
+      alert_channel_id: '444555666777888999',
+      owner_id: '555666777888999000',
+      authorized_user_ids: ['666777888999000111'],
+      enable_interactions: true,
       has_webhook_url: false,
       webhook_url_masked: '',
       has_alert_webhook_url: false,
       alert_webhook_url_masked: '',
       timeout: 10,
       allow_custom_messages: true,
+      disable_emoji: false,
+      brief_style: 'decision',
       events: {
+        entry: false,
         entry_fill: true,
+        entry_cancel: false,
+        exit: false,
         exit_fill: true,
+        exit_cancel: false,
         protection_trigger: true,
+        protection_trigger_global: true,
         liquidation_warning: true,
         warning: true,
         exception: true,
         startup: true,
+        status: false,
         strategy_msg: true,
       },
     },
@@ -59,12 +69,11 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
       topic_id: '',
       authorized_users: ['111'],
       allow_custom_messages: true,
-      balance_dust_level: 0.0001,
-      reload: false,
+      disable_emoji: false,
+      brief_style: 'decision',
+      balance_dust_level: 0.01,
+      reload: true,
       notification_settings: {
-        status: 'on',
-        warning: 'on',
-        startup: 'on',
         entry: 'on',
         entry_fill: 'on',
         entry_cancel: 'off',
@@ -74,6 +83,11 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
         protection_trigger: 'silent',
         protection_trigger_global: 'on',
         liquidation_warning: 'on',
+        warning: 'on',
+        exception: 'on',
+        startup: 'on',
+        status: 'on',
+        strategy_msg: 'on',
       },
     },
     webhook: {
@@ -255,5 +269,75 @@ describe('NotificationsPage & BotCapabilityGuard Polish', () => {
     const alert = screen.getByTestId('capability-degraded-alert');
     expect(alert.textContent).not.toContain('{{mode}}');
     expect(alert.textContent).toContain('(dry_run)');
+  });
+
+  it('prevents browser password autofill on load, echoes masked secrets, and commits pending authorized users on save', async () => {
+    const cfg = makeConfig();
+    vi.spyOn(notificationsApi, 'getConfig').mockResolvedValue(cfg);
+    const putTelegramSpy = vi.spyOn(notificationsApi, 'updateTelegram').mockResolvedValue({
+      ...cfg,
+      reloaded: true,
+    });
+
+    const { container } = render(
+      <TestWrapper>
+        <NotificationsPage />
+      </TestWrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('discord-bot-token-status')).toHaveTextContent('Configured · ****abcd');
+    });
+
+    // Zero type="password" and zero autocomplete="new-password" exist (prevents Chrome/Safari autofill & save-password prompts)
+    expect(container.querySelectorAll('input[type="password"]').length).toBe(0);
+    expect(container.querySelectorAll('input[autocomplete="new-password"]').length).toBe(0);
+    expect(screen.getByTestId('discord-config-form')).toHaveAttribute('autocomplete', 'off');
+    expect(screen.getByTestId('telegram-config-form')).toHaveAttribute('autocomplete', 'off');
+
+    // Typing a new token stays type="text" with autocomplete="off" and masks via CSS until toggled
+    const discordTokenInput = screen.getByTestId('discord-bot-token') as HTMLInputElement;
+    expect(discordTokenInput.type).toBe('text');
+    expect(discordTokenInput.autocomplete).toBe('off');
+    expect(discordTokenInput).toHaveAttribute('data-masked', 'false');
+    fireEvent.change(discordTokenInput, { target: { value: 'NEW_SECRET_TOKEN' } });
+    expect(discordTokenInput.type).toBe('text');
+    expect(container.querySelectorAll('input[type="password"]').length).toBe(0);
+    expect(discordTokenInput).toHaveAttribute('data-masked', 'true');
+    expect(screen.getByTestId('discord-bot-token-status')).toHaveTextContent('New value pending');
+
+    const revealBtn = screen.getByRole('button', { name: 'Show entered secret' });
+    expect(revealBtn).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(revealBtn);
+    expect(discordTokenInput).toHaveAttribute('data-masked', 'false');
+    expect(screen.getByRole('button', { name: 'Hide entered secret' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    // Unified 14 events present on Discord
+    expect(screen.getByTestId('discord-event-entry')).toBeInTheDocument();
+    expect(screen.getByTestId('discord-event-strategy_msg')).toBeInTheDocument();
+    expect(screen.getByTestId('discord-brief-style')).toBeInTheDocument();
+
+    // Switch to Telegram tab -> verify masked badge, unified brief_style, and pending tag commit on save
+    fireEvent.click(screen.getByTestId('tab-telegram'));
+    expect(screen.getByTestId('telegram-bot-token-status')).toHaveTextContent('Configured · ****tg99');
+    expect(screen.getByTestId('telegram-brief-style')).toBeInTheDocument();
+    expect(screen.getByTestId('telegram-event-strategy_msg')).toBeInTheDocument();
+    expect(screen.getByTestId('telegram-event-exception')).toBeInTheDocument();
+
+    const tgAuthInput = screen.getByTestId('telegram-authorized-users') as HTMLInputElement;
+    fireEvent.change(tgAuthInput, { target: { value: '222333' } });
+
+    // Clicking Save directly without pressing Enter still submits the typed user ID
+    fireEvent.click(screen.getByTestId('telegram-save-btn'));
+    await waitFor(() => {
+      expect(putTelegramSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(putTelegramSpy.mock.calls[0][1].authorized_users).toEqual(['111', '222333']);
+    expect(putTelegramSpy.mock.calls[0][1].brief_style).toBe('decision');
+    expect(putTelegramSpy.mock.calls[0][1].disable_emoji).toBe(false);
+    expect(putTelegramSpy.mock.calls[0][1].notification_settings.strategy_msg).toBe('on');
   });
 });

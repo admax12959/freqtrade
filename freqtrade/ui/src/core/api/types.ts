@@ -1198,19 +1198,27 @@ export interface WsServerMessage {
 export type NotificationChannelName = 'discord' | 'telegram' | 'webhook';
 export type DiscordNotificationMode = 'bot_app' | 'webhook';
 export type TelegramNotificationSetting = 'on' | 'silent' | 'off';
+export type NotificationBriefStyle = 'default' | 'decision' | 'pentagon';
 export type WebhookFormat = 'json' | 'form' | 'raw';
 export type NotificationTestTarget = 'primary' | 'alert';
 
-export interface DiscordNotificationEvents {
-  entry_fill: boolean;
-  exit_fill: boolean;
-  protection_trigger: boolean;
-  liquidation_warning: boolean;
-  warning: boolean;
-  exception: boolean;
-  startup: boolean;
-  strategy_msg: boolean;
-}
+export type UnifiedNotificationEventKey =
+  | 'entry'
+  | 'entry_fill'
+  | 'entry_cancel'
+  | 'exit'
+  | 'exit_fill'
+  | 'exit_cancel'
+  | 'protection_trigger'
+  | 'protection_trigger_global'
+  | 'liquidation_warning'
+  | 'warning'
+  | 'exception'
+  | 'startup'
+  | 'status'
+  | 'strategy_msg';
+
+export type DiscordNotificationEvents = Record<UnifiedNotificationEventKey, boolean>;
 
 export interface DiscordNotificationConfig {
   enabled: boolean;
@@ -1222,12 +1230,16 @@ export interface DiscordNotificationConfig {
   channel_id: string;
   alert_channel_id: string;
   owner_id: string;
+  authorized_user_ids: string[];
+  enable_interactions: boolean;
   has_webhook_url: boolean;
   webhook_url_masked: string;
   has_alert_webhook_url: boolean;
   alert_webhook_url_masked: string;
   timeout: number;
   allow_custom_messages: boolean;
+  disable_emoji: boolean;
+  brief_style: NotificationBriefStyle;
   events: DiscordNotificationEvents;
 }
 
@@ -1241,28 +1253,20 @@ export interface DiscordNotificationUpdatePayload {
   channel_id: string;
   alert_channel_id: string;
   owner_id: string;
+  authorized_user_ids: string[];
+  enable_interactions: boolean;
   webhook_url?: string;
   clear_webhook_url?: boolean;
   alert_webhook_url?: string;
   clear_alert_webhook_url?: boolean;
   timeout: number;
   allow_custom_messages: boolean;
+  disable_emoji: boolean;
+  brief_style: NotificationBriefStyle;
   events: DiscordNotificationEvents;
 }
 
-export type TelegramNotificationSettingKey =
-  | 'status'
-  | 'warning'
-  | 'startup'
-  | 'entry'
-  | 'entry_fill'
-  | 'entry_cancel'
-  | 'exit'
-  | 'exit_fill'
-  | 'exit_cancel'
-  | 'protection_trigger'
-  | 'protection_trigger_global'
-  | 'liquidation_warning';
+export type TelegramNotificationSettingKey = UnifiedNotificationEventKey;
 
 export type TelegramNotificationSettings = Record<
   TelegramNotificationSettingKey,
@@ -1277,6 +1281,8 @@ export interface TelegramNotificationConfig {
   topic_id: string;
   authorized_users: string[];
   allow_custom_messages: boolean;
+  disable_emoji: boolean;
+  brief_style: NotificationBriefStyle;
   balance_dust_level: number;
   reload: boolean;
   notification_settings: TelegramNotificationSettings;
@@ -1290,6 +1296,8 @@ export interface TelegramNotificationUpdatePayload {
   topic_id: string;
   authorized_users: string[];
   allow_custom_messages: boolean;
+  disable_emoji: boolean;
+  brief_style: NotificationBriefStyle;
   balance_dust_level: number;
   reload: boolean;
   notification_settings: TelegramNotificationSettings;

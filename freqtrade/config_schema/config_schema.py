@@ -735,6 +735,18 @@ CONF_SCHEMA = {
                             "enum": TELEGRAM_SETTING_OPTIONS,
                             "default": "on",
                         },
+                        "exception": {
+                            "description": "Telegram setting for exceptions.",
+                            "type": "string",
+                            "enum": TELEGRAM_SETTING_OPTIONS,
+                            "default": "on",
+                        },
+                        "strategy_msg": {
+                            "description": "Telegram setting for strategy custom messages.",
+                            "type": "string",
+                            "enum": TELEGRAM_SETTING_OPTIONS,
+                            "default": "on",
+                        },
                     },
                 },
                 "reload": {
@@ -893,6 +905,26 @@ CONF_SCHEMA = {
                         {"Enter tag": "{enter_tag}"},
                         {"Strategy": "{strategy} {timeframe}"},
                     ],
+                },
+                "entry": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
+                },
+                "entry_cancel": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
+                },
+                "exit": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
+                },
+                "exit_cancel": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
+                },
+                "status": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
                 },
                 "protection_trigger": {
                     "type": ["boolean", "array"],

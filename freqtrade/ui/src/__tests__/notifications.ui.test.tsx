@@ -24,6 +24,7 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
   return {
     can_hot_reload: true,
     active_channels: ['discord'],
+    disable_emoji: true,
     discord: {
       enabled: true,
       mode: 'bot_app',
@@ -42,7 +43,6 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
       alert_webhook_url_masked: '',
       timeout: 10,
       allow_custom_messages: true,
-      disable_emoji: false,
       brief_style: 'decision',
       events: {
         entry: false,
@@ -69,7 +69,6 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
       topic_id: '',
       authorized_users: ['111'],
       allow_custom_messages: true,
-      disable_emoji: false,
       brief_style: 'decision',
       balance_dust_level: 0.01,
       reload: true,
@@ -274,6 +273,11 @@ describe('NotificationsPage & BotCapabilityGuard Polish', () => {
   it('prevents browser password autofill on load, echoes masked secrets, and commits pending authorized users on save', async () => {
     const cfg = makeConfig();
     vi.spyOn(notificationsApi, 'getConfig').mockResolvedValue(cfg);
+    const putGlobalSpy = vi.spyOn(notificationsApi, 'updateGlobal').mockResolvedValue({
+      ...cfg,
+      disable_emoji: false,
+      reloaded: true,
+    });
     const putTelegramSpy = vi.spyOn(notificationsApi, 'updateTelegram').mockResolvedValue({
       ...cfg,
       reloaded: true,
@@ -320,6 +324,16 @@ describe('NotificationsPage & BotCapabilityGuard Polish', () => {
     expect(screen.getByTestId('discord-event-strategy_msg')).toBeInTheDocument();
     expect(screen.getByTestId('discord-brief-style')).toBeInTheDocument();
 
+    // Single global disable_emoji switch exists in page header (zero duplicated per-channel switches)
+    const globalEmojiSwitch = screen.getByTestId('notifications-disable-emoji-switch');
+    expect(globalEmojiSwitch).toBeChecked();
+    expect(screen.queryByTestId('discord-disable-emoji-switch')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('telegram-disable-emoji-switch')).not.toBeInTheDocument();
+    fireEvent.click(globalEmojiSwitch);
+    await waitFor(() => {
+      expect(putGlobalSpy).toHaveBeenCalledWith('bot-1', { disable_emoji: false });
+    });
+
     // Switch to Telegram tab -> verify masked badge, unified brief_style, and pending tag commit on save
     fireEvent.click(screen.getByTestId('tab-telegram'));
     expect(screen.getByTestId('telegram-bot-token-status')).toHaveTextContent('Configured · ****tg99');
@@ -337,7 +351,6 @@ describe('NotificationsPage & BotCapabilityGuard Polish', () => {
     });
     expect(putTelegramSpy.mock.calls[0][1].authorized_users).toEqual(['111', '222333']);
     expect(putTelegramSpy.mock.calls[0][1].brief_style).toBe('decision');
-    expect(putTelegramSpy.mock.calls[0][1].disable_emoji).toBe(false);
     expect(putTelegramSpy.mock.calls[0][1].notification_settings.strategy_msg).toBe('on');
   });
 });

@@ -396,7 +396,20 @@ class Discord(Webhook):
         title_zh = _PENTAGON_EVENT_TITLES.get(msg_type, "系统通知")
         pair = str(data.get("pair") or "")
         strip = self._should_strip_emoji()
-        title = f"{title_zh} · {pair}" if pair else title_zh
+        icon = ""
+        if not strip:
+            if msg_type in DISCORD_ALERT_MESSAGE_TYPES:
+                icon = "\N{WARNING SIGN}\uFE0F "
+            elif msg_type in (RPCMessageType.ENTRY, RPCMessageType.ENTRY_FILL):
+                icon = "\N{LARGE GREEN CIRCLE} "
+            elif msg_type in (RPCMessageType.EXIT, RPCMessageType.EXIT_FILL):
+                pr = data.get("profit_ratio")
+                icon = (
+                    "\N{WHITE HEAVY CHECK MARK} "
+                    if (pr is not None and float(pr) > 0)
+                    else "\N{LARGE RED CIRCLE} "
+                )
+        title = f"{icon}{title_zh} · {pair}" if pair else f"{icon}{title_zh}"
 
         rows: list[tuple[str, str]] = []
         for field_spec in fields:

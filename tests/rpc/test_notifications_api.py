@@ -1016,8 +1016,10 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
     data = resp.json()
 
     # Legacy Discord store inherits missing fields from config & mirrors protection_trigger_global
+    assert data["disable_emoji"] is True
+    assert "disable_emoji" not in data["discord"]
+    assert "disable_emoji" not in data["telegram"]
     assert data["discord"]["brief_style"] == "decision"
-    assert data["discord"]["disable_emoji"] is True
     assert data["discord"]["enable_interactions"] is False
     assert data["discord"]["authorized_user_ids"] == ["111222333444555666"]
     assert data["discord"]["events"]["protection_trigger"] is False
@@ -1025,11 +1027,10 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
     assert data["discord"]["events"]["entry"] is False
     assert len(data["discord"]["events"]) == 14
 
-    # Telegram echoes env fallback + config brief_style/disable_emoji + all 14 settings
+    # Telegram echoes env fallback + config brief_style + all 14 settings
     assert data["telegram"]["has_token"] is True
     assert data["telegram"]["chat_id"] == "998877665"
     assert data["telegram"]["brief_style"] == "pentagon"
-    assert data["telegram"]["disable_emoji"] is True
     assert data["telegram"]["notification_settings"]["status"] == "silent"
     assert data["telegram"]["notification_settings"]["strategy_msg"] == "off"
     assert data["telegram"]["notification_settings"]["exception"] == "silent"
@@ -1047,6 +1048,17 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
     )
     assert bad_auth.status_code == 400
 
+    # Toggle the single global disable_emoji switch -> updates both Discord and Telegram in lockstep
+    put_global_off = client.put(
+        BASE_URI,
+        json={"disable_emoji": False},
+        headers=_auth_headers(),
+    )
+    assert put_global_off.status_code == 200
+    assert put_global_off.json()["disable_emoji"] is False
+    assert ftbot.config["discord"]["disable_emoji"] is False
+    assert ftbot.config["telegram"]["disable_emoji"] is False
+
     # Save valid unified Discord & Telegram settings and verify full round-trip
     put_d = client.put(
         f"{BASE_URI}/discord",
@@ -1056,7 +1068,6 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
             "application_id": "123456789012345678",
             "authorized_user_ids": ["222333444555666777", "222333444555666777"],
             "enable_interactions": True,
-            "disable_emoji": False,
             "brief_style": "pentagon",
             "events": {
                 "entry": True,
@@ -1082,8 +1093,8 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
     assert d_out["application_id"] == "123456789012345678"
     assert d_out["authorized_user_ids"] == ["222333444555666777"]
     assert d_out["enable_interactions"] is True
-    assert d_out["disable_emoji"] is False
     assert d_out["brief_style"] == "pentagon"
+    assert put_d.json()["disable_emoji"] is False
     assert d_out["events"]["entry"] is True
     assert d_out["events"]["status"] is True
     assert d_out["events"]["protection_trigger_global"] is False
@@ -1096,7 +1107,6 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
             "enabled": False,
             "chat_id": "998877665",
             "brief_style": "decision",
-            "disable_emoji": False,
             "notification_settings": {
                 "entry": "on",
                 "entry_fill": "on",
@@ -1119,13 +1129,19 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
     assert put_t.status_code == 200
     t_out = put_t.json()["telegram"]
     assert t_out["brief_style"] == "decision"
-    assert t_out["disable_emoji"] is False
+    assert put_t.json()["disable_emoji"] is False
     assert t_out["notification_settings"]["strategy_msg"] == "silent"
     assert t_out["notification_settings"]["exception"] == "on"
     assert ftbot.config["telegram"]["brief_style"] == "decision"
     assert ftbot.config["telegram"]["notification_settings"]["strategy_msg"] == "silent"
 
-    # Verify /test uses stored brief_style + disable_emoji (strips emojis in decision mode)
+    # Verify /test uses the single global disable_emoji switch (strips emojis when True)
+    assert (
+        client.put(BASE_URI, json={"disable_emoji": True}, headers=_auth_headers()).status_code
+        == 200
+    )
+    assert ftbot.config["discord"]["disable_emoji"] is True
+    assert ftbot.config["telegram"]["disable_emoji"] is True
     client.put(
         f"{BASE_URI}/discord",
         json={
@@ -1134,7 +1150,6 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
             "bot_token": "TEST_STYLE_TOKEN_123456",
             "channel_id": "1581893375949537400",
             "brief_style": "decision",
-            "disable_emoji": True,
         },
         headers=_auth_headers(),
     )
@@ -1183,7 +1198,6 @@ def test_partial_put_preserves_omitted_fields_telegram_validation_and_env_auth_u
                 "channel_id": "1581893375949537400",
                 "authorized_user_ids": ["111222333444555666"],
                 "brief_style": "pentagon",
-                "disable_emoji": True,
                 "events": {
                     "entry": True,
                     "status": True,

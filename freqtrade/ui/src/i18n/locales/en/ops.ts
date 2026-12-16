@@ -156,7 +156,8 @@ export const opsEn = {
     dirtyBadge: 'Unsaved changes',
     syncedHint: 'Synced with backend configuration',
     allowCustomMessages: 'Allow custom strategy messages',
-    disableEmoji: 'Disable Emoji icons',
+    disableEmoji: 'Disable push emoji',
+    globalChannelLabel: 'Global notifications',
     briefStyleLabel: 'Message Style',
     briefStyles: {
       default: 'Default',

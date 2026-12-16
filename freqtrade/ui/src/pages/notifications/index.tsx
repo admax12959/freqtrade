@@ -121,7 +121,6 @@ interface DiscordFormValues {
   clear_alert_webhook_url: boolean;
   timeout: number;
   allow_custom_messages: boolean;
-  disable_emoji: boolean;
   brief_style: NotificationBriefStyle;
   events: DiscordNotificationEvents;
 }
@@ -134,7 +133,6 @@ interface TelegramFormValues {
   topic_id: string;
   authorized_users: string[];
   allow_custom_messages: boolean;
-  disable_emoji: boolean;
   brief_style: NotificationBriefStyle;
   balance_dust_level: number;
   reload: boolean;
@@ -205,7 +203,6 @@ const DEFAULT_DISCORD_FORM: DiscordFormValues = {
   clear_alert_webhook_url: false,
   timeout: 10,
   allow_custom_messages: true,
-  disable_emoji: true,
   brief_style: 'default',
   events: { ...DEFAULT_DISCORD_EVENTS },
 };
@@ -218,7 +215,6 @@ const DEFAULT_TELEGRAM_FORM: TelegramFormValues = {
   topic_id: '',
   authorized_users: [],
   allow_custom_messages: true,
-  disable_emoji: true,
   brief_style: 'default',
   balance_dust_level: 0.01,
   reload: true,
@@ -262,7 +258,6 @@ function toDiscordFormValues(cfg: DiscordNotificationConfig): DiscordFormValues 
     clear_alert_webhook_url: false,
     timeout: cfg.timeout,
     allow_custom_messages: cfg.allow_custom_messages,
-    disable_emoji: cfg.disable_emoji ?? true,
     brief_style: cfg.brief_style ?? 'default',
     events: { ...DEFAULT_DISCORD_EVENTS, ...cfg.events },
   };
@@ -277,7 +272,6 @@ function toTelegramFormValues(cfg: TelegramNotificationConfig): TelegramFormValu
     topic_id: cfg.topic_id,
     authorized_users: [...(cfg.authorized_users ?? [])],
     allow_custom_messages: cfg.allow_custom_messages,
-    disable_emoji: cfg.disable_emoji ?? true,
     brief_style: cfg.brief_style ?? 'default',
     balance_dust_level: cfg.balance_dust_level,
     reload: cfg.reload,
@@ -682,6 +676,7 @@ export function NotificationsPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savingChannel, setSavingChannel] = useState<NotificationChannelName | null>(null);
+  const [savingGlobal, setSavingGlobal] = useState(false);
   const [testingKey, setTestingKey] = useState<string | null>(null);
   const [discordAuthDraft, setDiscordAuthDraft] = useState('');
   const [telegramAuthDraft, setTelegramAuthDraft] = useState('');
@@ -790,6 +785,42 @@ export function NotificationsPage() {
     });
   };
 
+  const handleToggleDisableEmoji = async (nextDisableEmoji: boolean) => {
+    if (!activeBotId) {
+      return;
+    }
+    setSavingGlobal(true);
+    try {
+      const res = await notificationsApi.updateGlobal(activeBotId, {
+        disable_emoji: nextDisableEmoji,
+      });
+      if (mountedRef.current) {
+        setConfig(res);
+        const label = t('notifications.globalChannelLabel');
+        notifications.show({
+          color: 'teal',
+          title: res.reloaded
+            ? t('notifications.saveReloadedTitle')
+            : t('notifications.savePersistedTitle'),
+          message: res.reloaded
+            ? t('notifications.saveReloadedMsg', { channel: label })
+            : t('notifications.savePersistedMsg', { channel: label }),
+        });
+      }
+    } catch (err) {
+      if (!isAbortError(err)) {
+        notifications.show({
+          color: 'red',
+          message: extractApiError(err, t('notifications.saveError')),
+        });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSavingGlobal(false);
+      }
+    }
+  };
+
   const handleSaveDiscord = discordForm.onSubmit(async (values) => {
     if (!activeBotId) {
       return;
@@ -809,7 +840,6 @@ export function NotificationsPage() {
         enable_interactions: values.enable_interactions,
         timeout: clampInt(values.timeout, 1, 60, 10),
         allow_custom_messages: values.allow_custom_messages,
-        disable_emoji: values.disable_emoji,
         brief_style: values.brief_style,
         events: { ...values.events },
       };
@@ -865,7 +895,6 @@ export function NotificationsPage() {
         topic_id: values.topic_id.trim(),
         authorized_users: mergedAuthorizedUsers,
         allow_custom_messages: values.allow_custom_messages,
-        disable_emoji: values.disable_emoji,
         brief_style: values.brief_style,
         balance_dust_level: clampFloat(values.balance_dust_level, 0, Number.MAX_SAFE_INTEGER, 0),
         reload: values.reload,
@@ -1050,17 +1079,29 @@ export function NotificationsPage() {
           ) : null}
         </Group>
 
-        <Button
-          type="button"
-          size="xs"
-          variant="default"
-          leftSection={<IconRefresh size={14} />}
-          loading={loading}
-          onClick={() => void loadConfig()}
-          data-testid="notifications-refresh-btn"
-        >
-          {tCommon('app.refresh')}
-        </Button>
+        <Group gap="sm" align="center" wrap="wrap">
+          {config ? (
+            <Switch
+              size="sm"
+              label={t('notifications.disableEmoji')}
+              checked={config.disable_emoji ?? true}
+              disabled={savingGlobal}
+              onChange={(e) => void handleToggleDisableEmoji(e.currentTarget.checked)}
+              data-testid="notifications-disable-emoji-switch"
+            />
+          ) : null}
+          <Button
+            type="button"
+            size="xs"
+            variant="default"
+            leftSection={<IconRefresh size={14} />}
+            loading={loading}
+            onClick={() => void loadConfig()}
+            data-testid="notifications-refresh-btn"
+          >
+            {tCommon('app.refresh')}
+          </Button>
+        </Group>
       </Group>
 
       {error ? (
@@ -1289,19 +1330,12 @@ export function NotificationsPage() {
                         {...discordForm.getInputProps('timeout')}
                       />
                     </SimpleGrid>
-                    <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
+                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
                       <Switch
                         label={t('notifications.allowCustomMessages')}
                         {...discordForm.getInputProps('allow_custom_messages', {
                           type: 'checkbox',
                         })}
-                      />
-                      <Switch
-                        label={t('notifications.disableEmoji')}
-                        {...discordForm.getInputProps('disable_emoji', {
-                          type: 'checkbox',
-                        })}
-                        data-testid="discord-disable-emoji-switch"
                       />
                       {discordForm.values.mode === 'bot_app' ? (
                         <Switch
@@ -1507,19 +1541,12 @@ export function NotificationsPage() {
                         {...telegramForm.getInputProps('balance_dust_level')}
                       />
                     </SimpleGrid>
-                    <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
+                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
                       <Switch
                         label={t('notifications.allowCustomMessages')}
                         {...telegramForm.getInputProps('allow_custom_messages', {
                           type: 'checkbox',
                         })}
-                      />
-                      <Switch
-                        label={t('notifications.disableEmoji')}
-                        {...telegramForm.getInputProps('disable_emoji', {
-                          type: 'checkbox',
-                        })}
-                        data-testid="telegram-disable-emoji-switch"
                       />
                       <Switch
                         label={t('notifications.telegram.reload')}

@@ -1606,6 +1606,7 @@ def test_zero_emoji_default_policy_and_source_guard(default_conf, tmp_path):
     conf["discord"] = {"enabled": False}
     conf["telegram"] = {"enabled": False, "token": "", "chat_id": ""}
     eff = get_effective_runtime(conf)
+    assert eff["disable_emoji"] is True
     assert eff["discord"]["disable_emoji"] is True
     assert eff["telegram"]["disable_emoji"] is True
 

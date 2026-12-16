@@ -156,7 +156,8 @@ export const opsZhCN = {
     dirtyBadge: '有未保存更改',
     syncedHint: '当前表单已与后端配置同步',
     allowCustomMessages: '允许策略自定义消息',
-    disableEmoji: '禁用 Emoji 图标',
+    disableEmoji: '禁止推送 Emoji',
+    globalChannelLabel: '全局通知',
     briefStyleLabel: '消息排版风格',
     briefStyles: {
       default: '标准',

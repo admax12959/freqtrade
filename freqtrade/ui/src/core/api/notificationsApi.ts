@@ -4,6 +4,7 @@ import type {
   DiscordNotificationUpdatePayload,
   NotificationChannelName,
   NotificationsConfigResponse,
+  NotificationsGlobalUpdatePayload,
   NotificationsUpdateResponse,
   NotificationTestPayload,
   NotificationTestResponse,
@@ -14,6 +15,17 @@ import type {
 export const notificationsApi = {
   getConfig: (botId: string, opts?: RequestOpts) =>
     botFetch<NotificationsConfigResponse>(botId, '/notifications', opts),
+
+  updateGlobal: (
+    botId: string,
+    payload: NotificationsGlobalUpdatePayload,
+    opts?: RequestOpts,
+  ) =>
+    botFetch<NotificationsUpdateResponse>(botId, '/notifications', {
+      method: 'PUT',
+      body: payload,
+      ...opts,
+    }),
 
   updateDiscord: (
     botId: string,

@@ -30,6 +30,7 @@ from freqtrade.rpc.notifications_store import (
     get_effective_runtime,
     runtime_to_public,
     save_discord_config,
+    save_notifications_global_config,
     save_telegram_config,
     save_webhook_config,
     validate_discord_snowflake,
@@ -86,7 +87,6 @@ class DiscordNotificationOut(BaseModel):
     alert_webhook_url_masked: str
     timeout: int
     allow_custom_messages: bool
-    disable_emoji: bool
     brief_style: BriefStyleValue
     events: DiscordEventsModel
 
@@ -109,7 +109,6 @@ class DiscordNotificationUpdate(BaseModel):
     clear_alert_webhook_url: bool = False
     timeout: int = Field(default=10, ge=1, le=60)
     allow_custom_messages: bool = True
-    disable_emoji: bool | None = None
     brief_style: BriefStyleValue | None = None
     events: DiscordEventsModel = Field(default_factory=DiscordEventsModel)
 
@@ -139,7 +138,6 @@ class TelegramNotificationOut(BaseModel):
     topic_id: str
     authorized_users: list[str]
     allow_custom_messages: bool
-    disable_emoji: bool
     brief_style: BriefStyleValue
     balance_dust_level: float
     reload: bool
@@ -154,7 +152,6 @@ class TelegramNotificationUpdate(BaseModel):
     topic_id: str = ""
     authorized_users: list[str] | None = None
     allow_custom_messages: bool = True
-    disable_emoji: bool | None = None
     brief_style: BriefStyleValue | None = None
     balance_dust_level: float = Field(default=0.01, ge=0.0)
     reload: bool = True
@@ -195,9 +192,14 @@ class WebhookNotificationUpdate(BaseModel):
     events: WebhookEventsModel = Field(default_factory=WebhookEventsModel)
 
 
+class NotificationsGlobalUpdate(BaseModel):
+    disable_emoji: bool
+
+
 class NotificationsConfigOut(BaseModel):
     can_hot_reload: bool
     active_channels: list[str]
+    disable_emoji: bool
     discord: DiscordNotificationOut
     telegram: TelegramNotificationOut
     webhook: WebhookNotificationOut
@@ -264,7 +266,7 @@ def _active_channels_for_response(
 
 
 def _build_config_response(
-    effective: dict[str, dict[str, Any]],
+    effective: dict[str, Any],
     *,
     mgr: Any | None,
     active_channels: list[str] | None = None,
@@ -277,6 +279,7 @@ def _build_config_response(
             if active_channels is not None
             else _active_channels_for_response(mgr, effective)
         ),
+        disable_emoji=bool(public["disable_emoji"]),
         discord=DiscordNotificationOut(**public["discord"]),
         telegram=TelegramNotificationOut(**public["telegram"]),
         webhook=WebhookNotificationOut(**public["webhook"]),
@@ -285,7 +288,7 @@ def _build_config_response(
 
 def _apply_and_build_update(
     config: Config,
-    effective: dict[str, dict[str, Any]],
+    effective: dict[str, Any],
 ) -> NotificationsUpdateOut:
     mgr = _get_live_rpc_manager()
     reloaded = False
@@ -337,7 +340,12 @@ def _build_discord_test_embed(
 
     if style in ("pentagon", "decision"):
         channel_label = "告警频道" if is_alert else "主频道"
-        title = f"Discord {channel_label}连通测试"
+        icon = (
+            ""
+            if strip
+            else ("\N{WARNING SIGN}\uFE0F " if is_alert else "\N{WHITE HEAVY CHECK MARK} ")
+        )
+        title = f"{icon}Discord {channel_label}连通测试"
         bluf = (message or "").strip() or (
             f"Discord {channel_label} 推送与交互按钮链路正常。"
         )
@@ -399,6 +407,15 @@ def get_notifications(config: Config = Depends(get_config)) -> NotificationsConf
     effective = get_effective_runtime(config)
     mgr = _get_live_rpc_manager()
     return _build_config_response(effective, mgr=mgr)
+
+
+@router.put("", response_model=NotificationsUpdateOut)
+def update_notifications_global(
+    payload: NotificationsGlobalUpdate,
+    config: Config = Depends(get_config),
+) -> NotificationsUpdateOut:
+    effective = save_notifications_global_config(config, payload.model_dump())
+    return _apply_and_build_update(config, effective)
 
 
 @router.put("/discord", response_model=NotificationsUpdateOut)
@@ -466,6 +483,7 @@ async def test_notification_channel(
     effective = get_effective_runtime(config)
     bot_name = str(config.get("bot_name") or "")
 
+    global_disable_emoji = bool(effective.get("disable_emoji", True))
     if channel == "discord":
         d_eff = effective["discord"]
         return await _test_discord(
@@ -473,7 +491,7 @@ async def test_notification_channel(
             target,
             custom_message,
             bot_name,
-            disable_emoji=bool(d_eff.get("disable_emoji", True)),
+            disable_emoji=global_disable_emoji,
             brief_style=str(d_eff.get("brief_style") or "default"),
         )
     if channel == "telegram":
@@ -483,7 +501,7 @@ async def test_notification_channel(
             target,
             custom_message,
             bot_name,
-            disable_emoji=bool(t_eff.get("disable_emoji", True)),
+            disable_emoji=global_disable_emoji,
             brief_style=str(t_eff.get("brief_style") or "default"),
         )
     return await _test_webhook(effective["webhook"], config, target, custom_message, bot_name)
@@ -694,8 +712,9 @@ async def _test_telegram(
         bluf = (custom_message or "").strip() or (
             "Telegram 推送与审批指令 (/pending, /approve, /reject) 连通正常。"
         )
+        icon = "" if disable_emoji else "\N{WHITE HEAVY CHECK MARK} "
         text = format_pentagon_notification(
-            title="Telegram 连通测试",
+            title=f"{icon}Telegram 连通测试",
             bluf=bluf,
             fields={
                 "实例名称": bot_name or "Freqtrade",

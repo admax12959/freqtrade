@@ -633,40 +633,72 @@ def _decrypt_webhook(stored: dict[str, Any], box: SecretBox) -> dict[str, Any]:
     }
 
 
-def get_effective_runtime(config: Config) -> dict[str, dict[str, Any]]:
-    """Return decrypted effective config for discord, telegram, and webhook."""
+def _resolve_global_disable_emoji(raw: dict[str, Any], config: Config) -> bool:
+    """Resolve the single global disable_emoji switch (top-level store > legacy config > True)."""
+    if "disable_emoji" in raw:
+        return bool(raw["disable_emoji"])
+    for ch in ("discord", "telegram"):
+        stored_ch = raw.get(ch)
+        if isinstance(stored_ch, dict) and "disable_emoji" in stored_ch:
+            return bool(stored_ch["disable_emoji"])
+    for ch in ("discord", "telegram"):
+        cfg_ch = config.get(ch)
+        if isinstance(cfg_ch, dict) and "disable_emoji" in cfg_ch:
+            return bool(cfg_ch["disable_emoji"])
+    return True
+
+
+def _apply_global_disable_emoji_to_config(config: Config, disable_emoji: bool) -> None:
+    """Propagate the single global disable_emoji setting to active channel configs in memory."""
+    for ch in ("discord", "telegram"):
+        ch_cfg = config.get(ch)
+        if isinstance(ch_cfg, dict):
+            ch_cfg["disable_emoji"] = bool(disable_emoji)
+
+
+def get_effective_runtime(config: Config) -> dict[str, Any]:
+    """Return decrypted effective config for global settings, discord, telegram, and webhook."""
     with _STORE_LOCK:
         store_path, _, _ = resolve_notifications_paths(config)
         raw = _read_raw_store(store_path)
         box = _get_secret_box(config) if raw else None
+        disable_emoji = _resolve_global_disable_emoji(raw, config)
 
         seeded_discord = _seed_discord_runtime(config)
         if box is not None and isinstance(raw.get("discord"), dict):
             discord = _decrypt_discord(raw["discord"], box, fallback=seeded_discord)
         else:
             discord = seeded_discord
+        discord["disable_emoji"] = disable_emoji
 
         seeded_telegram = _seed_telegram_runtime(config)
         if box is not None and isinstance(raw.get("telegram"), dict):
             telegram = _decrypt_telegram(raw["telegram"], box, fallback=seeded_telegram)
         else:
             telegram = seeded_telegram
+        telegram["disable_emoji"] = disable_emoji
 
         if box is not None and isinstance(raw.get("webhook"), dict):
             webhook = _decrypt_webhook(raw["webhook"], box)
         else:
             webhook = _seed_webhook_runtime(config)
 
-        return {"discord": discord, "telegram": telegram, "webhook": webhook}
+        return {
+            "disable_emoji": disable_emoji,
+            "discord": discord,
+            "telegram": telegram,
+            "webhook": webhook,
+        }
 
 
-def runtime_to_public(effective: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def runtime_to_public(effective: dict[str, Any]) -> dict[str, Any]:
     """Convert decrypted runtime dicts to secret-masked API contract dicts."""
     d = effective["discord"]
     t = effective["telegram"]
     w = effective["webhook"]
 
     return {
+        "disable_emoji": bool(effective.get("disable_emoji", True)),
         "discord": {
             "enabled": bool(d["enabled"]),
             "mode": d["mode"],
@@ -685,7 +717,6 @@ def runtime_to_public(effective: dict[str, dict[str, Any]]) -> dict[str, dict[st
             "alert_webhook_url_masked": mask_secret(d["alert_webhook_url"]),
             "timeout": int(d["timeout"]),
             "allow_custom_messages": bool(d["allow_custom_messages"]),
-            "disable_emoji": bool(d.get("disable_emoji", True)),
             "brief_style": _normalize_brief_style(d.get("brief_style"), "default"),
             "events": {
                 k: bool(d["events"].get(k, DISCORD_EVENT_DEFAULTS[k])) for k in DISCORD_EVENT_KEYS
@@ -699,7 +730,6 @@ def runtime_to_public(effective: dict[str, dict[str, Any]]) -> dict[str, dict[st
             "topic_id": t["topic_id"],
             "authorized_users": list(t["authorized_users"]),
             "allow_custom_messages": bool(t["allow_custom_messages"]),
-            "disable_emoji": bool(t.get("disable_emoji", True)),
             "brief_style": _normalize_brief_style(t.get("brief_style"), "default"),
             "balance_dust_level": float(t["balance_dust_level"]),
             "reload": bool(t["reload"]),
@@ -883,25 +913,52 @@ def apply_stored_notifications_to_config(config: Config) -> None:
             _fill_telegram_env_defaults(config)
             return
         box = _get_secret_box(config)
+        disable_emoji = _resolve_global_disable_emoji(raw, config)
 
         if isinstance(raw.get("discord"), dict):
-            _apply_discord_to_config(
-                config,
-                _decrypt_discord(raw["discord"], box, fallback=_seed_discord_runtime(config)),
+            discord_rt = _decrypt_discord(
+                raw["discord"], box, fallback=_seed_discord_runtime(config)
             )
+            discord_rt["disable_emoji"] = disable_emoji
+            _apply_discord_to_config(config, discord_rt)
         else:
             _fill_discord_env_defaults(config)
 
         if isinstance(raw.get("telegram"), dict):
-            _apply_telegram_to_config(
-                config,
-                _decrypt_telegram(raw["telegram"], box, fallback=_seed_telegram_runtime(config)),
+            telegram_rt = _decrypt_telegram(
+                raw["telegram"], box, fallback=_seed_telegram_runtime(config)
             )
+            telegram_rt["disable_emoji"] = disable_emoji
+            _apply_telegram_to_config(config, telegram_rt)
         else:
             _fill_telegram_env_defaults(config)
 
         if isinstance(raw.get("webhook"), dict):
             _apply_webhook_to_config(config, _decrypt_webhook(raw["webhook"], box))
+
+        _apply_global_disable_emoji_to_config(config, disable_emoji)
+
+
+def save_notifications_global_config(config: Config, payload: dict[str, Any]) -> dict[str, Any]:
+    """Persist and apply the single global notification switch (disable_emoji)."""
+    with _STORE_LOCK:
+        effective = get_effective_runtime(config)
+        disable_emoji = bool(payload.get("disable_emoji", effective.get("disable_emoji", True)))
+
+        store_path, _, _ = resolve_notifications_paths(config)
+        raw_store = _read_raw_store(store_path)
+        raw_store["version"] = _STORE_VERSION
+        raw_store["disable_emoji"] = disable_emoji
+        for ch in ("discord", "telegram"):
+            if isinstance(raw_store.get(ch), dict):
+                raw_store[ch].pop("disable_emoji", None)
+        _atomic_write_json(store_path, raw_store)
+
+        effective["disable_emoji"] = disable_emoji
+        effective["discord"]["disable_emoji"] = disable_emoji
+        effective["telegram"]["disable_emoji"] = disable_emoji
+        _apply_global_disable_emoji_to_config(config, disable_emoji)
+        return effective
 
 
 def _resolve_secret(
@@ -951,11 +1008,7 @@ def save_discord_config(config: Config, payload: dict[str, Any]) -> dict[str, di
             if "enable_interactions" in payload
             else bool(cur.get("enable_interactions", True))
         )
-        disable_emoji = (
-            bool(payload["disable_emoji"])
-            if "disable_emoji" in payload
-            else bool(cur.get("disable_emoji", True))
-        )
+        disable_emoji = bool(effective.get("disable_emoji", True))
         brief_style = (
             _normalize_brief_style(payload["brief_style"], "default")
             if "brief_style" in payload
@@ -1043,7 +1096,6 @@ def save_discord_config(config: Config, payload: dict[str, Any]) -> dict[str, di
             "alert_webhook_url_enc": box.encrypt(updated_runtime["alert_webhook_url"]),
             "timeout": updated_runtime["timeout"],
             "allow_custom_messages": updated_runtime["allow_custom_messages"],
-            "disable_emoji": updated_runtime["disable_emoji"],
             "brief_style": updated_runtime["brief_style"],
             "events": updated_runtime["events"],
         }
@@ -1087,11 +1139,7 @@ def save_telegram_config(config: Config, payload: dict[str, Any]) -> dict[str, d
             )
         else:
             authorized_users = list(cur.get("authorized_users", []))
-        disable_emoji = (
-            bool(payload["disable_emoji"])
-            if "disable_emoji" in payload
-            else bool(cur.get("disable_emoji", True))
-        )
+        disable_emoji = bool(effective.get("disable_emoji", True))
         brief_style = (
             _normalize_brief_style(payload["brief_style"], "default")
             if "brief_style" in payload
@@ -1123,7 +1171,6 @@ def save_telegram_config(config: Config, payload: dict[str, Any]) -> dict[str, d
             "topic_id": updated_runtime["topic_id"],
             "authorized_users": updated_runtime["authorized_users"],
             "allow_custom_messages": updated_runtime["allow_custom_messages"],
-            "disable_emoji": updated_runtime["disable_emoji"],
             "brief_style": updated_runtime["brief_style"],
             "balance_dust_level": updated_runtime["balance_dust_level"],
             "reload": updated_runtime["reload"],

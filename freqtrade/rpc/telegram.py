@@ -215,9 +215,7 @@ class Telegram(RPCHandler):
     @property
     def _disable_emoji(self) -> bool:
         tg_cfg = self._config.get("telegram", {})
-        if "disable_emoji" in tg_cfg:
-            return bool(tg_cfg["disable_emoji"])
-        return self._is_pentagon_style
+        return bool(tg_cfg.get("disable_emoji", False))
 
     def _get_approval_manager(self) -> Any | None:
         return getattr(self._rpc._freqtrade, "approval_manager", None)

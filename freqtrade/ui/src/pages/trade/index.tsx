@@ -34,6 +34,7 @@ import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router-dom';
 import { CandleChart } from '@/components/charts/CandleChart';
 import { PlotConfiguratorDrawer } from '@/components/charts/PlotConfiguratorDrawer';
+import { ApprovalQueueCard } from '@/components/trading/ApprovalQueueCard';
 import { freqtradeApi } from '@/core/api/freqtradeApi';
 import type { PairHistory, PlotConfig, TradeSchema } from '@/core/api/types';
 import {
@@ -591,6 +592,13 @@ export function TradePage() {
               </Group>
             </Group>
           </Card>
+
+          <ApprovalQueueCard
+            botId={activeBotId}
+            onDecisionSettled={() => {
+              void refreshLiveSnapshot(activeBotId);
+            }}
+          />
 
           {/* Layout views */}
           {tradeLayout === 'split' ? (

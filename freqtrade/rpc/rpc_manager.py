@@ -1,9 +1,10 @@
 """This module contains class to manage RPC communications (Telegram, API, ...)"""
 
+import itertools
 import logging
 import time
 from collections import deque
-from queue import Empty, Queue
+from queue import Empty, PriorityQueue
 from threading import RLock, Thread
 
 from freqtrade.constants import Config
@@ -16,6 +17,39 @@ logger = logging.getLogger(__name__)
 
 NOTIFICATION_MODULE_NAMES: frozenset[str] = frozenset({"telegram", "discord", "webhook"})
 
+_P0_TYPES: frozenset[RPCMessageType] = frozenset(
+    {
+        RPCMessageType.LIQUIDATION_WARNING,
+        RPCMessageType.PROTECTION_TRIGGER,
+        RPCMessageType.PROTECTION_TRIGGER_GLOBAL,
+        RPCMessageType.EXCEPTION,
+    }
+)
+_P1_TYPES: frozenset[RPCMessageType] = frozenset(
+    {
+        RPCMessageType.ENTRY,
+        RPCMessageType.ENTRY_FILL,
+        RPCMessageType.EXIT,
+        RPCMessageType.EXIT_FILL,
+        RPCMessageType.WARNING,
+    }
+)
+_SENTINEL_PRIORITY = 99
+
+_QueueItem = tuple[int, int, RPCSendMsg | None]
+
+
+def _message_priority(msg: RPCSendMsg) -> int:
+    """Assign delivery priority: P0=urgent approval/risk, P1=fills/warnings, P2=routine."""
+    if isinstance(msg, dict) and isinstance(msg.get("approval_signal"), dict):
+        return 0
+    msg_type = msg.get("type") if isinstance(msg, dict) else None
+    if msg_type in _P0_TYPES:
+        return 0
+    if msg_type in _P1_TYPES:
+        return 1
+    return 2
+
 
 class RPCManager:
     """Class to manage RPC objects (Telegram, API, ...)"""
@@ -24,8 +58,9 @@ class RPCManager:
         """Initializes all enabled rpc modules"""
         self._reload_lock = RLock()
         self._lock = RLock()
+        self._seq = itertools.count()
         self.registered_modules: list[RPCHandler] = []
-        self._queues: dict[str, Queue[RPCSendMsg | None]] = {}
+        self._queues: dict[str, PriorityQueue[_QueueItem]] = {}
         self._workers: dict[str, Thread] = {}
         self._rpc = RPC(freqtrade)
         config = freqtrade.config
@@ -142,7 +177,7 @@ class RPCManager:
         """
         with self._lock:
             if mod._use_queue:
-                q: Queue[RPCSendMsg | None] = Queue()
+                q: PriorityQueue[_QueueItem] = PriorityQueue()
                 worker = Thread(
                     target=self._worker, args=(mod, q), name=f"FTRPC-{mod.name}", daemon=True
                 )
@@ -151,10 +186,10 @@ class RPCManager:
                 worker.start()
             self.registered_modules.append(mod)
 
-    def _worker(self, mod: RPCHandler, q: "Queue[RPCSendMsg | None]") -> None:
-        """Deliver queued messages to the given module until the stop sentinel (None) is received"""
+    def _worker(self, mod: RPCHandler, q: "PriorityQueue[_QueueItem]") -> None:
+        """Deliver queued messages by priority until the stop sentinel (None) is received."""
         while True:
-            msg = q.get()
+            _, _, msg = q.get()
             try:
                 if msg is None:
                     return
@@ -174,16 +209,17 @@ class RPCManager:
     def _dispatch_snapshot(
         self,
         mod: RPCHandler,
-        q: "Queue[RPCSendMsg | None] | None",
+        q: "PriorityQueue[_QueueItem] | None",
         msg: RPCSendMsg,
     ) -> None:
-        """Send a message to a module using an atomically snapshotted queue reference."""
+        """Send a message to a module using an atomically snapshotted priority queue reference."""
         if mod._use_queue:
             if q is None:
                 logger.debug("Skipping message for detached queued RPC module %s", mod.name)
                 return
             # Shallow copy - handlers may modify the message, and it's shared across threads.
-            q.put(msg.copy())
+            priority = _message_priority(msg)
+            q.put((priority, next(self._seq), msg.copy()))
             if (size := q.qsize()) > 0 and size % 100 == 0:
                 # Warn if a queue has 100 messages pending
                 logger.warning(f"RPC module {mod.name} is slow - {size} messages pending.")
@@ -196,7 +232,9 @@ class RPCManager:
             q = self._queues.get(mod.name)
         self._dispatch_snapshot(mod, q, msg)
 
-    def _snapshot_modules(self) -> list[tuple[RPCHandler, "Queue[RPCSendMsg | None] | None"]]:
+    def _snapshot_modules(
+        self,
+    ) -> list[tuple[RPCHandler, "PriorityQueue[_QueueItem] | None"]]:
         with self._lock:
             return [(mod, self._queues.get(mod.name)) for mod in self.registered_modules]
 
@@ -210,8 +248,7 @@ class RPCManager:
         for q in queues:
             q.join()
 
-    @staticmethod
-    def _discard_pending(q: "Queue[RPCSendMsg | None]") -> int:
+    def _discard_pending(self, q: "PriorityQueue[_QueueItem]") -> int:
         """
         Remove all pending messages from the queue, leaving only the stop sentinel.
         :return: Number of discarded messages
@@ -219,17 +256,17 @@ class RPCManager:
         discarded = 0
         while True:
             try:
-                msg = q.get_nowait()
+                _, _, msg = q.get_nowait()
             except Empty:
                 break
             q.task_done()
             discarded += msg is not None
-        q.put(None)
+        q.put((_SENTINEL_PRIORITY, next(self._seq), None))
         return discarded
 
     def _stop_selected_workers(
         self,
-        queues: dict[str, Queue[RPCSendMsg | None]],
+        queues: dict[str, PriorityQueue[_QueueItem]],
         workers: dict[str, Thread],
     ) -> None:
         """
@@ -238,7 +275,7 @@ class RPCManager:
         messages are discarded and the message currently being sent gets another 10 seconds.
         """
         for q in queues.values():
-            q.put(None)
+            q.put((_SENTINEL_PRIORITY, next(self._seq), None))
         deadline = time.monotonic() + 10
         for name, worker in workers.items():
             worker.join(timeout=max(deadline - time.monotonic(), 0))

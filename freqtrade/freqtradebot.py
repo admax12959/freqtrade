@@ -53,6 +53,7 @@ from freqtrade.plugins.pairlistmanager import PairListManager
 from freqtrade.plugins.protectionmanager import ProtectionManager
 from freqtrade.resolvers import ExchangeResolver, StrategyResolver
 from freqtrade.rpc import RPCManager
+from freqtrade.rpc.approval import SignalApprovalManager
 from freqtrade.rpc.external_message_consumer import ExternalMessageConsumer
 from freqtrade.rpc.rpc_types import (
     ProfitLossStr,
@@ -71,6 +72,26 @@ from freqtrade.wallets import Wallets
 
 
 logger = logging.getLogger(__name__)
+
+_HARD_SAFETY_EXIT_TYPES: frozenset[ExitType] = frozenset(
+    {
+        ExitType.STOP_LOSS,
+        ExitType.STOPLOSS_ON_EXCHANGE,
+        ExitType.TRAILING_STOP_LOSS,
+        ExitType.EMERGENCY_EXIT,
+        ExitType.LIQUIDATION,
+    }
+)
+_PRIVILEGED_EXIT_REASON_STRINGS: frozenset[str] = frozenset(
+    {
+        "stop_loss",
+        "stoploss_on_exchange",
+        "trailing_stop_loss",
+        "emergency_exit",
+        "liquidation",
+        "force_exit",
+    }
+)
 
 
 class LiquidationDistance(NamedTuple):
@@ -132,6 +153,7 @@ class FreqtradeBot(LoggingMixin):
 
             # Pre-initialize optional subsystems before RPCManager starts API/Telegram threads
             self.llm: LLMManager | None = None
+            self.approval_manager: SignalApprovalManager = SignalApprovalManager(self.config)
 
             # RPC runs in separate threads, can start handling external commands just after
             # initialization, even before Freqtradebot has a chance to start its throttling,
@@ -139,8 +161,10 @@ class FreqtradeBot(LoggingMixin):
             # the initial state of the bot.
             # Keep this at the end of this initialization method.
             self.rpc: RPCManager = RPCManager(self)
+            self.approval_manager.attach_rpc_manager(self.rpc)
 
             self.dataprovider = DataProvider(self.config, self.exchange, rpc=self.rpc)
+            self.dataprovider._set_approval_manager(self.approval_manager)
             self.pairlists = PairListManager(self.exchange, self.config, self.dataprovider)
 
             self.dataprovider.add_pairlisthandler(self.pairlists)
@@ -1137,8 +1161,13 @@ class FreqtradeBot(LoggingMixin):
         amount = (stake_amount / enter_limit_requested) * leverage
         order_type = ordertype or self.strategy.order_types["entry"]
 
-        if mode == "initial" and not strategy_safe_wrapper(
-            self.strategy.confirm_trade_entry, default_retval=True
+        manual_approval = bool(
+            self.config.get("manual_approval_required", False)
+            and self.config.get("runmode") in TRADE_MODES
+        )
+        should_confirm_entry = mode == "initial" or (manual_approval and mode == "pos_adjust")
+        if should_confirm_entry and not strategy_safe_wrapper(
+            self.strategy.confirm_trade_entry, default_retval=not manual_approval
         )(
             pair=pair,
             order_type=order_type,
@@ -2334,29 +2363,67 @@ class FreqtradeBot(LoggingMixin):
 
         limit = self.get_valid_price(custom_exit_price, proposed_limit_rate)
 
-        # First cancelling stoploss on exchange ...
-        trade = self.cancel_stoploss_on_exchange(trade, allow_nonblocking=True)
-
+        manual_approval = bool(
+            self.config.get("manual_approval_required", False)
+            and self.config.get("runmode") in TRADE_MODES
+        )
         amount = self._safe_exit_amount(trade, trade.pair, sub_trade_amt or trade.amount)
         time_in_force = self.strategy.order_time_in_force["exit"]
 
-        if (
-            exit_check.exit_type != ExitType.LIQUIDATION
-            and not sub_trade_amt
-            and not strategy_safe_wrapper(self.strategy.confirm_trade_exit, default_retval=True)(
+        if manual_approval:
+            # Fail-closed BEFORE cancelling exchange stoploss; prevent strategy/custom exit spoofing
+            safe_exit_reason = exit_reason
+            is_privileged_type = (
+                exit_check.exit_type in _HARD_SAFETY_EXIT_TYPES
+                or exit_check.exit_type == ExitType.FORCE_EXIT
+            )
+            if (
+                not is_privileged_type
+                and str(exit_reason or "").strip() in _PRIVILEGED_EXIT_REASON_STRINGS
+            ):
+                safe_exit_reason = f"strategy_signal:{exit_reason}"
+
+            if exit_check.exit_type != ExitType.LIQUIDATION and not strategy_safe_wrapper(
+                self.strategy.confirm_trade_exit, default_retval=False
+            )(
                 pair=trade.pair,
                 trade=trade,
                 order_type=order_type,
                 amount=amount,
                 rate=limit,
                 time_in_force=time_in_force,
-                exit_reason=exit_reason,
-                sell_reason=exit_reason,  # sellreason -> compatibility
+                exit_reason=safe_exit_reason,
+                sell_reason=safe_exit_reason,
                 current_time=datetime.now(UTC),
-            )
-        ):
-            logger.info(f"User denied exit for {trade.pair}.")
-            return False
+            ):
+                logger.info(f"User denied exit for {trade.pair}.")
+                return False
+
+            # Only cancel exchange STOP_MARKET after exit has been explicitly authorized
+            trade = self.cancel_stoploss_on_exchange(trade, allow_nonblocking=True)
+        else:
+            # First cancelling stoploss on exchange ...
+            trade = self.cancel_stoploss_on_exchange(trade, allow_nonblocking=True)
+
+            if (
+                exit_check.exit_type != ExitType.LIQUIDATION
+                and not sub_trade_amt
+                and not strategy_safe_wrapper(
+                    self.strategy.confirm_trade_exit, default_retval=True
+                )(
+                    pair=trade.pair,
+                    trade=trade,
+                    order_type=order_type,
+                    amount=amount,
+                    rate=limit,
+                    time_in_force=time_in_force,
+                    exit_reason=exit_reason,
+                    sell_reason=exit_reason,  # sellreason -> compatibility
+                    current_time=datetime.now(UTC),
+                )
+            ):
+                logger.info(f"User denied exit for {trade.pair}.")
+                return False
 
         if trade.has_open_orders and self.handle_similar_open_order(
             trade, limit, amount, trade.exit_side

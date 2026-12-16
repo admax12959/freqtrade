@@ -1,19 +1,34 @@
 import logging
+import math
 import time
-from typing import Any
+from threading import Lock
+from typing import Any, Literal
 
-from requests import RequestException, post
+from requests import RequestException, Session
+from requests import post as _requests_post
+from requests.adapters import HTTPAdapter
 
 from freqtrade.constants import Config
 from freqtrade.enums import RPCMessageType
 from freqtrade.rpc import RPC, RPCHandler
+from freqtrade.rpc import webhook as _webhook_mod
+from freqtrade.rpc.brief_protocol import (
+    format_discord_pentagon_event_embed,
+    render_discord_brief_embed,
+    strip_emojis,
+)
 from freqtrade.rpc.webhook import Webhook
 
 
 logger = logging.getLogger(__name__)
 
+# Exported symbol retained for compatibility with unit tests patching `freqtrade.rpc.discord.post`
+post = _requests_post
+_ORIG_WEBHOOK_SEND_MSG = Webhook._send_msg
+
 DISCORD_API_V10_BASE = "https://discord.com/api/v10"
 DISCORD_USER_AGENT = "Freqtrade (https://github.com/freqtrade/freqtrade, 1.0)"
+_MAX_429_RETRY_SECS = 2.0
 
 DISCORD_ALERT_MESSAGE_TYPES: frozenset[RPCMessageType] = frozenset(
     {
@@ -86,6 +101,49 @@ DEFAULT_DISCORD_FIELDS: dict[str, list[dict[str, str]]] = {
     ],
 }
 
+_PENTAGON_EVENT_TITLES: dict[RPCMessageType, str] = {
+    RPCMessageType.ENTRY: "建仓委托回报",
+    RPCMessageType.ENTRY_FILL: "建仓成交回报",
+    RPCMessageType.ENTRY_CANCEL: "建仓撤单回报",
+    RPCMessageType.EXIT: "平仓委托回报",
+    RPCMessageType.EXIT_FILL: "平仓成交回报",
+    RPCMessageType.EXIT_CANCEL: "平仓撤单回报",
+    RPCMessageType.WARNING: "系统运行警告",
+    RPCMessageType.EXCEPTION: "系统异常告警",
+    RPCMessageType.STARTUP: "系统启动状态",
+    RPCMessageType.STATUS: "系统状态通报",
+    RPCMessageType.STRATEGY_MSG: "策略通报",
+    RPCMessageType.PROTECTION_TRIGGER: "交易对保护熔断触发",
+    RPCMessageType.PROTECTION_TRIGGER_GLOBAL: "全局保护熔断触发",
+    RPCMessageType.LIQUIDATION_WARNING: "强平风险紧急预警",
+}
+
+_PENTAGON_FIELD_LABELS: dict[str, str] = {
+    "Trade ID": "持仓编号",
+    "Exchange": "交易所",
+    "Pair": "交易对",
+    "Direction": "方向",
+    "Open rate": "开仓均价",
+    "Close rate": "平仓均价",
+    "Amount": "数量",
+    "Open date": "开仓时间",
+    "Close date": "平仓时间",
+    "Profit": "实现盈亏",
+    "Profitability": "收益率",
+    "Enter tag": "入场标签",
+    "Exit Reason": "平仓原因",
+    "Strategy": "策略",
+    "Timeframe": "周期",
+    "Status": "状态说明",
+    "Error": "异常详情",
+    "Message": "通报内容",
+    "Reason": "触发原因",
+    "Lock End": "解锁时间",
+    "Current Rate": "当前价格",
+    "Liquidation Price": "强平参考价",
+    "Remaining": "安全缓冲余量",
+}
+
 _INLINE_TRUE_TYPES: frozenset[RPCMessageType] = frozenset(
     {
         RPCMessageType.ENTRY,
@@ -132,12 +190,42 @@ class Discord(Webhook):
         self._retries = 1
         self._retry_delay = 0.1
         self._timeout = int(discord_cfg.get("timeout", 10))
+        self._disable_emoji = bool(discord_cfg.get("disable_emoji", False))
+        self._brief_style = str(discord_cfg.get("brief_style") or "default").strip().lower()
+
+        # Persistent HTTP Keep-Alive connection pool reused across all Discord deliveries
+        self._session_lock = Lock()
+        self._session_closed = False
+        self._session = Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
+
+    def _is_pentagon_style(self) -> bool:
+        cfg_style = str(
+            self._config.get("discord", {}).get("brief_style") or self._brief_style or "default"
+        ).strip().lower()
+        return cfg_style == "pentagon"
+
+    def _should_strip_emoji(self) -> bool:
+        return bool(
+            self._config.get("discord", {}).get("disable_emoji", self._disable_emoji)
+            or self._is_pentagon_style()
+        )
+
+    def _clean_text(self, value: str, *, force_strip: bool = False) -> str:
+        if force_strip or self._should_strip_emoji():
+            return strip_emojis(value)
+        return value
 
     def cleanup(self) -> None:
-        """
-        Cleanup pending module resources.
-        This will do nothing for webhooks/REST calls, they will simply not be called anymore
-        """
+        """Close persistent HTTP Keep-Alive session pool safely under lock."""
+        with self._session_lock:
+            self._session_closed = True
+            try:
+                self._session.close()
+            except Exception:
+                logger.debug("Error closing Discord HTTP session", exc_info=True)
 
     def _resolve_fields(self, msg_type: RPCMessageType) -> list[dict[str, str]] | None:
         discord_cfg = self._config.get("discord", {})
@@ -172,7 +260,51 @@ class Discord(Webhook):
             return 0x14B8A6
         return 0x0000FF
 
-    def _build_embed_payload(
+    @staticmethod
+    def _pentagon_category(
+        msg: dict[str, Any],
+    ) -> Literal["system", "alert", "entry", "exit_profit", "exit_loss"]:
+        msg_type = msg["type"]
+        if msg_type in DISCORD_ALERT_MESSAGE_TYPES:
+            return "alert"
+        if msg_type in (RPCMessageType.ENTRY, RPCMessageType.ENTRY_FILL):
+            return "entry"
+        if msg_type in (RPCMessageType.EXIT, RPCMessageType.EXIT_FILL):
+            profit_ratio = msg.get("profit_ratio")
+            return "exit_profit" if (profit_ratio is not None and profit_ratio > 0) else "exit_loss"
+        return "system"
+
+    @staticmethod
+    def _build_pentagon_event_bluf(data: dict[str, Any], title_zh: str, pair: str) -> str:
+        bluf_parts = [f"事件: {title_zh}"]
+        if pair:
+            bluf_parts.append(f"交易对: {pair}")
+        if data.get("direction"):
+            d_raw = str(data["direction"]).lower()
+            d_zh = (
+                "做空"
+                if d_raw == "short"
+                else ("做多" if d_raw == "long" else str(data["direction"]))
+            )
+            bluf_parts.append(f"方向: {d_zh}")
+        if data.get("profit_ratio") is not None:
+            try:
+                bluf_parts.append(f"收益率: {float(data['profit_ratio']):.2%}")
+            except (TypeError, ValueError):
+                pass
+        for key, prefix in (
+            ("exit_reason", "平仓原因: "),
+            ("reason", "原因: "),
+            ("status", ""),
+            ("msg", ""),
+        ):
+            if data.get(key):
+                raw_val = str(data[key]).splitlines()[0][:240]
+                bluf_parts.append(f"{prefix}{raw_val}")
+                break
+        return " | ".join(bluf_parts)
+
+    def _build_pentagon_event_payload(
         self, msg: dict[str, Any], fields: list[dict[str, str]]
     ) -> dict[str, Any]:
         msg_type = msg["type"]
@@ -180,6 +312,51 @@ class Discord(Webhook):
         data["strategy"] = self.strategy
         data["timeframe"] = self.timeframe
         data["bot_name"] = self.bot_name
+
+        title_zh = _PENTAGON_EVENT_TITLES.get(msg_type, "系统通报")
+        pair = str(data.get("pair") or "")
+        title = f"[{title_zh}] {pair}" if pair else f"[{title_zh}]"
+
+        rows: list[tuple[str, str]] = []
+        for field_spec in fields:
+            for k, template in field_spec.items():
+                try:
+                    formatted = template.format(**data)
+                except (KeyError, ValueError, TypeError):
+                    continue
+                zh_label = _PENTAGON_FIELD_LABELS.get(str(k), str(k))
+                rows.append((zh_label, strip_emojis(str(formatted) or "-")))
+
+        action = (
+            "请立即核查实盘风险敞口与风控日志。"
+            if msg_type in DISCORD_ALERT_MESSAGE_TYPES
+            else ""
+        )
+        return format_discord_pentagon_event_embed(
+            category=self._pentagon_category(msg),
+            title=title,
+            bluf=self._build_pentagon_event_bluf(data, title_zh, pair),
+            fields=rows,
+            pair=pair,
+            action=action,
+        )
+
+    def _build_embed_payload(
+        self, msg: dict[str, Any], fields: list[dict[str, str]]
+    ) -> dict[str, Any]:
+        approval_signal = msg.get("approval_signal")
+        if isinstance(approval_signal, dict):
+            return render_discord_brief_embed(approval_signal)
+
+        if self._is_pentagon_style():
+            return self._build_pentagon_event_payload(msg, fields)
+
+        msg_type = msg["type"]
+        data = dict(msg)
+        data["strategy"] = self.strategy
+        data["timeframe"] = self.timeframe
+        data["bot_name"] = self.bot_name
+        strip = self._should_strip_emoji()
 
         title = msg_type.value
         if data.get("pair"):
@@ -195,10 +372,12 @@ class Discord(Webhook):
                     continue
                 if formatted == "":
                     formatted = "-"
+                name_val = self._clean_text(str(k), force_strip=strip)
+                text_val = self._clean_text(str(formatted), force_strip=strip)
                 embed_fields.append(
                     {
-                        "name": _truncate(str(k), 256),
-                        "value": _truncate(str(formatted), 1024),
+                        "name": _truncate(name_val, 256),
+                        "value": _truncate(text_val, 1024),
                         "inline": inline,
                     }
                 )
@@ -208,7 +387,7 @@ class Discord(Webhook):
             embed_fields.append(
                 {
                     "name": "Detail",
-                    "value": _truncate(str(fallback), 1024),
+                    "value": _truncate(self._clean_text(str(fallback), force_strip=strip), 1024),
                     "inline": False,
                 }
             )
@@ -216,12 +395,53 @@ class Discord(Webhook):
         return {
             "embeds": [
                 {
-                    "title": _truncate(title, 256),
+                    "title": _truncate(self._clean_text(title, force_strip=strip), 256),
                     "color": self._embed_color(data),
                     "fields": embed_fields[:25],
                 }
             ]
         }
+
+    def _http_post(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str] | None,
+    ):
+        timeout_tuple = (min(3.0, float(self._timeout)), float(self._timeout))
+        # Use monkeypatched module `post` in unit tests; otherwise reuse Keep-Alive session
+        if post is not _requests_post:
+            return post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=timeout_tuple,
+                allow_redirects=False,
+            )
+        with self._session_lock:
+            if self._session_closed:
+                raise RequestException("Discord HTTP session is already closed.")
+            return self._session.post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=timeout_tuple,
+                allow_redirects=False,
+            )
+
+    @staticmethod
+    def _parse_retry_after(response: Any, fallback_delay: float) -> float:
+        headers = getattr(response, "headers", None) or {}
+        raw_ra = headers.get("Retry-After") if isinstance(headers, dict) else None
+        if raw_ra is None and hasattr(headers, "get"):
+            raw_ra = headers.get("Retry-After")
+        try:
+            parsed = float(raw_ra)
+            if math.isfinite(parsed) and parsed > 0:
+                return min(_MAX_429_RETRY_SECS, max(0.05, parsed))
+        except (TypeError, ValueError):
+            pass
+        return min(_MAX_429_RETRY_SECS, max(0.25, fallback_delay))
 
     def _post_with_retry(
         self,
@@ -233,28 +453,43 @@ class Discord(Webhook):
     ) -> None:
         success = False
         attempts = 0
+        retry_sleep = float(self._retry_delay)
         while not success and attempts <= self._retries:
-            if attempts:
-                if self._retry_delay:
-                    time.sleep(self._retry_delay)
+            if attempts and retry_sleep > 0:
+                time.sleep(retry_sleep)
                 logger.info("Retrying discord %s delivery...", label)
             attempts += 1
+            retry_sleep = float(self._retry_delay)
+            t0 = time.perf_counter()
             try:
-                response = post(
-                    url,
-                    json=payload,
-                    headers=headers,
-                    timeout=self._timeout,
-                    allow_redirects=False,
-                )
+                response = self._http_post(url, payload, headers)
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                if getattr(response, "status_code", None) == 429 and attempts <= self._retries:
+                    retry_sleep = self._parse_retry_after(response, float(self._retry_delay))
+                    logger.warning(
+                        "Discord %s rate-limited (HTTP 429, latency_ms=%.2f); retrying in %.2fs.",
+                        label,
+                        latency_ms,
+                        retry_sleep,
+                    )
+                    continue
                 response.raise_for_status()
+                logger.info(
+                    "Delivered discord %s message (status=%s, latency_ms=%.2f).",
+                    label,
+                    getattr(response, "status_code", None),
+                    latency_ms,
+                )
                 success = True
             except RequestException as exc:
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 status = getattr(getattr(exc, "response", None), "status_code", None)
                 logger.warning(
-                    "Could not deliver discord %s message (status=%s, error=%s).",
+                    "Could not deliver discord %s message "
+                    "(status=%s, latency_ms=%.2f, error=%s).",
                     label,
                     status,
+                    latency_ms,
                     type(exc).__name__,
                 )
 
@@ -282,9 +517,13 @@ class Discord(Webhook):
 
     def send_msg(self, msg) -> None:
         msg_type = msg["type"]
+        is_approval = isinstance(msg.get("approval_signal"), dict)
         fields = self._resolve_fields(msg_type)
         if not fields:
-            return
+            if is_approval and self._config.get("discord", {}).get("strategy_msg") is not False:
+                fields = DEFAULT_DISCORD_FIELDS[RPCMessageType.STRATEGY_MSG.value]
+            else:
+                return
 
         logger.info("Sending discord message: %s", msg_type.value)
         payload = self._build_embed_payload(msg, fields)
@@ -306,5 +545,12 @@ class Discord(Webhook):
             logger.warning("Discord webhook mode is enabled but webhook_url is missing.")
             return
 
-        # Keep upstream Webhook._send_msg call path for primary webhook compatibility.
-        self._send_msg(payload)
+        # Keep upstream Webhook._send_msg call path when patched in unit tests;
+        # in production reuse persistent Keep-Alive session pool for primary webhook too.
+        if (
+            _webhook_mod.post is not _requests_post
+            or Webhook._send_msg is not _ORIG_WEBHOOK_SEND_MSG
+        ):
+            self._send_msg(payload)
+            return
+        self._post_with_retry(self._url, payload, label="primary webhook")

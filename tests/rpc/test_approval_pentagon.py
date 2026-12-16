@@ -1,0 +1,1501 @@
+"""Comprehensive tests for Human-in-the-Loop Manual Approval Gate, Pentagon BLUF Protocol,
+4-Tier Position Sizing, PriorityQueue P0 Preemption, and Persistent Discord Keep-Alive Pool.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import threading
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+from requests.auth import _basic_auth_str
+from telegram import CallbackQuery, Chat, Message, Update, User
+from telegram.constants import ParseMode
+
+from freqtrade.configuration.config_validation import validate_config_schema
+from freqtrade.enums import ExitCheckTuple, ExitType, RPCMessageType, RunMode, SignalDirection
+from freqtrade.llm.types import ErrorClass, LLMDecision
+from freqtrade.rpc import RPC, RPCException, RPCHandler, RPCManager
+from freqtrade.rpc.api_server import ApiServer
+from freqtrade.rpc.api_server.api_notifications import _build_discord_test_embed
+from freqtrade.rpc.approval import (
+    PENTAGON_COLOR_ALERT,
+    PENTAGON_COLOR_EXIT,
+    PENTAGON_COLOR_LONG,
+    PENTAGON_COLOR_SHORT,
+    PENTAGON_COLOR_SYSTEM,
+    BriefMetric,
+    PendingSignal,
+    SignalApprovalManager,
+    build_decision_brief,
+    compute_sizing_options,
+    contains_emoji,
+    format_pentagon_brief,
+    format_pentagon_notification,
+    parse_position_size_arg,
+    render_discord_brief_embed,
+    render_plain_brief,
+    render_telegram_brief,
+    strip_emojis,
+)
+from freqtrade.rpc.brief_protocol import (
+    DISCORD_FIELD_MAX,
+    DISCORD_TOTAL_EMBED_MAX,
+    TELEGRAM_HTML_MAX,
+    _embed_char_length,
+)
+from freqtrade.rpc.discord import Discord
+from freqtrade.rpc.notifications_store import (
+    apply_stored_notifications_to_config,
+    save_discord_config,
+    save_telegram_config,
+)
+from tests.conftest import get_patched_freqtradebot
+from tests.rpc.test_rpc_telegram import get_telegram_testobject
+
+
+_TEST_USER = "FreqTrader"
+_TEST_PASS = "SuperSecurePassword1!"
+_JWT_SECRET_KEY = "99980ff8fcf77f21ef610adb46b788c505b8483897bc26203b5591eefe0d15"
+
+_CONTRACT_SIGNAL_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "kind",
+        "pair",
+        "side",
+        "trade_id",
+        "ref_price",
+        "stake_amount",
+        "leverage",
+        "notional",
+        "stoploss_price",
+        "take_profit_price",
+        "timeframe",
+        "entry_tag",
+        "confidence",
+        "risk_scale",
+        "reasoning",
+        "trace_id",
+        "ta_summary",
+        "account_summary",
+        "risk_note",
+        "brief_text",
+        "created_at",
+        "expires_at",
+        "ttl_remaining_secs",
+        "available_margin",
+        "sizing_options",
+        "bluf",
+        "strategy_name",
+        "status",
+        "decision_note",
+        "executed_trade_id",
+    }
+)
+
+
+def _auth_headers() -> dict[str, str]:
+    return {
+        "Authorization": _basic_auth_str(_TEST_USER, _TEST_PASS),
+        "content-type": "application/json",
+    }
+
+
+def _load_qwen_strategy_class():
+    strat_path = (
+        Path(__file__).resolve().parents[2]
+        / "user_data"
+        / "strategies"
+        / "QwenBinancePerpsStrategy.py"
+    )
+    spec = importlib.util.spec_from_file_location("qwen_perps_strategy_mod", strat_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.QwenBinancePerpsStrategy
+
+
+def _make_sample_signal(
+    *,
+    kind: str = "entry",
+    side: str = "long",
+    trade_id: int | None = None,
+    reasoning: str = "🔥 均线多头排列, RSI 处于健康区间 ✅",
+) -> PendingSignal:
+    now = datetime(2026, 12, 16, 9, 15, 0, tzinfo=UTC)
+    sizing = compute_sizing_options(37.03, 3.0, min_notional=50.0) if kind == "entry" else []
+    sig = PendingSignal(
+        id="SIG-7F2A",
+        kind=kind,  # type: ignore[arg-type]
+        pair="BTC/USDT:USDT",
+        side=side,
+        trade_id=trade_id,
+        ref_price=87420.5,
+        stake_amount=18.0,
+        leverage=3.0,
+        notional=54.0,
+        stoploss_price=84797.89,
+        take_profit_price=90043.12,
+        timeframe="5m",
+        entry_tag="ta_ema_momentum_long" if kind == "entry" else "llm_risk_exit",
+        confidence=0.74,
+        risk_scale=0.8,
+        reasoning=strip_emojis(reasoning),
+        trace_id="093b2873",
+        ta_summary="EMA9 > EMA21 | RSI(14)=61.4 | ADX(14)=28.7 | ATR=312.4",
+        account_summary="可用保证金 37.03 USDT | 当前持仓 0/2",
+        risk_note="硬止损 -3.0% (STOP_MARKET) | 人工批准前严禁自动建仓。",
+        brief_text="",
+        created_at=now,
+        expires_at=now + timedelta(seconds=300),
+        available_margin=37.03,
+        min_notional=50.0,
+        sizing_options=sizing,
+        strategy_name="QwenBinancePerpsStrategy",
+    )
+    sig.brief_text = format_pentagon_brief(sig)
+    return sig
+
+
+# --- 1. Emoji Stripping, Pentagon Chinese Structure & Strategy-Agnostic Protocol ---
+
+
+def test_strip_and_contains_emoji_comprehensive():
+    samples = [
+        "🔥 BTC/USDT:USDT 📈",
+        "✅ <b>Binance:</b> New Trade",
+        "⚠️ *Warning:* `margin low` 🚨",
+        "🔵 Entry 💰 1️⃣ 🚀 ✳️ ❌ \uFE0F",
+        "👨‍👩‍👧‍👦 family zwj test",
+    ]
+    for s in samples:
+        assert contains_emoji(s) is True
+        cleaned = strip_emojis(s)
+        assert contains_emoji(cleaned) is False
+        assert "\uFE0F" not in cleaned
+        assert "\u200D" not in cleaned
+
+    assert strip_emojis("\N{WARNING SIGN} *Warning:* `foo`") == "*Warning:* `foo`"
+    assert strip_emojis("\N{CHECK MARK} <b>Binance:</b> New Trade") == "<b>Binance:</b> New Trade"
+    clean_zh = "BTC/USDT:USDT — 拟议做多 | EMA9 > EMA21 | STOP_MARKET"
+    assert contains_emoji(clean_zh) is False
+    assert strip_emojis(clean_zh) == clean_zh
+
+
+@pytest.mark.parametrize(
+    "kind,side,trade_id,expected_header",
+    [
+        ("entry", "long", None, "[决策简报 // SIG-7F2A] BTC/USDT:USDT — 拟议做多"),
+        ("entry", "short", None, "[决策简报 // SIG-7F2A] BTC/USDT:USDT — 拟议做空"),
+        ("exit", "long", 42, "[决策简报 // SIG-7F2A] BTC/USDT:USDT — 拟议平仓"),
+    ],
+)
+def test_pentagon_brief_chinese_structure_and_zero_emoji(kind, side, trade_id, expected_header):
+    sig = _make_sample_signal(kind=kind, side=side, trade_id=trade_id)
+    brief = format_pentagon_brief(sig)
+
+    assert contains_emoji(brief) is False
+    assert expected_header in brief
+    assert "一、核心结论 (BLUF)" in brief
+    assert "二、盘面态势与账户敞口" in brief
+    assert "三、模型研判依据" in brief
+    assert "四、四档仓位测算与硬风控" in brief
+    assert "五、请下达决策指令" in brief
+    assert "/approve SIG-7F2A" in brief
+    assert "/reject SIG-7F2A" in brief
+    assert "STOP_MARKET" in brief
+    if kind == "entry":
+        assert "全仓 (100%)" in brief
+        assert "3/4仓 (75%)" in brief
+        assert "半仓 (50%)" in brief
+        assert "1/4仓 (25%)" in brief
+
+
+def test_strategy_agnostic_protocol_and_platform_clamping():
+    # Simulate a completely different strategy (Funding-Rate Arbitrage) with oversized emoji text
+    oversized_reason = "🔥 资金费率套利研判: " + ("高正资金费率维持区间 " * 400) + "✅"
+    brief = build_decision_brief(
+        strategy_name="FundingRateArbStrategy",
+        signal_id="SIG-ARB1",
+        kind="entry",
+        pair="ETH/USDT:USDT",
+        side="short",
+        timeframe="15m",
+        ref_price=3150.0,
+        leverage=2.0,
+        available_margin=100.0,
+        min_notional=20.0,
+        stoploss_price=3213.0,
+        take_profit_price=3087.0,
+        situation_metrics=[
+            BriefMetric("8h资金费率", "+0.045%", group="market"),
+            BriefMetric("期现基差", "+0.22%", group="indicator"),
+            BriefMetric("可用保证金", "100.00 USDT", group="account"),
+        ],
+        assessment_points=[oversized_reason, "🚀 历史 95 分位套利窗口"],
+        risk_warnings=["⚠️ 最大杠杆 2.0x", "硬止损 STOP_MARKET +2.0%"],
+    )
+
+    plain = render_plain_brief(brief)
+    assert contains_emoji(plain) is False
+    assert "8h资金费率=+0.045%" in plain
+
+    # Telegram HTML clamping <= 4000 chars, zero emoji, 2-row 4-tier keyboard
+    tg_html, tg_buttons = render_telegram_brief(brief)
+    assert len(tg_html) <= TELEGRAM_HTML_MAX
+    assert contains_emoji(tg_html) is False
+    assert "<blockquote expandable>" in tg_html
+    assert "</blockquote>" in tg_html
+    assert "<pre>" in tg_html and "</pre>" in tg_html
+    assert len(tg_buttons) == 2
+    assert [cb for _, cb in tg_buttons[0]] == [
+        "approve_sig__SIG-ARB1__100",
+        "approve_sig__SIG-ARB1__75",
+        "approve_sig__SIG-ARB1__50",
+        "approve_sig__SIG-ARB1__25",
+    ]
+    assert tg_buttons[1] == [("驳回放弃", "reject_sig__SIG-ARB1")]
+
+    # Discord Embed 2.0 clamping: <= 1024/field, <= 5800 total, semantic crimson for SHORT
+    embed = render_discord_brief_embed(brief)["embeds"][0]
+    assert embed["color"] == PENTAGON_COLOR_SHORT
+    assert embed["author"]["name"] == "决策简报 | 实盘人工审批 | ETH/USDT:USDT"
+    assert "timestamp" in embed
+    assert _embed_char_length(embed) <= DISCORD_TOTAL_EMBED_MAX
+    for f in embed["fields"]:
+        assert len(f["value"]) <= DISCORD_FIELD_MAX
+        assert contains_emoji(f["name"]) is False
+        assert contains_emoji(f["value"]) is False
+
+
+def test_parse_position_size_aliases_and_notification():
+    assert parse_position_size_arg("100%") == (1.0, None)
+    assert parse_position_size_arg("all") == (1.0, None)
+    assert parse_position_size_arg("75%") == (0.75, None)
+    assert parse_position_size_arg("3/4") == (0.75, None)
+    assert parse_position_size_arg("4/3") == (0.75, None)
+    assert parse_position_size_arg("50%") == (0.5, None)
+    assert parse_position_size_arg("1/2") == (0.5, None)
+    assert parse_position_size_arg("25%") == (0.25, None)
+    assert parse_position_size_arg("1/4") == (0.25, None)
+    assert parse_position_size_arg("25") == (None, 25.0)
+    with pytest.raises(ValueError):
+        parse_position_size_arg("-5")
+    with pytest.raises(ValueError):
+        parse_position_size_arg("invalid")
+
+    msg = format_pentagon_notification(
+        title="🚀 SIG-7F2A 执行回报",
+        bluf="✅ 订单已提交至交易所 💰",
+        fields={"交易对": "BTC/USDT:USDT", "状态": "🔥 已批准"},
+        risk="⚠️ 硬止损 STOP_MARKET 生效",
+        action="无后续操作",
+    )
+    assert contains_emoji(msg) is False
+    assert "一、核心结论 (BLUF)" in msg
+    assert "二、关键数据" in msg
+
+
+# --- 2. SignalApprovalManager Lifecycle, 4-Tier Sizing & Min-Notional Guard ---
+
+
+def test_approval_manager_dedup_cooldown_ttl_and_min_notional_preserves_pending():
+    cfg = {
+        "manual_approval_required": True,
+        "approval_ttl_secs": 120,
+        "approval_cooldown_secs": 300,
+        "tradable_balance_ratio": 0.99,  # Clamped to 0.95 safety cushion
+        "timeframe": "5m",
+    }
+    mock_rpc_mgr = MagicMock()
+    mgr = SignalApprovalManager(cfg, rpc_manager=mock_rpc_mgr)
+    t0 = datetime(2026, 12, 16, 9, 0, 0, tzinfo=UTC)
+
+    sig1, created1 = mgr.submit_signal(
+        kind="entry",
+        pair="BTC/USDT:USDT",
+        side="long",
+        ref_price=87000.0,
+        stake_amount=18.0,
+        leverage=3.0,
+        available_margin=37.03,
+        min_notional=50.0,
+        reasoning="🔥 突破信号 ✅",
+        now=t0,
+    )
+    assert created1 is True and sig1 is not None
+    assert len(sig1.sizing_options) == 4
+    # 37.03 * 0.95 * 0.25 = 8.79 USDT -> notional 26.37 < 50.0 min_notional
+    assert sig1.sizing_options[0]["meets_min_notional"] is True
+    assert sig1.sizing_options[3]["meets_min_notional"] is False
+    assert contains_emoji(sig1.brief_text) is False
+
+    # Undersized 1/4 tier MUST fail min-notional check AND KEEP signal pending!
+    fake_rpc = MagicMock()
+    fake_rpc._freqtrade = SimpleNamespace(
+        wallets=SimpleNamespace(get_free=lambda _: 37.03),
+        exchange=SimpleNamespace(markets={"BTC/USDT:USDT": {"limits": {"cost": {"min": 50.0}}}}),
+    )
+    ok_small, sig_still_pending, detail_small = mgr.approve_and_execute(
+        sig1.id,
+        rpc=fake_rpc,
+        position_fraction=0.25,
+        now=t0 + timedelta(seconds=10),
+    )
+    assert ok_small is False
+    assert sig_still_pending is sig1
+    assert sig1.status == "pending"
+    assert len(mgr.get_pending(now=t0 + timedelta(seconds=10))) == 1
+    assert "低于" in detail_small
+    assert fake_rpc._rpc_force_entry.call_count == 0
+
+    # Immediately approve SAME signal with 50% tier -> succeeds (17.59*3 = 52.77 >= 50)
+    fake_rpc._rpc_force_entry.return_value = SimpleNamespace(id=88)
+    ok_half, sig_done, detail_half = mgr.approve_and_execute(
+        sig1.id,
+        rpc=fake_rpc,
+        position_fraction=0.5,
+        now=t0 + timedelta(seconds=15),
+    )
+    assert ok_half is True
+    assert sig_done is not None and sig_done.status == "approved"
+    assert sig_done.executed_trade_id == 88
+    assert sig_done.stake_amount == pytest.approx(17.59, abs=0.01)
+    assert contains_emoji(detail_half) is False
+
+    # Cooldown suppresses duplicate submission until 300s elapsed
+    suppressed, created_sup = mgr.submit_signal(
+        kind="entry",
+        pair="BTC/USDT:USDT",
+        side="long",
+        ref_price=87100.0,
+        now=t0 + timedelta(seconds=100),
+    )
+    assert created_sup is False and suppressed is None
+
+    # After cooldown expires (301s), fresh signal created and expires after TTL
+    sig_new, created_new = mgr.submit_signal(
+        kind="entry",
+        pair="BTC/USDT:USDT",
+        side="long",
+        ref_price=87200.0,
+        now=t0 + timedelta(seconds=301),
+    )
+    assert created_new is True and sig_new is not None
+    state = mgr.list_state(now=t0 + timedelta(seconds=500))
+    assert state["pending"] == []
+    assert any(r["id"] == sig_new.id and r["status"] == "expired" for r in state["recent"])
+
+
+def test_approval_manager_single_use_tokens_and_reject():
+    cfg = {"manual_approval_required": True, "approval_ttl_secs": 300}
+    mock_rpc_mgr = MagicMock()
+    mgr = SignalApprovalManager(cfg, rpc_manager=mock_rpc_mgr)
+    t0 = datetime(2026, 12, 16, 10, 0, 0, tzinfo=UTC)
+
+    tok = mgr.authorize_token("SIG-ABCD", pair="BTC/USDT:USDT", side="long", ttl_secs=30, now=t0)
+    assert tok == "approved:SIG-ABCD"
+    assert mgr.consume_token(tok, pair="ETH/USDT:USDT", side="long", now=t0) is False
+    assert mgr.consume_token(tok, pair="BTC/USDT:USDT", side="short", now=t0) is False
+    assert mgr.consume_token(tok, pair="BTC/USDT:USDT", side="long", now=t0) is True
+    assert mgr.consume_token(tok, pair="BTC/USDT:USDT", side="long", now=t0) is False
+
+    tok_exp = mgr.authorize_token("SIG-DEAD", pair="BTC/USDT:USDT", side="long", ttl_secs=5, now=t0)
+    assert (
+        mgr.consume_token(
+            tok_exp, pair="BTC/USDT:USDT", side="long", now=t0 + timedelta(seconds=10)
+        )
+        is False
+    )
+
+    sig_exit, _ = mgr.submit_signal(
+        kind="exit",
+        pair="ETH/USDT:USDT",
+        side="short",
+        trade_id=12,
+        ref_price=3100.0,
+        now=t0,
+    )
+    assert sig_exit is not None
+    ok_rej, rej_sig, rej_detail = mgr.reject_signal(sig_exit.id, note="继续持有", now=t0)
+    assert ok_rej is True
+    assert rej_sig is not None and rej_sig.status == "rejected"
+    assert contains_emoji(rej_detail) is False
+    assert contains_emoji(mock_rpc_mgr.send_msg.call_args[0][0]["msg"]) is False
+
+
+# --- 3. Fail-Closed Strategy Entry & Exit Gates (QwenBinancePerpsStrategy) ---
+
+
+def _build_strategy(
+    *,
+    manual_approval_required: bool = True,
+    llm_enabled: bool = True,
+    runmode: RunMode = RunMode.DRY_RUN,
+    decision: LLMDecision | None = None,
+):
+    StrategyCls = _load_qwen_strategy_class()
+    config = {
+        "manual_approval_required": manual_approval_required,
+        "approval_ttl_secs": 300,
+        "approval_cooldown_secs": 300,
+        "stake_currency": "USDT",
+        "max_open_trades": 2,
+        "timeframe": "5m",
+        "llm": {"enabled": llm_enabled},
+    }
+    strat = StrategyCls(config)
+    mgr = SignalApprovalManager(config)
+
+    dp = MagicMock()
+    dp.runmode = runmode
+    dp.get_approval_manager.return_value = mgr
+    dp._exchange = SimpleNamespace(
+        markets={"BTC/USDT:USDT": {"limits": {"cost": {"min": 50.0}}}}
+    )
+    df = pd.DataFrame(
+        [{"ema_fast": 87500.0, "ema_slow": 87100.0, "rsi": 61.4, "adx": 28.7, "atr": 312.4}]
+    )
+    dp.get_analyzed_dataframe.return_value = (df, datetime.now(UTC))
+    if decision is None:
+        decision = LLMDecision(
+            pair="BTC/USDT:USDT",
+            action="long",
+            confidence=0.78,
+            risk_scale=0.8,
+            reason="🔥 顺势突破, 动量延续 ✅",
+            trace_id="trace-001",
+            timestamp_utc=datetime.now(UTC),
+            candle_ts=1700000000,
+            prompt_version="v1",
+            prompt_hash="abcd1234",
+            provider_id="qwen-g4",
+            error_class=ErrorClass.NONE,
+            is_actionable=True,
+        )
+    dp.get_llm_decision.return_value = decision
+    strat.dp = dp
+    strat.wallets = MagicMock()
+    strat.wallets.get_free.return_value = 37.03
+    return strat, mgr, dp
+
+
+def test_strategy_confirm_trade_entry_fail_closed():
+    now = datetime.now(UTC)
+    strat, mgr, dp = _build_strategy(manual_approval_required=True, llm_enabled=True)
+
+    # 1. Automatic signal -> MUST return False and emit protocol-backed Pentagon brief
+    allowed = strat.confirm_trade_entry(
+        pair="BTC/USDT:USDT",
+        order_type="limit",
+        amount=0.0006,
+        rate=87420.5,
+        time_in_force="GTC",
+        current_time=now,
+        entry_tag="ta_ema_momentum_long",
+        side="long",
+    )
+    assert allowed is False
+    pending = mgr.get_pending()
+    assert len(pending) == 1
+    sig = pending[0]
+    assert sig.strategy_name == "QwenBinancePerpsStrategy"
+    assert sig.available_margin == pytest.approx(37.03, abs=0.01)
+    assert len(sig.sizing_options) == 4
+    assert len(sig.situation_metrics) >= 4
+    assert "EMA9 > EMA21" in sig.ta_summary
+    assert "37.03 USDT" in sig.account_summary
+    assert contains_emoji(sig.brief_text) is False
+    dp.record_llm_gate_outcome.assert_called_once()
+    assert dp.record_llm_gate_outcome.call_args.kwargs["gate_outcome"] == "pending_approval"
+
+    # 2. Forged token -> MUST return False and NOT create another brief
+    assert (
+        strat.confirm_trade_entry(
+            pair="BTC/USDT:USDT",
+            order_type="limit",
+            amount=0.0006,
+            rate=87420.5,
+            time_in_force="GTC",
+            current_time=now,
+            entry_tag="approved:SIG-FAKE",
+            side="long",
+        )
+        is False
+    )
+    assert len(mgr.get_pending()) == 1
+
+    # 3. Valid authorized token -> returns True ONCE, then reuse MUST return False
+    token = mgr.authorize_token(sig.id, pair="BTC/USDT:USDT", side="long")
+    assert (
+        strat.confirm_trade_entry(
+            pair="BTC/USDT:USDT",
+            order_type="limit",
+            amount=0.0006,
+            rate=87420.5,
+            time_in_force="GTC",
+            current_time=now,
+            entry_tag=token,
+            side="long",
+        )
+        is True
+    )
+    assert (
+        strat.confirm_trade_entry(
+            pair="BTC/USDT:USDT",
+            order_type="limit",
+            amount=0.0006,
+            rate=87420.5,
+            time_in_force="GTC",
+            current_time=now,
+            entry_tag=token,
+            side="long",
+        )
+        is False
+    )
+
+    # 4. Bare entry_tag="force_entry" WITHOUT an RPC permit MUST fail closed!
+    assert (
+        strat.confirm_trade_entry(
+            pair="BTC/USDT:USDT",
+            order_type="limit",
+            amount=0.0006,
+            rate=87420.5,
+            time_in_force="GTC",
+            current_time=now,
+            entry_tag="force_entry",
+            side="long",
+        )
+        is False
+    )
+
+    # 4b. Scoped RPC force-entry permit works ONCE, then reuse MUST return False!
+    fe_permit = mgr.authorize_force_entry("BTC/USDT:USDT", "long")
+    assert (
+        strat.confirm_trade_entry(
+            pair="BTC/USDT:USDT",
+            order_type="limit",
+            amount=0.0006,
+            rate=87420.5,
+            time_in_force="GTC",
+            current_time=now,
+            entry_tag="force_entry",
+            side="long",
+        )
+        is True
+    )
+    assert (
+        strat.confirm_trade_entry(
+            pair="BTC/USDT:USDT",
+            order_type="limit",
+            amount=0.0006,
+            rate=87420.5,
+            time_in_force="GTC",
+            current_time=now,
+            entry_tag="force_entry",
+            side="long",
+        )
+        is False
+    )
+    mgr.revoke_force_entry(fe_permit)
+
+    # 4c. custom_stake_amount preserves exact operator stake for approved:* and RPC force_entry
+    tok_stake = mgr.authorize_token(sig.id, pair="BTC/USDT:USDT", side="long")
+    assert (
+        strat.custom_stake_amount(
+            pair="BTC/USDT:USDT",
+            current_time=now,
+            current_rate=87420.5,
+            proposed_stake=28.5,
+            min_stake=5.0,
+            max_stake=100.0,
+            leverage=3.0,
+            entry_tag=tok_stake,
+            side="long",
+        )
+        == 28.5
+    )
+    mgr.revoke_token(tok_stake)
+    # Normal auto signal IS scaled by dec.risk_scale (0.8)
+    assert strat.custom_stake_amount(
+        pair="BTC/USDT:USDT",
+        current_time=now,
+        current_rate=87420.5,
+        proposed_stake=28.5,
+        min_stake=5.0,
+        max_stake=100.0,
+        leverage=3.0,
+        entry_tag="ta_ema_momentum_long",
+        side="long",
+    ) == pytest.approx(22.8, abs=0.01)
+
+    # 5. Even with LLM disabled, automatic signal MUST still return False
+    strat_nollm, mgr_nollm, _ = _build_strategy(manual_approval_required=True, llm_enabled=False)
+    assert (
+        strat_nollm.confirm_trade_entry(
+            pair="ETH/USDT:USDT",
+            order_type="limit",
+            amount=0.01,
+            rate=3100.0,
+            time_in_force="GTC",
+            current_time=now,
+            entry_tag="ta_ema_momentum_long",
+            side="long",
+        )
+        is False
+    )
+    assert len(mgr_nollm.get_pending()) == 1
+
+    # 6. Backtesting mode is unaffected
+    strat_bt, _, _ = _build_strategy(manual_approval_required=True, runmode=RunMode.BACKTEST)
+    assert (
+        strat_bt.confirm_trade_entry(
+            pair="BTC/USDT:USDT",
+            order_type="limit",
+            amount=0.001,
+            rate=87000.0,
+            time_in_force="GTC",
+            current_time=now,
+            entry_tag="ta_ema_momentum_long",
+            side="long",
+        )
+        is True
+    )
+
+
+def test_strategy_confirm_trade_exit_blocks_auto_and_preserves_stoploss():
+    now = datetime.now(UTC)
+    strat, mgr, _ = _build_strategy(manual_approval_required=True, llm_enabled=True)
+    fake_trade = SimpleNamespace(
+        id=9,
+        pair="BTC/USDT:USDT",
+        is_short=False,
+        stake_amount=18.0,
+        leverage=3.0,
+        stop_loss=84797.89,
+    )
+
+    for allowed_reason in (
+        "stop_loss",
+        "stoploss_on_exchange",
+        "trailing_stop_loss",
+        "emergency_exit",
+        "liquidation",
+    ):
+        assert (
+            strat.confirm_trade_exit(
+                pair="BTC/USDT:USDT",
+                trade=fake_trade,  # type: ignore[arg-type]
+                order_type="market",
+                amount=0.0006,
+                rate=85000.0,
+                time_in_force="GTC",
+                exit_reason=allowed_reason,
+                current_time=now,
+            )
+            is True
+        )
+    assert len(mgr.get_pending()) == 0
+
+    # Bare/spoofed "force_exit" WITHOUT an RPC exit permit MUST fail closed!
+    assert (
+        strat.confirm_trade_exit(
+            pair="BTC/USDT:USDT",
+            trade=fake_trade,  # type: ignore[arg-type]
+            order_type="market",
+            amount=0.0006,
+            rate=85000.0,
+            time_in_force="GTC",
+            exit_reason="force_exit",
+            current_time=now,
+        )
+        is False
+    )
+    assert len(mgr.get_pending()) == 1
+    mgr._pending.clear()
+    mgr._cooldowns.clear()
+
+    # Scoped RPC force_exit permit succeeds ONCE, then reuse fails closed
+    fx_permit = mgr.authorize_force_exit(9)
+    assert (
+        strat.confirm_trade_exit(
+            pair="BTC/USDT:USDT",
+            trade=fake_trade,  # type: ignore[arg-type]
+            order_type="market",
+            amount=0.0006,
+            rate=85000.0,
+            time_in_force="GTC",
+            exit_reason="force_exit",
+            current_time=now,
+        )
+        is True
+    )
+    mgr.revoke_force_exit(fx_permit)
+    assert len(mgr.get_pending()) == 0
+
+    for blocked_reason in ("exit_signal", "roi", "custom_exit", "llm_risk_exit"):
+        assert (
+            strat.confirm_trade_exit(
+                pair="BTC/USDT:USDT",
+                trade=fake_trade,  # type: ignore[arg-type]
+                order_type="limit",
+                amount=0.0006,
+                rate=89000.0,
+                time_in_force="GTC",
+                exit_reason=blocked_reason,
+                current_time=now,
+            )
+            is False
+        )
+    pending = mgr.get_pending()
+    assert len(pending) == 1
+    assert pending[0].kind == "exit" and pending[0].trade_id == 9
+    assert contains_emoji(pending[0].brief_text) is False
+
+    exit_tok = mgr.authorize_token(pending[0].id, kind="exit", pair="BTC/USDT:USDT", trade_id=9)
+    assert (
+        strat.confirm_trade_exit(
+            pair="BTC/USDT:USDT",
+            trade=fake_trade,  # type: ignore[arg-type]
+            order_type="limit",
+            amount=0.0006,
+            rate=89000.0,
+            time_in_force="GTC",
+            exit_reason=exit_tok,
+            current_time=now,
+        )
+        is True
+    )
+    assert (
+        strat.confirm_trade_exit(
+            pair="BTC/USDT:USDT",
+            trade=fake_trade,  # type: ignore[arg-type]
+            order_type="limit",
+            amount=0.0006,
+            rate=89000.0,
+            time_in_force="GTC",
+            exit_reason=exit_tok,
+            current_time=now,
+        )
+        is False
+    )
+
+
+# --- 4. Discord Embed 2.0, Persistent Keep-Alive Session Pool & HTTP 429 Handling ---
+
+
+def test_discord_pentagon_embed2_session_reuse_429_and_cleanup(default_conf, mocker):
+    conf = default_conf.copy()
+    conf["discord"] = {
+        "enabled": True,
+        "mode": "bot_app",
+        "bot_token": "test-bot-token",
+        "channel_id": "123456789012345678",
+        "alert_channel_id": "987654321098765432",
+        "disable_emoji": True,
+        "brief_style": "pentagon",
+        "strategy_msg": True,
+        "warning": True,
+    }
+    discord = Discord(MagicMock(spec=RPC), conf)
+    session_obj = discord._session
+    ok_resp = MagicMock(status_code=200)
+    ok_resp.raise_for_status = MagicMock()
+    rate_limit_resp = MagicMock(status_code=429, headers={"Retry-After": "0.01"})
+
+    session_post = mocker.patch.object(
+        session_obj, "post", side_effect=[rate_limit_resp, ok_resp, ok_resp]
+    )
+    session_close = mocker.patch.object(session_obj, "close")
+
+    # 1. Approval brief uses persistent Session, recovers from HTTP 429, sends Embed 2.0
+    sig = _make_sample_signal(kind="entry", side="long")
+    discord.send_msg(
+        {
+            "type": RPCMessageType.STRATEGY_MSG,
+            "msg": sig.brief_text,
+            "approval_signal": sig.to_dict(),
+        }
+    )
+    assert session_post.call_count == 2  # 429 + retry succeeded
+    assert session_post.call_args.kwargs["timeout"] == (3.0, 10.0)
+    embed = session_post.call_args.kwargs["json"]["embeds"][0]
+    assert embed["color"] == PENTAGON_COLOR_LONG
+    assert embed["author"]["name"] == "决策简报 | 实盘人工审批 | BTC/USDT:USDT"
+    assert "[决策简报 // SIG-7F2A]" in embed["title"]
+    assert "一、核心结论 (BLUF)" in embed["description"]
+    assert embed["fields"][0]["inline"] is True
+    assert embed["fields"][1]["inline"] is True
+    assert embed["fields"][2]["inline"] is True
+    assert embed["fields"][3]["name"] == "二、盘面态势与账户敞口"
+    assert embed["fields"][4]["name"] == "三、模型研判依据"
+    assert embed["fields"][5]["name"] == "四、四档仓位测算与硬风控"
+    assert embed["fields"][6]["name"] == "五、请下达决策指令"
+    assert "TTL 300s" in embed["footer"]["text"]
+    assert "timestamp" in embed
+    assert contains_emoji(embed["title"]) is False
+    assert contains_emoji(embed["description"]) is False
+    assert all(
+        not contains_emoji(f["name"]) and not contains_emoji(f["value"]) for f in embed["fields"]
+    )
+
+    # 2. Second send reuses the exact same Session instance & routes WARNING to alert channel
+    discord.send_msg({"type": RPCMessageType.WARNING, "status": "🚨 🔥 保证金预警 ⚠️"})
+    assert discord._session is session_obj
+    assert session_post.call_count == 3
+    assert "987654321098765432" in session_post.call_args.args[0]
+    warn_embed = session_post.call_args.kwargs["json"]["embeds"][0]
+    assert warn_embed["color"] == PENTAGON_COLOR_ALERT
+    assert warn_embed["author"]["name"] == "风控告警简报"
+    assert "一、核心结论 (BLUF)" in warn_embed["description"]
+    assert contains_emoji(warn_embed["title"]) is False
+    assert all(not contains_emoji(f["value"]) for f in warn_embed["fields"])
+
+    # 3. cleanup() closes persistent Keep-Alive session
+    discord.cleanup()
+    session_close.assert_called_once()
+
+    # 4. Exit brief uses amber color; Pentagon test embed uses navy blue & zero emoji
+    exit_embed = render_discord_brief_embed(_make_sample_signal(kind="exit", trade_id=5))["embeds"][
+        0
+    ]
+    assert exit_embed["color"] == PENTAGON_COLOR_EXIT
+    test_embed = _build_discord_test_embed(
+        "primary",
+        "🔥 测试连通性 ✅",
+        "BinanceBot",
+        disable_emoji=True,
+        brief_style="pentagon",
+    )["embeds"][0]
+    assert test_embed["color"] == PENTAGON_COLOR_SYSTEM
+    assert contains_emoji(test_embed["title"]) is False
+    assert contains_emoji(test_embed["description"]) is False
+
+
+# --- 5. RPCManager PriorityQueue P0 Preemption ---
+
+
+def test_rpc_manager_priority_queue_delivers_p0_ahead_of_p2(default_conf, tmp_path, mocker):
+    conf = default_conf.copy()
+    conf["user_data_dir"] = tmp_path
+    conf["telegram"] = {"enabled": False, "token": "", "chat_id": ""}
+    conf["discord"] = {"enabled": False}
+    conf["webhook"] = {"enabled": False}
+    conf.pop("api_server", None)
+
+    ftbot = get_patched_freqtradebot(mocker, conf)
+    rpc_mgr = RPCManager(ftbot)
+
+    gate = threading.Event()
+    started = threading.Event()
+    received: list[str] = []
+
+    class _OrderedProbeHandler(RPCHandler):
+        _use_queue = True
+
+        def __init__(self, rpc_obj, cfg):
+            super().__init__(rpc_obj, cfg)
+
+        def cleanup(self) -> None:
+            pass
+
+        def send_msg(self, msg) -> None:
+            label = str(msg.get("label") or msg["type"].value)
+            if label == "blocker":
+                started.set()
+                gate.wait(timeout=5.0)
+                return
+            received.append(label)
+
+    probe = _OrderedProbeHandler(rpc_mgr._rpc, conf)
+    rpc_mgr._register(probe)
+    try:
+        # Hold worker thread busy while we enqueue P2, P1, and P0 messages
+        rpc_mgr.send_msg({"type": RPCMessageType.STATUS, "status": "hold", "label": "blocker"})  # type: ignore[typeddict-unknown-key]
+        assert started.wait(timeout=3.0)
+
+        rpc_mgr.send_msg({"type": RPCMessageType.STATUS, "status": "routine", "label": "p2_status"})  # type: ignore[typeddict-unknown-key]
+        rpc_mgr.send_msg(
+            {
+                "type": RPCMessageType.WARNING,
+                "status": "warn",
+                "label": "p1_warning",
+            }  # type: ignore[typeddict-unknown-key]
+        )
+        rpc_mgr.send_msg(
+            {
+                "type": RPCMessageType.STRATEGY_MSG,
+                "msg": "brief",
+                "approval_signal": {"id": "SIG-FAST"},
+                "label": "p0_approval",
+            }  # type: ignore[typeddict-unknown-key]
+        )
+        rpc_mgr.send_msg(
+            {
+                "type": RPCMessageType.LIQUIDATION_WARNING,
+                "status": "liq",
+                "label": "p0_liquidation",
+            }  # type: ignore[typeddict-unknown-key]
+        )
+
+        gate.set()
+        rpc_mgr.flush()
+    finally:
+        rpc_mgr.cleanup()
+
+    assert received == ["p0_approval", "p0_liquidation", "p1_warning", "p2_status"]
+
+
+# --- 6. Telegram Native HTML Brief, 4-Tier Inline Buttons, Instant Ack & Commands ---
+
+
+async def test_telegram_pentagon_html_4tier_buttons_and_instant_ack(default_conf, mocker):
+    conf = default_conf.copy()
+    conf["manual_approval_required"] = True
+    conf["telegram"]["disable_emoji"] = True
+    conf["telegram"]["brief_style"] = "pentagon"
+
+    telegram, ftbot, _ = get_telegram_testobject(mocker, conf)
+    mgr = ftbot.approval_manager
+
+    # 1. Existing formatted messages contain ZERO emoji when disable_emoji=True
+    entry_msg = telegram.compose_message(
+        {
+            "type": RPCMessageType.ENTRY_FILL,
+            "trade_id": 1,
+            "buy_tag": None,
+            "enter_tag": "ta_ema_momentum_long",
+            "exchange": "Binance",
+            "pair": "BTC/USDT:USDT",
+            "base_currency": "BTC",
+            "quote_currency": "USDT",
+            "leverage": 3.0,
+            "direction": "Long",
+            "limit": 87420.5,
+            "order_rate": 87420.5,
+            "open_rate": 87420.5,
+            "order_type": "limit",
+            "stake_amount": 18.0,
+            "stake_currency": "USDT",
+            "fiat_currency": None,
+            "amount": 0.0006,
+            "open_date": datetime.now(UTC),
+            "current_rate": 87420.5,
+            "sub_trade": False,
+        }
+    )
+    assert entry_msg is not None and contains_emoji(entry_msg) is False
+
+    # 2. Approval brief renders native Telegram HTML + 2-row 4-tier inline keyboard
+    sig, created = mgr.submit_signal(
+        kind="entry",
+        pair="BTC/USDT:USDT",
+        side="long",
+        ref_price=87420.5,
+        stake_amount=18.0,
+        leverage=3.0,
+        available_margin=40.0,
+        min_notional=50.0,
+        entry_tag="ta_ema_momentum_long",
+        ta_summary="EMA9 > EMA21 | RSI(14)=61.4",
+    )
+    assert created is True and sig is not None
+
+    send_mock = mocker.patch.object(telegram, "_send_msg", new=AsyncMock())
+    mocker.patch(
+        "freqtrade.rpc.telegram.asyncio.run_coroutine_threadsafe",
+        side_effect=lambda coro, loop: coro.close(),
+    )
+    telegram.send_msg(
+        {
+            "type": RPCMessageType.STRATEGY_MSG,
+            "msg": sig.brief_text,
+            "approval_signal": sig.to_dict(),
+        }
+    )
+    assert send_mock.call_count == 1
+    sent_text = send_mock.call_args.args[0]
+    sent_kwargs = send_mock.call_args.kwargs
+    assert sent_kwargs["parse_mode"] == ParseMode.HTML
+    assert "<blockquote expandable>" in sent_text
+    assert "<pre>" in sent_text
+    assert "EMA9 &gt; EMA21" in sent_text
+    assert contains_emoji(sent_text) is False
+    kb = sent_kwargs["keyboard"]
+    assert len(kb) == 2
+    assert [btn.callback_data for btn in kb[0]] == [
+        f"approve_sig__{sig.id}__100",
+        f"approve_sig__{sig.id}__75",
+        f"approve_sig__{sig.id}__50",
+        f"approve_sig__{sig.id}__25",
+    ]
+    assert kb[1][0].callback_data == f"reject_sig__{sig.id}"
+    assert all(not contains_emoji(btn.text) for row in kb for btn in row)
+
+    # 3. Inline 1/4 button fails min_notional, instantly answers query, keeps signal pending
+    chat = Chat(id=int(conf["telegram"]["chat_id"]), type="private")
+    user = User(id=12345, first_name="Ops", is_bot=False)
+    send_mock.reset_mock()
+    mocker.patch.object(ftbot.wallets, "get_free", return_value=40.0)
+    query_small = MagicMock(spec=CallbackQuery)
+    query_small.data = f"approve_sig__{sig.id}__25"
+    query_small.message = Message(message_id=2, date=datetime.now(UTC), chat=chat)
+    query_small.answer = AsyncMock()
+    query_small.edit_message_text = AsyncMock()
+    await telegram._approve_signal_inline(
+        Update(update_id=2, callback_query=query_small), SimpleNamespace(args=[])
+    )
+    query_small.answer.assert_awaited_once_with("已收到指令, 正在校验并执行...")
+    query_small.edit_message_text.assert_not_awaited()
+    assert sig.status == "pending"
+    assert send_mock.call_count == 1
+    assert "仓位校验未通过" in send_mock.call_args.args[0]
+
+    # 4. /approve SIG-XXXX 4/3 (alias for 3/4 = 75%) succeeds!
+    send_mock.reset_mock()
+    force_entry_mock = mocker.patch.object(
+        telegram._rpc, "_rpc_force_entry", return_value=SimpleNamespace(id=55)
+    )
+    update = Update(
+        update_id=3,
+        message=Message(message_id=3, date=datetime.now(UTC), chat=chat, from_user=user),
+    )
+    await telegram._approve_signal(update, SimpleNamespace(args=[sig.id, "4/3"]))
+    assert force_entry_mock.call_count == 1
+    assert force_entry_mock.call_args.kwargs["stake_amount"] == pytest.approx(28.5, abs=0.01)
+    assert force_entry_mock.call_args.kwargs["enter_tag"] == f"approved:{sig.id}"
+    assert "[已批准]" in send_mock.call_args.args[0]
+    assert contains_emoji(send_mock.call_args.args[0]) is False
+
+    # 5. Inline reject callback answers immediately & edits message
+    sig2, _ = mgr.submit_signal(
+        kind="entry",
+        pair="ETH/USDT:USDT",
+        side="short",
+        ref_price=3100.0,
+        stake_amount=15.0,
+        leverage=2.0,
+    )
+    assert sig2 is not None
+    query_rej = MagicMock(spec=CallbackQuery)
+    query_rej.data = f"reject_sig__{sig2.id}"
+    query_rej.message = Message(message_id=4, date=datetime.now(UTC), chat=chat)
+    query_rej.answer = AsyncMock()
+    query_rej.edit_message_text = AsyncMock()
+    await telegram._reject_signal_inline(
+        Update(update_id=4, callback_query=query_rej), SimpleNamespace(args=[])
+    )
+    query_rej.answer.assert_awaited_once_with("已收到驳回指令, 正在处理...")
+    query_rej.edit_message_text.assert_awaited_once()
+    edited_txt = query_rej.edit_message_text.call_args.kwargs["text"]
+    assert "[已驳回]" in edited_txt
+    assert contains_emoji(edited_txt) is False
+
+
+# --- 7. REST API Endpoints (/api/v1/approvals), Config Schema & Spec Doc ---
+
+
+@pytest.fixture
+def approval_api_client(default_conf, tmp_path, mocker):
+    conf = default_conf.copy()
+    conf["user_data_dir"] = tmp_path
+    conf["runmode"] = RunMode.DRY_RUN
+    conf["manual_approval_required"] = True
+    conf["approval_ttl_secs"] = 300
+    conf["approval_cooldown_secs"] = 300
+    conf["telegram"] = {"enabled": False, "token": "", "chat_id": ""}
+    conf["api_server"] = {
+        "enabled": True,
+        "listen_ip_address": "127.0.0.1",
+        "listen_port": 8080,
+        "CORS_origins": ["http://example.com"],
+        "jwt_secret_key": _JWT_SECRET_KEY,
+        "username": _TEST_USER,
+        "password": _TEST_PASS,
+    }
+    mocker.patch("freqtrade.rpc.api_server.ApiServer.start_api", MagicMock())
+    ftbot = get_patched_freqtradebot(mocker, conf)
+    rpc_manager = RPCManager(ftbot)
+    ftbot.rpc = rpc_manager
+    ftbot.approval_manager.attach_rpc_manager(rpc_manager)
+    apiserver = next(mod for mod in rpc_manager.registered_modules if mod.name == "apiserver")
+    try:
+        with TestClient(apiserver.app) as client:
+            yield ftbot, rpc_manager, client
+    finally:
+        rpc_manager.cleanup()
+        ApiServer.shutdown()
+
+
+def test_approvals_rest_api_contract_and_4tier_actions(approval_api_client, mocker):
+    ftbot, rpc_manager, client = approval_api_client
+    mgr = ftbot.approval_manager
+
+    assert client.get("/api/v1/approvals").status_code == 401
+
+    sig, created = mgr.submit_signal(
+        kind="entry",
+        pair="BTC/USDT:USDT",
+        side="long",
+        ref_price=87420.5,
+        stake_amount=18.0,
+        leverage=3.0,
+        available_margin=40.0,
+        min_notional=50.0,
+        stoploss_price=84797.89,
+        take_profit_price=90043.12,
+        entry_tag="ta_ema_momentum_long",
+        confidence=0.74,
+        risk_scale=0.8,
+        reasoning="🔥 突破确认 ✅",
+        trace_id="093b2873",
+        ta_summary="EMA9 > EMA21 | RSI(14)=61.4 | ADX(14)=28.7 | ATR=312.4",
+        account_summary="可用保证金 40.00 USDT | 当前持仓 0/2",
+    )
+    assert created is True and sig is not None
+
+    resp = client.get("/api/v1/approvals", headers=_auth_headers())
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["manual_approval_required"] is True
+    assert len(body["pending"]) == 1
+    item = body["pending"][0]
+    assert set(item.keys()) == _CONTRACT_SIGNAL_KEYS
+    assert item["available_margin"] == 40.0
+    assert len(item["sizing_options"]) == 4
+    assert contains_emoji(item["brief_text"]) is False
+
+    # POST approve with position_fraction=0.75 computes live stake & executes
+    mocker.patch.object(ftbot.wallets, "get_free", return_value=40.0)
+    force_entry_mock = mocker.patch.object(
+        rpc_manager._rpc, "_rpc_force_entry", return_value=SimpleNamespace(id=101)
+    )
+    app_resp = client.post(
+        f"/api/v1/approvals/{sig.id}/approve",
+        headers=_auth_headers(),
+        json={"position_fraction": 0.75, "note": "web_ui"},
+    )
+    assert app_resp.status_code == 200
+    app_body = app_resp.json()
+    assert app_body["ok"] is True
+    assert app_body["signal"]["status"] == "approved"
+    assert app_body["signal"]["executed_trade_id"] == 101
+    assert app_body["signal"]["stake_amount"] == pytest.approx(28.5, abs=0.01)
+    assert contains_emoji(app_body["detail"]) is False
+    assert force_entry_mock.call_args.kwargs["order_side"] == SignalDirection.LONG
+    assert force_entry_mock.call_args.kwargs["enter_tag"] == f"approved:{sig.id}"
+
+    # Re-approving returns ok=False; unknown returns 404
+    assert (
+        client.post(f"/api/v1/approvals/{sig.id}/approve", headers=_auth_headers()).json()["ok"]
+        is False
+    )
+    assert (
+        client.post("/api/v1/approvals/SIG-0000/reject", headers=_auth_headers()).status_code == 404
+    )
+
+    # Reject exit signal
+    sig_exit, _ = mgr.submit_signal(
+        kind="exit", pair="SOL/USDT:USDT", side="long", trade_id=8, ref_price=180.5
+    )
+    assert sig_exit is not None
+    rej_resp = client.post(
+        f"/api/v1/approvals/{sig_exit.id}/reject",
+        headers=_auth_headers(),
+        json={"note": "继续持有"},
+    )
+    assert rej_resp.status_code == 200
+    assert rej_resp.json()["ok"] is True
+    assert rej_resp.json()["signal"]["status"] == "rejected"
+
+    # RPC._force_entry_validations allows human-approved token even if force_entry_enable=False
+    ftbot.config["force_entry_enable"] = False
+    ftbot.state = ftbot.state.RUNNING
+    tok = mgr.authorize_token("SIG-LIVE", pair="ETH/BTC", side="long")
+    with pytest.raises(RPCException, match="Force_entry not enabled"):
+        rpc_manager._rpc._force_entry_validations("ETH/BTC", enter_tag="force_entry")
+    rpc_manager._rpc._force_entry_validations("ETH/BTC", enter_tag=tok)
+
+
+def test_config_schema_and_formal_spec_doc_zero_emoji(default_conf):
+    conf = default_conf.copy()
+    conf["manual_approval_required"] = True
+    conf["approval_ttl_secs"] = 300
+    conf["approval_cooldown_secs"] = 180
+    conf["telegram"] = {
+        "enabled": True,
+        "token": "123:abc",
+        "chat_id": "12345",
+        "disable_emoji": True,
+        "brief_style": "pentagon",
+    }
+    conf["discord"] = {
+        "enabled": True,
+        "mode": "bot_app",
+        "disable_emoji": True,
+        "brief_style": "pentagon",
+    }
+    validated = validate_config_schema(conf)
+    assert validated["manual_approval_required"] is True
+    assert validated["telegram"]["brief_style"] == "pentagon"
+    assert validated["discord"]["brief_style"] == "pentagon"
+
+    spec_path = Path(__file__).resolve().parents[2] / "docs" / "PENTAGON_NOTIFICATION_SPEC.md"
+    assert spec_path.exists()
+    spec_text = spec_path.read_text(encoding="utf-8")
+    assert contains_emoji(spec_text) is False
+    assert "一、核心结论 (BLUF)" in spec_text
+    assert "PriorityQueue" in spec_text
+    assert "DecisionBriefPayload" in spec_text
+
+
+# --- 8. Hostile Carbon Adversarial Audit Regression Tests ---
+
+
+def test_audit_freqtradebot_fail_closed_pos_adjust_and_stoploss_ordering(
+    default_conf, tmp_path, mocker
+):
+    conf = default_conf.copy()
+    conf["user_data_dir"] = tmp_path
+    conf["runmode"] = RunMode.DRY_RUN
+    conf["manual_approval_required"] = True
+    ftbot = get_patched_freqtradebot(mocker, conf)
+
+    # 1. Unhandled exception in confirm_trade_entry MUST fail closed (default_retval=False)
+    mocker.patch.object(
+        ftbot.strategy, "confirm_trade_entry", side_effect=RuntimeError("boom")
+    )
+    create_order_mock = mocker.patch.object(ftbot.exchange, "create_order")
+    mocker.patch.object(
+        ftbot, "get_valid_enter_price_and_stake", return_value=(100.0, 10.0, 1.0)
+    )
+    assert (
+        ftbot.execute_entry("ETH/BTC", 10.0, 100.0, mode="pos_adjust", enter_tag="auto")
+        is False
+    )
+    assert create_order_mock.call_count == 0
+
+    # 2. execute_trade_exit: confirm_trade_exit runs BEFORE cancel_stoploss_on_exchange,
+    #    blocks sub_trade_amt, and neutralizes spoofed custom_exit="stop_loss"
+    cancel_sl_mock = mocker.patch.object(ftbot, "cancel_stoploss_on_exchange")
+    seen_reasons: list[str] = []
+
+    def _deny_exit(**kwargs):
+        seen_reasons.append(str(kwargs["exit_reason"]))
+        return False
+
+    mocker.patch.object(ftbot.strategy, "confirm_trade_exit", side_effect=_deny_exit)
+    fake_trade = SimpleNamespace(
+        id=5,
+        pair="ETH/BTC",
+        amount=1.0,
+        is_short=False,
+        exit_side="sell",
+        leverage=1.0,
+        open_rate=100.0,
+        open_date_utc=datetime.now(UTC),
+        date_last_filled_utc=datetime.now(UTC),
+        has_open_orders=False,
+        calc_profit_ratio=lambda r: 0.01,
+        set_funding_fees=lambda *a, **kw: None,
+    )
+    mocker.patch.object(ftbot, "_safe_exit_amount", return_value=0.5)
+    res = ftbot.execute_trade_exit(
+        fake_trade,  # type: ignore[arg-type]
+        101.0,
+        ExitCheckTuple(exit_type=ExitType.CUSTOM_EXIT, exit_reason="stop_loss"),
+        sub_trade_amt=0.5,
+    )
+    assert res is False
+    assert seen_reasons == ["strategy_signal:stop_loss"]
+    assert cancel_sl_mock.call_count == 0
+
+
+def test_audit_inflight_double_click_trade_sync_and_rollback(mocker):
+    cfg = {"manual_approval_required": True, "approval_ttl_secs": 300}
+    mgr = SignalApprovalManager(cfg)
+    sig, _ = mgr.submit_signal(
+        kind="entry",
+        pair="BTC/USDT:USDT",
+        side="long",
+        ref_price=87000.0,
+        stake_amount=18.0,
+        leverage=3.0,
+        available_margin=40.0,
+    )
+    assert sig is not None
+
+    entered = threading.Event()
+    release = threading.Event()
+    fake_rpc = MagicMock()
+    fake_rpc._freqtrade = SimpleNamespace(
+        wallets=SimpleNamespace(
+            get_free=lambda _: 40.0,
+            get_available_stake_amount=lambda: 30.0,  # Caps live free margin at 30.0!
+        ),
+        exchange=SimpleNamespace(markets={}),
+    )
+
+    def _slow_entry(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=3.0)
+        return SimpleNamespace(id=99, stake_amount=27.5, leverage=2.5)
+
+    fake_rpc._rpc_force_entry.side_effect = _slow_entry
+    result_box: list[tuple] = []
+
+    t = threading.Thread(
+        target=lambda: result_box.append(
+            mgr.approve_and_execute(sig.id, rpc=fake_rpc, position_fraction=1.0)
+        )
+    )
+    t.start()
+    assert entered.wait(timeout=3.0)
+
+    # Concurrent double-click & reject while in-flight -> NOT missing (returns executing signal)
+    ok_dup, sig_dup, msg_dup = mgr.approve_and_execute(sig.id, rpc=fake_rpc)
+    assert ok_dup is False
+    assert sig_dup is sig and sig_dup.status == "executing"
+    assert "正在执行中" in msg_dup
+
+    ok_rej, sig_rej, _ = mgr.reject_signal(sig.id)
+    assert ok_rej is False and sig_rej is sig
+
+    # list_state exposes in-flight executing signal; submit_signal deduplicates against it
+    pending_list = mgr.list_state()["pending"]
+    assert any(s["id"] == sig.id and s["status"] == "executing" for s in pending_list)
+    dup_sub, created_sub = mgr.submit_signal(
+        kind="entry", pair="BTC/USDT:USDT", side="long", ref_price=87050.0
+    )
+    assert created_sub is False and dup_sub is sig
+
+    release.set()
+    t.join(timeout=3.0)
+    ok_main, sig_done, _ = result_box[0]
+    assert ok_main is True and sig_done is not None
+    # Capped by available_stake_amount=30.0 (<= 40.0*0.95=38.0), synced to actual trade 27.5
+    sent_stake = fake_rpc._rpc_force_entry.call_args.kwargs["stake_amount"]
+    assert sent_stake == pytest.approx(30.0, abs=0.01)
+    assert sig_done.stake_amount == 27.5
+    assert sig_done.leverage == 2.5
+    assert sig_done.notional == 68.75
+
+    # Failed execution triggers Trade.rollback()
+    rollback_mock = mocker.patch("freqtrade.rpc.approval.Trade.rollback")
+    sig_fail, _ = mgr.submit_signal(
+        kind="entry", pair="SOL/USDT:USDT", side="short", ref_price=180.0, stake_amount=15.0
+    )
+    assert sig_fail is not None
+    fake_rpc._rpc_force_entry.side_effect = RuntimeError("exchange down")
+    ok_fail, _, _ = mgr.approve_and_execute(sig_fail.id, rpc=fake_rpc)
+    assert ok_fail is False
+    assert rollback_mock.call_count == 1
+
+
+def test_audit_notifications_store_preserves_pentagon_and_emoji_flags(default_conf, tmp_path):
+    conf = default_conf.copy()
+    conf["user_data_dir"] = tmp_path
+    conf["discord"] = {
+        "enabled": True,
+        "mode": "bot_app",
+        "disable_emoji": True,
+        "brief_style": "pentagon",
+    }
+    conf["telegram"] = {
+        "enabled": True,
+        "token": "123456:ABC-DEF",
+        "chat_id": "999999",
+        "disable_emoji": True,
+        "brief_style": "pentagon",
+    }
+    save_discord_config(
+        conf,
+        {
+            "enabled": True,
+            "mode": "bot_app",
+            "bot_token": "tok-abc",
+            "channel_id": "123456789012345678",
+        },
+    )
+    save_telegram_config(
+        conf,
+        {
+            "enabled": True,
+            "token": "123456:ABC-DEF",
+            "chat_id": "999999",
+        },
+    )
+    apply_stored_notifications_to_config(conf)
+    assert conf["discord"]["disable_emoji"] is True
+    assert conf["discord"]["brief_style"] == "pentagon"
+    assert conf["telegram"]["disable_emoji"] is True
+    assert conf["telegram"]["brief_style"] == "pentagon"
+
+
+async def test_audit_telegram_html_escape_overflow_pentagon_events_and_discord_429(
+    default_conf, mocker
+):
+    # 1. Adversarial HTML entity expansion (6x via quotes/angle brackets) MUST stay <= 4000 chars
+    heavy_entities = 'EMA9 < EMA21 & RSI < 30 ' + ('<"&>' * 500)
+    brief = build_decision_brief(
+        strategy_name="AdversarialStrategy",
+        signal_id="SIG-HTML",
+        kind="entry",
+        pair="BTC/USDT:USDT",
+        side="long",
+        timeframe="5m",
+        ref_price=87000.0,
+        leverage=3.0,
+        available_margin=50.0,
+        bluf=heavy_entities,
+        situation_metrics=[BriefMetric("信号", "EMA9 < EMA21 & RSI < 30", group="indicator")],
+        assessment_points=[heavy_entities],
+    )
+    tg_html, _ = render_telegram_brief(brief)
+    assert len(tg_html) <= TELEGRAM_HTML_MAX
+    assert contains_emoji(tg_html) is False
+    assert "EMA9 &lt; EMA21 &amp; RSI &lt; 30" in tg_html
+
+    # 2. Telegram brief_style="pentagon" formats standard events in Chinese Pentagon HTML
+    conf = default_conf.copy()
+    conf["telegram"]["disable_emoji"] = True
+    conf["telegram"]["brief_style"] = "pentagon"
+    telegram, _, _ = get_telegram_testobject(mocker, conf)
+    send_mock = mocker.patch.object(telegram, "_send_msg", new=AsyncMock())
+    mocker.patch(
+        "freqtrade.rpc.telegram.asyncio.run_coroutine_threadsafe",
+        side_effect=lambda coro, loop: coro.close(),
+    )
+    telegram.send_msg({"type": RPCMessageType.WARNING, "status": "🚨 Margin < 10% & dropping"})
+    assert send_mock.call_count == 1
+    warn_html = send_mock.call_args.args[0]
+    assert send_mock.call_args.kwargs["parse_mode"] == ParseMode.HTML
+    assert "一、核心结论 (BLUF)" in warn_html
+    assert "Margin &lt; 10% &amp; dropping" in warn_html
+    assert contains_emoji(warn_html) is False
+
+    # 3. Invalid callback pct_token rejected without executing
+    send_mock.reset_mock()
+    chat = Chat(id=int(conf["telegram"]["chat_id"]), type="private")
+    q_bad = MagicMock(spec=CallbackQuery)
+    q_bad.data = "approve_sig__SIG-XXXX__999"
+    q_bad.message = Message(message_id=10, date=datetime.now(UTC), chat=chat)
+    q_bad.answer = AsyncMock()
+    await telegram._approve_signal_inline(
+        Update(update_id=10, callback_query=q_bad), SimpleNamespace(args=[])
+    )
+    q_bad.answer.assert_awaited_once_with("无效的仓位档位参数。")
+    assert send_mock.call_count == 1 and "参数错误" in send_mock.call_args.args[0]
+
+    # 4. Discord malformed 429 Retry-After ("nan" / None headers) degrades safely
+    assert Discord._parse_retry_after(SimpleNamespace(headers={"Retry-After": "nan"}), 0.1) == 0.25
+    assert Discord._parse_retry_after(SimpleNamespace(headers={"Retry-After": "inf"}), 0.1) == 0.25
+    assert Discord._parse_retry_after(SimpleNamespace(headers=None), 0.1) == 0.25
+

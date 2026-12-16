@@ -19,6 +19,11 @@ from pydantic import BaseModel, Field
 from freqtrade.constants import Config
 from freqtrade.llm.ssrf import PinnedAsyncHTTPTransport, SSRFBlockedError
 from freqtrade.rpc.api_server.deps import get_config, get_rpc_optional
+from freqtrade.rpc.approval import (
+    format_discord_pentagon_event_embed,
+    format_pentagon_notification,
+    strip_emojis,
+)
 from freqtrade.rpc.discord import DISCORD_API_V10_BASE, DISCORD_USER_AGENT
 from freqtrade.rpc.notifications_store import (
     build_webhook_ssrf_policy,
@@ -296,9 +301,40 @@ def _sanitize_detail(detail: str, secrets: Iterable[str]) -> str:
     return sanitized[:500]
 
 
-def _build_discord_test_embed(target: str, message: str | None, bot_name: str) -> dict[str, Any]:
+def _build_discord_test_embed(
+    target: str,
+    message: str | None,
+    bot_name: str,
+    *,
+    disable_emoji: bool = False,
+    brief_style: str = "default",
+) -> dict[str, Any]:
     now_iso = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     is_alert = target == "alert"
+    style = str(brief_style or "default").strip().lower()
+    strip = bool(disable_emoji or style == "pentagon")
+
+    if style == "pentagon":
+        channel_label = "告警频道" if is_alert else "主频道"
+        title = f"[连通性测试] Discord {channel_label}"
+        bluf = (message or "").strip() or (
+            f"Discord {channel_label} 推送链路连通性核验通过, 人工审批简报与风控告警可正常送达。"
+        )
+        rows: list[tuple[str, Any]] = [
+            ("目标通道", channel_label),
+            ("核验时间", now_iso),
+            ("简报规范", "五角大楼 BLUF (零 Emoji)"),
+        ]
+        if bot_name:
+            rows.insert(0, ("实例名称", bot_name))
+        return format_discord_pentagon_event_embed(
+            category="alert" if is_alert else "system",
+            title=title,
+            bluf=bluf,
+            fields=rows,
+            footer_text="连通性核验 | 零 Emoji 规范",
+        )
+
     title = "Freqtrade Alert Channel Test" if is_alert else "Freqtrade Notification Test"
     text = (message or "").strip() or (
         "Alert channel connectivity test succeeded."
@@ -311,6 +347,17 @@ def _build_discord_test_embed(target: str, message: str | None, bot_name: str) -
     ]
     if bot_name:
         fields.insert(0, {"name": "Bot", "value": bot_name, "inline": True})
+    if strip:
+        title = strip_emojis(title)
+        text = strip_emojis(text)
+        fields = [
+            {
+                "name": strip_emojis(f["name"]),
+                "value": strip_emojis(f["value"]),
+                "inline": f["inline"],
+            }
+            for f in fields
+        ]
     return {
         "embeds": [
             {
@@ -382,9 +429,25 @@ async def test_notification_channel(
     bot_name = str(config.get("bot_name") or "")
 
     if channel == "discord":
-        return await _test_discord(effective["discord"], target, custom_message, bot_name)
+        d_cfg = config.get("discord", {})
+        return await _test_discord(
+            effective["discord"],
+            target,
+            custom_message,
+            bot_name,
+            disable_emoji=bool(d_cfg.get("disable_emoji", False)),
+            brief_style=str(d_cfg.get("brief_style") or "default"),
+        )
     if channel == "telegram":
-        return await _test_telegram(effective["telegram"], target, custom_message, bot_name)
+        t_cfg = config.get("telegram", {})
+        return await _test_telegram(
+            effective["telegram"],
+            target,
+            custom_message,
+            bot_name,
+            disable_emoji=bool(t_cfg.get("disable_emoji", False)),
+            brief_style=str(t_cfg.get("brief_style") or "default"),
+        )
     return await _test_webhook(effective["webhook"], config, target, custom_message, bot_name)
 
 
@@ -393,11 +456,20 @@ async def _test_discord(
     target: str,
     custom_message: str | None,
     bot_name: str,
+    *,
+    disable_emoji: bool = False,
+    brief_style: str = "default",
 ) -> NotificationTestOut:
     mode = d["mode"]
     timeout = float(d.get("timeout", 10))
     secrets = (d.get("bot_token", ""), d.get("webhook_url", ""), d.get("alert_webhook_url", ""))
-    embed_payload = _build_discord_test_embed(target, custom_message, bot_name)
+    embed_payload = _build_discord_test_embed(
+        target,
+        custom_message,
+        bot_name,
+        disable_emoji=disable_emoji,
+        brief_style=brief_style,
+    )
 
     if mode == "bot_app":
         bot_token = d.get("bot_token", "")
@@ -546,6 +618,9 @@ async def _test_telegram(
     target: str,
     custom_message: str | None,
     bot_name: str,
+    *,
+    disable_emoji: bool = False,
+    brief_style: str = "default",
 ) -> NotificationTestOut:
     token = t.get("token", "")
     chat_id = t.get("chat_id", "")
@@ -576,10 +651,27 @@ async def _test_telegram(
             detail=_sanitize_detail(str(exc), secrets),
         )
 
-    prefix = f"[{bot_name}] " if bot_name else ""
-    text = (custom_message or "").strip() or (
-        f"{prefix}Freqtrade Telegram notification test succeeded."
-    )
+    style = str(brief_style or "default").strip().lower()
+    if style == "pentagon":
+        bluf = (custom_message or "").strip() or (
+            "Telegram 通道连通性核验通过, 人工审批指令 (/pending, /approve, /reject) 可正常运行。"
+        )
+        text = format_pentagon_notification(
+            title="Telegram 连通性测试",
+            bluf=bluf,
+            fields={
+                "实例名称": bot_name or "Freqtrade",
+                "目标通道": target,
+                "简报规范": "五角大楼 BLUF",
+            },
+        )
+    else:
+        prefix = f"[{bot_name}] " if bot_name else ""
+        text = (custom_message or "").strip() or (
+            f"{prefix}Freqtrade Telegram notification test succeeded."
+        )
+        if disable_emoji:
+            text = strip_emojis(text)
     body: dict[str, Any] = {
         "chat_id": chat_id,
         "text": text,

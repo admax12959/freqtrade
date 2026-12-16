@@ -27,6 +27,7 @@ import type * as echarts from 'echarts';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { EChartBox } from '@/components/charts/EChartBox';
+import { ApprovalQueueCard } from '@/components/trading/ApprovalQueueCard';
 import { freqtradeApi } from '@/core/api/freqtradeApi';
 import type {
   BalancesResponse,
@@ -583,6 +584,13 @@ export function SingleBotDashboard({ botId }: { botId: string }) {
           {tCommon('app.refresh')}
         </Button>
       </Group>
+
+      <ApprovalQueueCard
+        botId={botId}
+        onDecisionSettled={() => {
+          void fetchAll(botId, periodKind);
+        }}
+      />
 
       {errorMsg ? (
         <Alert color="yellow" variant="light" icon={<IconInfoCircle size={16} />}>

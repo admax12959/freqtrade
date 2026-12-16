@@ -42,6 +42,13 @@ from freqtrade.misc import chunks, plural
 from freqtrade.persistence import Trade
 from freqtrade.persistence.custom_data import _CustomData
 from freqtrade.rpc import RPC, RPCException, RPCHandler
+from freqtrade.rpc.approval import (
+    parse_callback_fraction,
+    parse_position_size_arg,
+    render_telegram_brief,
+    render_telegram_pentagon_event,
+    strip_emojis,
+)
 from freqtrade.rpc.rpc_types import (
     RPCEntryMsg,
     RPCExitMsg,
@@ -195,6 +202,19 @@ class Telegram(RPCHandler):
     def _is_zh(self) -> bool:
         return self._locale == "zh-CN"
 
+    @property
+    def _is_pentagon_style(self) -> bool:
+        tg_cfg = self._config.get("telegram", {})
+        return str(tg_cfg.get("brief_style") or "default").strip().lower() == "pentagon"
+
+    @property
+    def _disable_emoji(self) -> bool:
+        tg_cfg = self._config.get("telegram", {})
+        return bool(tg_cfg.get("disable_emoji", False) or self._is_pentagon_style)
+
+    def _get_approval_manager(self) -> Any | None:
+        return getattr(self._rpc._freqtrade, "approval_manager", None)
+
     def _t(self, key: str, default: str | None = None, **kwargs: Any) -> str:
         return t(key, locale=self._locale, default=default, **kwargs)
 
@@ -280,6 +300,7 @@ class Telegram(RPCHandler):
             r"/version$",
             r"/marketdir (long|short|even|none)$",
             r"/marketdir$",
+            r"/pending$",
         ]
         # Create keys for generation
         valid_keys_print = [k.replace("$", "") for k in valid_keys]
@@ -511,12 +532,32 @@ class Telegram(RPCHandler):
                 self._t("tg.cmd.llm_reload", default="Hot-reload active Prompt and Provider state"),
             ),
         ]
+        approval_commands: list[tuple[list[str], Callable, str | None]] = [
+            (
+                ["pending"],
+                self._pending_approvals,
+                "Show pending manual approval trade signals",
+            ),
+            (
+                ["approve"],
+                self._approve_signal,
+                "Approve signal: /approve SIG-XXXX [100%|3/4|1/2|1/4|usdt]",
+            ),
+            (
+                ["reject"],
+                self._reject_signal,
+                "Reject a pending signal: /reject SIG-XXXX",
+            ),
+        ]
         # Register command handlers - and build the command menu
         handles = [CommandHandler(names, handler) for names, handler, _ in commands]
         llm_handles = [CommandHandler(names, handler) for names, handler, _ in llm_commands]
+        approval_handles = [
+            CommandHandler(names, handler) for names, handler, _ in approval_commands
+        ]
         bot_commands = [
             BotCommand(names[0], description)
-            for names, _, description in [*commands, *llm_commands]
+            for names, _, description in [*commands, *llm_commands, *approval_commands]
             if description
         ]
         callbacks = [
@@ -539,11 +580,16 @@ class Telegram(RPCHandler):
             CallbackQueryHandler(self._count, pattern="update_count"),
             CallbackQueryHandler(self._force_exit_inline, pattern=r"force_exit__\S+"),
             CallbackQueryHandler(self._force_enter_inline, pattern=r"force_enter__\S+"),
+            CallbackQueryHandler(self._approve_signal_inline, pattern=r"approve_sig__\S+"),
+            CallbackQueryHandler(self._reject_signal_inline, pattern=r"reject_sig__\S+"),
         ]
         for handle in handles:
             self._app.add_handler(handle)
 
         for handle in llm_handles:
+            self._app.add_handler(handle)
+
+        for handle in approval_handles:
             self._app.add_handler(handle)
 
         for callback in callbacks:
@@ -641,7 +687,12 @@ class Telegram(RPCHandler):
 
     def _format_entry_msg(self, msg: RPCEntryMsg) -> str:
         is_fill = msg["type"] in [RPCMessageType.ENTRY_FILL]
-        emoji = "\N{CHECK MARK}" if is_fill else "\N{LARGE BLUE CIRCLE}"
+        emoji = (
+            ""
+            if self._disable_emoji
+            else ("\N{CHECK MARK}" if is_fill else "\N{LARGE BLUE CIRCLE}")
+        )
+        prefix = f"{emoji} " if emoji else ""
 
         terminology = {
             "1_enter": self._t("tg.entry.1_enter", default="New Trade"),
@@ -654,7 +705,7 @@ class Telegram(RPCHandler):
         wording = terminology[key]
 
         message = (
-            f"{emoji} <b>{self._exchange_from_msg(msg)}:</b>"
+            f"{prefix}<b>{self._exchange_from_msg(msg)}:</b>"
             f" {wording} (#{msg['trade_id']})\n"
             f"{_kv(self._t('tg.label.pair', default='Pair'), msg['pair'])}\n"
         )
@@ -766,8 +817,10 @@ class Telegram(RPCHandler):
         direction_text = self._translate_direction(msg["direction"]) + leverage_text
         open_rate_lbl = self._t("tg.label.open_rate", default="Open Rate")
         open_rate_val = fmt_coin2(msg["open_rate"], msg["quote_currency"])
+        exit_emoji = self._get_exit_emoji(msg)
+        exit_prefix = f"{exit_emoji} " if exit_emoji else ""
         message = (
-            f"{self._get_exit_emoji(msg)} <b>{self._exchange_from_msg(msg)}:</b> "
+            f"{exit_prefix}<b>{self._exchange_from_msg(msg)}:</b> "
             f"{exit_wording} {msg['pair']} (#{msg['trade_id']})\n"
             f"{self._add_analyzed_candle(msg['pair'])}"
             f"{_kv(profit_label, f'{format_pct(msg["profit_ratio"])}{profit_extra}')}\n"
@@ -969,7 +1022,7 @@ class Telegram(RPCHandler):
         else:
             logger.debug("Unknown message type: %s", msg["type"])
             return None
-        return message
+        return strip_emojis(message) if self._disable_emoji else message
 
     def _format_cancel_msg(self, msg: Any) -> str:
         is_enter = msg["type"] == RPCMessageType.ENTRY_CANCEL
@@ -1022,6 +1075,94 @@ class Telegram(RPCHandler):
 
         return noti
 
+    def _format_pentagon_standard_event(self, msg: RPCSendMsg) -> str | None:
+        """Render standard RPC events in HTML-escaped Chinese Pentagon style (zero emoji)."""
+        msg_type = msg["type"]
+        title_map: dict[RPCMessageType, str] = {
+            RPCMessageType.ENTRY: "建仓委托回报",
+            RPCMessageType.ENTRY_FILL: "建仓成交回报",
+            RPCMessageType.ENTRY_CANCEL: "建仓撤单回报",
+            RPCMessageType.EXIT: "平仓委托回报",
+            RPCMessageType.EXIT_FILL: "平仓成交回报",
+            RPCMessageType.EXIT_CANCEL: "平仓撤单回报",
+            RPCMessageType.WARNING: "系统运行警告",
+            RPCMessageType.EXCEPTION: "系统异常告警",
+            RPCMessageType.STARTUP: "系统启动状态",
+            RPCMessageType.STATUS: "系统状态通报",
+            RPCMessageType.PROTECTION_TRIGGER: "交易对保护熔断触发",
+            RPCMessageType.PROTECTION_TRIGGER_GLOBAL: "全局保护熔断触发",
+            RPCMessageType.LIQUIDATION_WARNING: "强平风险紧急预警",
+        }
+        title_zh = title_map.get(msg_type)
+        if title_zh is None:
+            return None
+
+        data: dict[str, Any] = dict(msg)
+        pair = str(data.get("pair") or "")
+        title = f"[{title_zh}] {pair}" if pair else f"[{title_zh}]"
+        is_alert = msg_type in (
+            RPCMessageType.WARNING,
+            RPCMessageType.EXCEPTION,
+            RPCMessageType.PROTECTION_TRIGGER,
+            RPCMessageType.PROTECTION_TRIGGER_GLOBAL,
+            RPCMessageType.LIQUIDATION_WARNING,
+        )
+        cat_label = "风控告警简报" if is_alert else "实盘运行简报"
+        rows: list[tuple[str, Any]] = []
+        for key, label in (
+            ("trade_id", "持仓编号"),
+            ("pair", "交易对"),
+            ("direction", "方向"),
+            ("leverage", "杠杆"),
+            ("open_rate", "开仓均价"),
+            ("close_rate", "平仓均价"),
+            ("current_rate", "当前价格"),
+            ("liquidation_price", "强平参考价"),
+            ("amount", "数量"),
+            ("stake_amount", "保证金"),
+            ("profit_amount", "实现盈亏"),
+            ("profit_ratio", "收益率"),
+            ("enter_tag", "入场标签"),
+            ("exit_reason", "平仓原因"),
+            ("reason", "触发原因"),
+            ("lock_end_time", "解锁时间"),
+            ("status", "状态说明"),
+        ):
+            val = data.get(key)
+            if val is None or val == "":
+                continue
+            if key == "profit_ratio":
+                rows.append((label, f"{float(val):.2%}"))
+            elif key == "leverage":
+                rows.append((label, f"{float(val):.1f}x"))
+            elif key == "direction":
+                d_l = str(val).lower()
+                d_zh = "做空" if d_l == "short" else ("做多" if d_l == "long" else val)
+                rows.append((label, d_zh))
+            else:
+                rows.append((label, val))
+
+        bluf_parts = [f"事件: {title_zh}"]
+        if pair:
+            bluf_parts.append(f"交易对: {pair}")
+        if data.get("profit_ratio") is not None:
+            bluf_parts.append(f"收益率: {float(data['profit_ratio']):.2%}")
+        if data.get("exit_reason"):
+            bluf_parts.append(f"平仓原因: {data['exit_reason']}")
+        elif data.get("reason"):
+            bluf_parts.append(f"原因: {data['reason']}")
+        elif data.get("status"):
+            bluf_parts.append(str(data["status"]).splitlines()[0][:200])
+
+        action = "请立即核查实盘风险敞口与风控日志。" if is_alert else ""
+        return render_telegram_pentagon_event(
+            title=title,
+            bluf=" | ".join(bluf_parts),
+            fields=rows,
+            action=action,
+            category_label=cat_label,
+        )
+
     def send_msg(self, msg: RPCSendMsg) -> None:
         """
         Send a message to telegram channel
@@ -1034,8 +1175,59 @@ class Telegram(RPCHandler):
             # Notification disabled
             return
 
+        approval_sig = msg.get("approval_signal") if isinstance(msg, dict) else None
+        if isinstance(approval_sig, dict) and approval_sig.get("id"):
+            mode_lbl = "模拟盘审批" if self._config.get("dry_run", True) else "实盘审批"
+            html_brief, button_rows = render_telegram_brief(
+                approval_sig,
+                mode_label=mode_lbl,
+            )
+            keyboard = [
+                [InlineKeyboardButton(lbl, callback_data=cb) for lbl, cb in row]
+                for row in button_rows
+            ]
+            asyncio.run_coroutine_threadsafe(
+                self._send_msg(
+                    html_brief,
+                    parse_mode=ParseMode.HTML,
+                    disable_notification=(noti == "silent"),
+                    keyboard=keyboard,
+                ),
+                self._loop,
+            )
+            return
+
+        if self._is_pentagon_style and msg["type"] != RPCMessageType.STRATEGY_MSG:
+            pentagon_html = self._format_pentagon_standard_event(deepcopy(msg))
+            if pentagon_html:
+                asyncio.run_coroutine_threadsafe(
+                    self._send_msg(
+                        pentagon_html,
+                        parse_mode=ParseMode.HTML,
+                        disable_notification=(noti == "silent"),
+                    ),
+                    self._loop,
+                )
+                return
+
         message = self.compose_message(deepcopy(msg))
         if message:
+            if msg["type"] == RPCMessageType.STRATEGY_MSG and (
+                "[决策简报" in message
+                or "[实盘通报]" in message
+                or "[DECISION BRIEF" in message
+                or "[STATUS BRIEF]" in message
+            ):
+                asyncio.run_coroutine_threadsafe(
+                    self._send_msg(
+                        escape(strip_emojis(message)),
+                        parse_mode=ParseMode.HTML,
+                        disable_notification=(noti == "silent"),
+                    ),
+                    self._loop,
+                )
+                return
+
             # These carry text composed outside of this module, which still uses (legacy) markdown.
             parse_mode = (
                 ParseMode.MARKDOWN
@@ -1061,6 +1253,8 @@ class Telegram(RPCHandler):
         Get emoji for exit-messages
         :param msg: exit message
         """
+        if self._disable_emoji:
+            return ""
 
         if float(msg["profit_ratio"]) >= 0.05:
             return "\N{ROCKET}"
@@ -2922,6 +3116,8 @@ class Telegram(RPCHandler):
             reply_markup = InlineKeyboardMarkup([[]])
         updated_lbl = self._t("tg.label.updated", default="Updated")
         msg += f"\n{updated_lbl}: {dt_now().ctime()}"
+        if self._disable_emoji:
+            msg = strip_emojis(msg)
         if not query.message:
             return
 
@@ -2936,6 +3132,35 @@ class Telegram(RPCHandler):
                 logger.warning("TelegramError: %s", e.message)
         except TelegramError as telegram_err:
             logger.warning("TelegramError: %s! Giving up on that message.", telegram_err.message)
+
+    def _build_reply_markup(
+        self,
+        *,
+        reload_able: bool,
+        callback_path: str,
+        keyboard: list[list[InlineKeyboardButton]] | None,
+    ) -> InlineKeyboardMarkup | ReplyKeyboardMarkup:
+        if reload_able and self._config["telegram"].get("reload", True):
+            refresh_label = self._t("tg.btn.refresh", default="Refresh")
+            if self._disable_emoji:
+                refresh_label = strip_emojis(refresh_label)
+            return InlineKeyboardMarkup(
+                [[InlineKeyboardButton(refresh_label, callback_data=callback_path)]]
+            )
+        if keyboard is not None:
+            if self._disable_emoji:
+                keyboard = [
+                    [
+                        InlineKeyboardButton(
+                            strip_emojis(btn.text),
+                            callback_data=btn.callback_data,
+                        )
+                        for btn in row
+                    ]
+                    for row in keyboard
+                ]
+            return InlineKeyboardMarkup(keyboard)
+        return ReplyKeyboardMarkup(self._keyboard, resize_keyboard=True)
 
     async def _send_msg(
         self,
@@ -2957,7 +3182,8 @@ class Telegram(RPCHandler):
         :param reload_able: attach a "Refresh" button (if reload is enabled in the config)
         :param query: callback query - if set, the existing message is updated instead
         """
-        reply_markup: InlineKeyboardMarkup | ReplyKeyboardMarkup
+        if self._disable_emoji:
+            msg = strip_emojis(msg)
         if query:
             await self._update_msg(
                 query=query,
@@ -2967,22 +3193,11 @@ class Telegram(RPCHandler):
                 reload_able=reload_able,
             )
             return
-        if reload_able and self._config["telegram"].get("reload", True):
-            reply_markup = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            self._t("tg.btn.refresh", default="Refresh"),
-                            callback_data=callback_path,
-                        )
-                    ]
-                ]
-            )
-        else:
-            if keyboard is not None:
-                reply_markup = InlineKeyboardMarkup(keyboard)
-            else:
-                reply_markup = ReplyKeyboardMarkup(self._keyboard, resize_keyboard=True)
+        reply_markup = self._build_reply_markup(
+            reload_able=reload_able,
+            callback_path=callback_path,
+            keyboard=keyboard,
+        )
         network_retried = False
         flood_retries = 0
         while True:
@@ -3289,6 +3504,183 @@ class Telegram(RPCHandler):
             )
             return
         await self._send_msg(self._format_llm_reload_msg(res))
+
+    @authorized_only
+    async def _pending_approvals(self, update: Update, context: CallbackContext) -> None:
+        """Handler for /pending. Lists pending manual approval signals with 4-tier buttons."""
+        mgr = self._get_approval_manager()
+        if mgr is None:
+            await self._send_msg("人工审批管理器未初始化。", parse_mode=ParseMode.HTML)
+            return
+        pending = mgr.get_pending()
+        if not pending:
+            mode_txt = "已启用" if mgr.enabled else "未启用"
+            await self._send_msg(
+                escape(
+                    f"[实盘通报] 当前无待审批交易信号。\n"
+                    f"人工审批总闸: {mode_txt}"
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        mode_lbl = "模拟盘审批" if self._config.get("dry_run", True) else "实盘审批"
+        for sig in pending:
+            html_brief, button_rows = render_telegram_brief(sig, mode_label=mode_lbl)
+            keyboard = [
+                [InlineKeyboardButton(lbl, callback_data=cb) for lbl, cb in row]
+                for row in button_rows
+            ]
+            await self._send_msg(
+                html_brief,
+                parse_mode=ParseMode.HTML,
+                keyboard=keyboard,
+            )
+
+    @authorized_only
+    async def _approve_signal(self, update: Update, context: CallbackContext) -> None:
+        """Handler for /approve SIG-XXXX [100%|75%|50%|25%|all|3/4|4/3|1/2|1/4|usdt] [leverage]."""
+        mgr = self._get_approval_manager()
+        if mgr is None:
+            await self._send_msg("人工审批管理器未初始化。", parse_mode=ParseMode.HTML)
+            return
+        if not context.args:
+            await self._send_msg(
+                escape("用法: /approve SIG-XXXX [100%|3/4|1/2|1/4|USDT金额] [杠杆倍数]"),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        sig_id = str(context.args[0]).strip().upper()
+        position_fraction: float | None = None
+        stake_amount: float | None = None
+        leverage: float | None = None
+        try:
+            if len(context.args) >= 2:
+                position_fraction, stake_amount = parse_position_size_arg(context.args[1])
+            if len(context.args) >= 3:
+                leverage = float(context.args[2])
+        except ValueError as exc:
+            await self._send_msg(escape(strip_emojis(str(exc))), parse_mode=ParseMode.HTML)
+            return
+
+        @safe_async_db
+        def _exec():
+            return mgr.approve_and_execute(
+                sig_id,
+                rpc=self._rpc,
+                position_fraction=position_fraction,
+                stake_amount=stake_amount,
+                leverage=leverage,
+                note="Telegram 指令审批",
+            )
+
+        loop = asyncio.get_running_loop()
+        ok, _, detail = await loop.run_in_executor(None, _exec)
+        prefix = "[已批准]" if ok else "[未通过]"
+        await self._send_msg(escape(strip_emojis(f"{prefix} {detail}")), parse_mode=ParseMode.HTML)
+
+    @authorized_only
+    async def _reject_signal(self, update: Update, context: CallbackContext) -> None:
+        """Handler for /reject SIG-XXXX [note]."""
+        mgr = self._get_approval_manager()
+        if mgr is None:
+            await self._send_msg("人工审批管理器未初始化。", parse_mode=ParseMode.HTML)
+            return
+        if not context.args:
+            await self._send_msg(
+                escape("用法: /reject SIG-XXXX [原因说明]"),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        sig_id = str(context.args[0]).strip().upper()
+        note = " ".join(context.args[1:]).strip() if len(context.args) > 1 else "Telegram 指令驳回"
+        ok, _, detail = mgr.reject_signal(sig_id, note=note)
+        prefix = "[已驳回]" if ok else "[提示]"
+        await self._send_msg(escape(strip_emojis(f"{prefix} {detail}")), parse_mode=ParseMode.HTML)
+
+    async def _safe_edit_callback_msg(self, query: CallbackQuery, text: str) -> None:
+        clean_text = strip_emojis(text)
+        try:
+            await query.edit_message_text(text=clean_text)
+        except BadRequest as err:
+            if "not modified" in err.message.lower():
+                return
+            logger.warning("TelegramError editing callback message: %s", err.message)
+            await self._send_msg(escape(clean_text), parse_mode=ParseMode.HTML)
+        except TelegramError as err:
+            logger.warning("TelegramError editing callback message: %s", err.message)
+            await self._send_msg(escape(clean_text), parse_mode=ParseMode.HTML)
+
+    @authorized_only
+    async def _approve_signal_inline(self, update: Update, _: CallbackContext) -> None:
+        """Inline callback handler for approve_sig__<ID> or approve_sig__<ID>__<PCT>."""
+        if not update.callback_query:
+            return
+        query = update.callback_query
+        if not (query.data and "__" in query.data):
+            return
+        parts = query.data.split("__")
+        sig_id = parts[1].strip().upper()
+        pct_token = parts[2].strip() if len(parts) >= 3 else None
+        position_fraction = parse_callback_fraction(pct_token)
+        if pct_token is not None and position_fraction is None:
+            await query.answer("无效的仓位档位参数。")
+            await self._send_msg(
+                escape(f"[参数错误] 信号 {sig_id} 收到无效档位参数: {pct_token}"),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        # Sub-100ms instant Telegram UI acknowledgement BEFORE executing exchange RPC
+        await query.answer("已收到指令, 正在校验并执行...")
+
+        mgr = self._get_approval_manager()
+        if mgr is None:
+            await self._safe_edit_callback_msg(query, "人工审批管理器未初始化。")
+            return
+
+        @safe_async_db
+        def _exec():
+            return mgr.approve_and_execute(
+                sig_id,
+                rpc=self._rpc,
+                position_fraction=position_fraction,
+                note="Telegram 按钮审批",
+            )
+
+        loop = asyncio.get_running_loop()
+        ok, sig, detail = await loop.run_in_executor(None, _exec)
+        if not ok and sig is not None and sig.status == "pending":
+            # Keep original brief + 4-tier buttons intact so operator can tap a larger tier
+            await self._send_msg(
+                escape(strip_emojis(f"[仓位校验未通过] {detail}")),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        prefix = "[已批准]" if ok else "[未通过]"
+        await self._safe_edit_callback_msg(query, f"{prefix} {detail}")
+
+    @authorized_only
+    async def _reject_signal_inline(self, update: Update, _: CallbackContext) -> None:
+        """Inline callback handler for reject_sig__<ID>."""
+        if not update.callback_query:
+            return
+        query = update.callback_query
+        if not (query.data and "__" in query.data):
+            return
+        sig_id = query.data.split("__", 1)[1].strip().upper()
+        await query.answer("已收到驳回指令, 正在处理...")
+
+        mgr = self._get_approval_manager()
+        if mgr is None:
+            await self._safe_edit_callback_msg(query, "人工审批管理器未初始化。")
+            return
+
+        ok, _, detail = mgr.reject_signal(sig_id, note="Telegram 按钮驳回")
+        prefix = "[已驳回]" if ok else "[提示]"
+        await self._safe_edit_callback_msg(query, f"{prefix} {detail}")
 
     async def _tg_info(self, update: Update, context: CallbackContext) -> None:
         """

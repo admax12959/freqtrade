@@ -91,6 +91,10 @@ _OPENAPI_TAGS = [
         "name": "Notifications",
         "description": "Notification channel configuration and testing.",
     },
+    {
+        "name": "Approvals",
+        "description": "Human-in-the-loop manual signal approval queue.",
+    },
 ]
 
 
@@ -206,6 +210,7 @@ class ApiServer(RPCHandler):
 
     def configure_app(self, app: FastAPI, config):
         from freqtrade.rpc.api_server.api_analysis import router_lookahead, router_recursive
+        from freqtrade.rpc.api_server.api_approvals import router as api_approvals
         from freqtrade.rpc.api_server.api_auth import http_basic_or_jwt_token, router_login
         from freqtrade.rpc.api_server.api_background_tasks import router as api_bg_tasks
         from freqtrade.rpc.api_server.api_backtest import router as api_backtest
@@ -237,6 +242,11 @@ class ApiServer(RPCHandler):
         )
         app.include_router(
             api_notifications,
+            prefix="/api/v1",
+            dependencies=[Depends(http_basic_or_jwt_token)],
+        )
+        app.include_router(
+            api_approvals,
             prefix="/api/v1",
             dependencies=[Depends(http_basic_or_jwt_token)],
         )

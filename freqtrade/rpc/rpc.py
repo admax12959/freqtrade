@@ -1065,14 +1065,24 @@ class RPC:
                 raise RPCException(f"Remaining amount of {remaining} would be too small.")
             sub_amount = amount
 
-        self._freqtrade.execute_trade_exit(
-            trade,
-            current_rate,
-            exit_check,
-            ordertype=order_type,
-            sub_trade_amt=sub_amount,
-            skip_custom_exit_price=price is not None and ordertype == "limit",
+        approval_mgr = getattr(self._freqtrade, "approval_manager", None)
+        exit_permit = (
+            approval_mgr.authorize_force_exit(trade.id)
+            if approval_mgr is not None and trade.id is not None
+            else None
         )
+        try:
+            self._freqtrade.execute_trade_exit(
+                trade,
+                current_rate,
+                exit_check,
+                ordertype=order_type,
+                sub_trade_amt=sub_amount,
+                skip_custom_exit_price=price is not None and ordertype == "limit",
+            )
+        finally:
+            if approval_mgr is not None and exit_permit is not None:
+                approval_mgr.revoke_force_exit(exit_permit)
 
         return True
 
@@ -1134,8 +1144,16 @@ class RPC:
         if is_short and not self._freqtrade.strategy.can_short:
             raise RPCException("Can't go short: the strategy does not allow shorts (can_short).")
 
-    def _force_entry_validations(self, pair: str):
-        if not self._freqtrade.config.get("force_entry_enable", False):
+    def _force_entry_validations(self, pair: str, *, enter_tag: str | None = None):
+        approval_mgr = getattr(self._freqtrade, "approval_manager", None)
+        is_human_approved = bool(
+            self._freqtrade.config.get("manual_approval_required", False)
+            and approval_mgr is not None
+            and enter_tag
+            and enter_tag.startswith("approved:")
+            and approval_mgr.has_valid_token(enter_tag, pair=pair)
+        )
+        if not self._freqtrade.config.get("force_entry_enable", False) and not is_human_approved:
             raise RPCException("Force_entry not enabled.")
 
         if self._freqtrade.state != State.RUNNING:
@@ -1165,7 +1183,7 @@ class RPC:
         Handler for forcebuy <asset> <price>
         Buys a pair trade at the given or current price
         """
-        self._force_entry_validations(pair)
+        self._force_entry_validations(pair, enter_tag=enter_tag)
 
         # check if valid pair
 
@@ -1200,23 +1218,31 @@ class RPC:
             order_type = self._freqtrade.strategy.order_types.get(
                 "force_entry", self._freqtrade.strategy.order_types["entry"]
             )
-        with self._freqtrade._exit_lock:
-            if self._freqtrade.execute_entry(
-                pair,
-                stake_amount,
-                price,
-                ordertype=order_type,
-                trade=trade,
-                is_short=is_short,
-                enter_tag=enter_tag,
-                leverage_=leverage,
-                mode="pos_adjust" if trade else "initial",
-            ):
-                Trade.commit()
-                trade = Trade.get_trades([Trade.is_open.is_(True), Trade.pair == pair]).first()
-                return trade
-            else:
-                raise RPCException(f"Failed to enter position for {pair}.")
+        approval_mgr = getattr(self._freqtrade, "approval_manager", None)
+        force_permit: str | None = None
+        if approval_mgr is not None and not (enter_tag and enter_tag.startswith("approved:")):
+            force_permit = approval_mgr.authorize_force_entry(pair, order_side.value)
+        try:
+            with self._freqtrade._exit_lock:
+                if self._freqtrade.execute_entry(
+                    pair,
+                    stake_amount,
+                    price,
+                    ordertype=order_type,
+                    trade=trade,
+                    is_short=is_short,
+                    enter_tag=enter_tag,
+                    leverage_=leverage,
+                    mode="pos_adjust" if trade else "initial",
+                ):
+                    Trade.commit()
+                    trade = Trade.get_trades([Trade.is_open.is_(True), Trade.pair == pair]).first()
+                    return trade
+                else:
+                    raise RPCException(f"Failed to enter position for {pair}.")
+        finally:
+            if approval_mgr is not None and force_permit is not None:
+                approval_mgr.revoke_force_entry(force_permit)
 
     def _rpc_cancel_open_order(self, trade_id: int):
         if self._freqtrade.state == State.STOPPED:

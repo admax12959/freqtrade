@@ -1,4 +1,4 @@
-import{r as i}from"./mantine-Dxc1umqV.js";/**
+import{r as i}from"./mantine-_1BUlzJ-.js";/**
  * react-router v7.18.7
  *
  * Copyright (c) Remix Software Inc.

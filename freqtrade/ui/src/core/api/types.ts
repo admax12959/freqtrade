@@ -1353,3 +1353,83 @@ export interface NotificationTestResponse {
   latency_ms: number;
   detail: string;
 }
+
+// --- Human-in-the-Loop Pentagon Decision Brief Approvals ---
+
+export type ApprovalSignalKind = 'entry' | 'exit';
+export type ApprovalSignalSide = 'long' | 'short';
+export type ApprovalSignalStatus =
+  | 'pending'
+  | 'executing'
+  | 'approved'
+  | 'rejected'
+  | 'expired'
+  | 'executed'
+  | 'failed';
+
+export interface ApprovalSizingOption {
+  label: string;
+  fraction: number;
+  stake_amount: number;
+  notional: number;
+  meets_min_notional: boolean;
+}
+
+export interface PendingApprovalSignal {
+  id: string;
+  kind: ApprovalSignalKind;
+  pair: string;
+  side: ApprovalSignalSide;
+  trade_id: number | null;
+  ref_price: number;
+  stake_amount: number;
+  leverage: number;
+  notional: number;
+  available_margin?: number;
+  sizing_options?: ApprovalSizingOption[];
+  bluf?: string;
+  strategy_name?: string;
+  stoploss_price: number | null;
+  take_profit_price: number | null;
+  timeframe: string;
+  entry_tag: string;
+  confidence: number | null;
+  risk_scale: number | null;
+  reasoning: string;
+  trace_id: string;
+  ta_summary: string;
+  account_summary: string;
+  risk_note: string;
+  brief_text: string;
+  created_at: string;
+  expires_at: string;
+  ttl_remaining_secs: number;
+  status: ApprovalSignalStatus;
+  decision_note: string;
+  executed_trade_id: number | null;
+}
+
+export interface ApprovalsResponse {
+  manual_approval_required: boolean;
+  pending: PendingApprovalSignal[];
+  recent: PendingApprovalSignal[];
+}
+
+export type ApprovalPositionFraction = 1.0 | 0.75 | 0.5 | 0.25;
+
+export interface ApproveSignalPayload {
+  position_fraction?: ApprovalPositionFraction | null;
+  stake_amount?: number | null;
+  leverage?: number | null;
+  note?: string;
+}
+
+export interface RejectSignalPayload {
+  note?: string;
+}
+
+export interface ApprovalActionResponse {
+  ok: boolean;
+  signal: PendingApprovalSignal | null;
+  detail: string;
+}

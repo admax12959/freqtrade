@@ -86,6 +86,7 @@ class DataProvider:
             self._config.get("llm", {}).get("decision_ttl_secs", 300.0)
         )
         self.__llm_gate_recorder: Callable[..., None] | None = None
+        self.__approval_manager: Any | None = None
 
     def _set_dataframe_max_index(self, pair: str, limit_index: int):
         """
@@ -847,10 +848,18 @@ class DataProvider:
     # --- Native LLM Snapshot Seam (O(1) lock-free CoW, pickle-safe) ---
 
     def __getstate__(self) -> dict[str, Any]:
-        """Strip non-picklable live LLM callback when DataProvider is serialized."""
+        """Strip non-picklable live LLM/approval callbacks when DataProvider is serialized."""
         state = self.__dict__.copy()
         state["_DataProvider__llm_gate_recorder"] = None
+        state["_DataProvider__approval_manager"] = None
         return state
+
+    def _set_approval_manager(self, manager: Any | None) -> None:
+        self.__approval_manager = manager
+
+    def get_approval_manager(self) -> Any | None:
+        """Return attached SignalApprovalManager (or None in backtest/hyperopt/detached)."""
+        return self.__approval_manager
 
     def _set_llm_ttl(self, ttl_secs: float) -> None:
         self.__llm_ttl_secs = max(1.0, float(ttl_secs))

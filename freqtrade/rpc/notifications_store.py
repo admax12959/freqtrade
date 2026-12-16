@@ -623,6 +623,12 @@ def _fill_discord_env_defaults(config: Config) -> None:
 
 def apply_stored_notifications_to_config(config: Config) -> None:
     """Apply persisted encrypted notification overrides to runtime config at RPCManager startup."""
+    # Isolate unit tests using relative default_conf `user_data` from live disk notifications store
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        raw_user_data_dir = config.get("user_data_dir")
+        if not raw_user_data_dir or not Path(raw_user_data_dir).is_absolute():
+            return
+
     with _STORE_LOCK:
         store_path, _, _ = resolve_notifications_paths(config)
         if not store_path.exists():

@@ -741,6 +741,19 @@ CONF_SCHEMA = {
                     "description": "Add Reload button to certain messages.",
                     "type": "boolean",
                 },
+                "disable_emoji": {
+                    "description": (
+                        "Strip all Unicode emoji characters from Telegram notifications."
+                    ),
+                    "type": "boolean",
+                    "default": False,
+                },
+                "brief_style": {
+                    "description": "Notification brief style ('default' or 'pentagon').",
+                    "type": "string",
+                    "enum": ["default", "pentagon"],
+                    "default": "default",
+                },
             },
             "required": ["enabled", "token", "chat_id"],
         },
@@ -821,6 +834,17 @@ CONF_SCHEMA = {
                     "description": "Allow sending custom strategy messages to Discord.",
                     "type": "boolean",
                     "default": True,
+                },
+                "disable_emoji": {
+                    "description": "Strip all Unicode emoji characters from Discord notifications.",
+                    "type": "boolean",
+                    "default": False,
+                },
+                "brief_style": {
+                    "description": "Notification brief style ('default' or 'pentagon').",
+                    "type": "string",
+                    "enum": ["default", "pentagon"],
+                    "default": "default",
                 },
                 "exit_fill": {
                     "type": ["array", "boolean"],
@@ -965,6 +989,28 @@ CONF_SCHEMA = {
         "force_entry_enable": {
             "description": "Force enable entry.",
             "type": "boolean",
+        },
+        "manual_approval_required": {
+            "description": (
+                "Require explicit human approval before executing automated entry or signal exit "
+                "orders."
+            ),
+            "type": "boolean",
+            "default": False,
+        },
+        "approval_ttl_secs": {
+            "description": "Pending manual approval signal expiry time in seconds.",
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 3600,
+            "default": 300,
+        },
+        "approval_cooldown_secs": {
+            "description": "Deduplication cooldown window for repeated approval briefs in seconds.",
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 3600,
+            "default": 300,
         },
         "disable_dataframe_checks": {
             "description": "Disable checks on dataframes.",

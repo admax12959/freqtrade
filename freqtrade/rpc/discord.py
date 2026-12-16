@@ -239,7 +239,7 @@ class Discord(Webhook):
         self._retries = 1
         self._retry_delay = 0.1
         self._timeout = int(discord_cfg.get("timeout", 10))
-        self._disable_emoji = bool(discord_cfg.get("disable_emoji", False))
+        self._disable_emoji = bool(discord_cfg.get("disable_emoji", True))
         self._brief_style = str(discord_cfg.get("brief_style") or "default").strip().lower()
 
         # Persistent HTTP Keep-Alive connection pool reused across all Discord deliveries
@@ -396,16 +396,7 @@ class Discord(Webhook):
         title_zh = _PENTAGON_EVENT_TITLES.get(msg_type, "系统通知")
         pair = str(data.get("pair") or "")
         strip = self._should_strip_emoji()
-        icon = ""
-        if not strip:
-            if msg_type in DISCORD_ALERT_MESSAGE_TYPES:
-                icon = "⚠️ "
-            elif msg_type in (RPCMessageType.ENTRY, RPCMessageType.ENTRY_FILL):
-                icon = "🟢 "
-            elif msg_type in (RPCMessageType.EXIT, RPCMessageType.EXIT_FILL):
-                pr = data.get("profit_ratio")
-                icon = "✅ " if (pr is not None and float(pr) > 0) else "🔴 "
-        title = f"{icon}{title_zh} · {pair}" if pair else f"{icon}{title_zh}"
+        title = f"{title_zh} · {pair}" if pair else title_zh
 
         rows: list[tuple[str, str]] = []
         for field_spec in fields:

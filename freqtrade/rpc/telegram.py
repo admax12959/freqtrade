@@ -214,7 +214,9 @@ class Telegram(RPCHandler):
     @property
     def _disable_emoji(self) -> bool:
         tg_cfg = self._config.get("telegram", {})
-        return bool(tg_cfg.get("disable_emoji", False))
+        if "disable_emoji" in tg_cfg:
+            return bool(tg_cfg["disable_emoji"])
+        return self._is_pentagon_style
 
     def _get_approval_manager(self) -> Any | None:
         return getattr(self._rpc._freqtrade, "approval_manager", None)
@@ -1081,21 +1083,6 @@ class Telegram(RPCHandler):
 
     @staticmethod
     def _event_icon(msg_type: RPCMessageType, data: dict[str, Any], *, strip: bool) -> str:
-        if strip:
-            return ""
-        if msg_type in (
-            RPCMessageType.WARNING,
-            RPCMessageType.EXCEPTION,
-            RPCMessageType.PROTECTION_TRIGGER,
-            RPCMessageType.PROTECTION_TRIGGER_GLOBAL,
-            RPCMessageType.LIQUIDATION_WARNING,
-        ):
-            return "⚠️ "
-        if msg_type in (RPCMessageType.ENTRY, RPCMessageType.ENTRY_FILL):
-            return "🟢 "
-        if msg_type in (RPCMessageType.EXIT, RPCMessageType.EXIT_FILL):
-            pr = data.get("profit_ratio")
-            return "✅ " if (pr is not None and float(pr) > 0) else "🔴 "
         return ""
 
     @staticmethod

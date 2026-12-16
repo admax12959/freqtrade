@@ -327,7 +327,7 @@ def _build_discord_test_embed(
     message: str | None,
     bot_name: str,
     *,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
     brief_style: str = "default",
 ) -> dict[str, Any]:
     now_str = format_local_datetime()
@@ -337,8 +337,7 @@ def _build_discord_test_embed(
 
     if style in ("pentagon", "decision"):
         channel_label = "告警频道" if is_alert else "主频道"
-        icon = "" if strip else ("⚠️ " if is_alert else "✅ ")
-        title = f"{icon}Discord {channel_label}连通测试"
+        title = f"Discord {channel_label}连通测试"
         bluf = (message or "").strip() or (
             f"Discord {channel_label} 推送与交互按钮链路正常。"
         )
@@ -474,7 +473,7 @@ async def test_notification_channel(
             target,
             custom_message,
             bot_name,
-            disable_emoji=bool(d_eff.get("disable_emoji", False)),
+            disable_emoji=bool(d_eff.get("disable_emoji", True)),
             brief_style=str(d_eff.get("brief_style") or "default"),
         )
     if channel == "telegram":
@@ -484,7 +483,7 @@ async def test_notification_channel(
             target,
             custom_message,
             bot_name,
-            disable_emoji=bool(t_eff.get("disable_emoji", False)),
+            disable_emoji=bool(t_eff.get("disable_emoji", True)),
             brief_style=str(t_eff.get("brief_style") or "default"),
         )
     return await _test_webhook(effective["webhook"], config, target, custom_message, bot_name)
@@ -496,7 +495,7 @@ async def _test_discord(
     custom_message: str | None,
     bot_name: str,
     *,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
     brief_style: str = "default",
 ) -> NotificationTestOut:
     mode = d["mode"]
@@ -658,7 +657,7 @@ async def _test_telegram(
     custom_message: str | None,
     bot_name: str,
     *,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
     brief_style: str = "default",
 ) -> NotificationTestOut:
     token = t.get("token", "")
@@ -695,9 +694,8 @@ async def _test_telegram(
         bluf = (custom_message or "").strip() or (
             "Telegram 推送与审批指令 (/pending, /approve, /reject) 连通正常。"
         )
-        icon = "" if disable_emoji else "✅ "
         text = format_pentagon_notification(
-            title=f"{icon}Telegram 连通测试",
+            title="Telegram 连通测试",
             bluf=bluf,
             fields={
                 "实例名称": bot_name or "Freqtrade",

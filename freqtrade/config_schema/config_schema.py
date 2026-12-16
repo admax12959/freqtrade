@@ -758,7 +758,6 @@ CONF_SCHEMA = {
                         "Strip all Unicode emoji characters from Telegram notifications."
                     ),
                     "type": "boolean",
-                    "default": False,
                 },
                 "brief_style": {
                     "description": "Notification style ('default', 'decision', or 'pentagon').",
@@ -862,7 +861,7 @@ CONF_SCHEMA = {
                 "disable_emoji": {
                     "description": "Strip all Unicode emoji characters from Discord notifications.",
                     "type": "boolean",
-                    "default": False,
+                    "default": True,
                 },
                 "brief_style": {
                     "description": "Notification style ('default', 'decision', or 'pentagon').",

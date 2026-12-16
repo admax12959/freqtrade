@@ -414,7 +414,7 @@ def _seed_discord_runtime(config: Config) -> dict[str, Any]:
         "alert_webhook_url": alert_webhook_url,
         "timeout": max(1, min(60, int(cfg.get("timeout", 10)))),
         "allow_custom_messages": bool(cfg.get("allow_custom_messages", True)),
-        "disable_emoji": bool(cfg.get("disable_emoji", False)),
+        "disable_emoji": bool(cfg.get("disable_emoji", True)),
         "brief_style": _normalize_brief_style(cfg.get("brief_style"), "default"),
         "events": events,
     }
@@ -448,7 +448,7 @@ def _seed_telegram_runtime(config: Config) -> dict[str, Any]:
         ),
         "authorized_users": authorized_users,
         "allow_custom_messages": bool(cfg.get("allow_custom_messages", True)),
-        "disable_emoji": bool(cfg.get("disable_emoji", False)),
+        "disable_emoji": bool(cfg.get("disable_emoji", True)),
         "brief_style": _normalize_brief_style(cfg.get("brief_style"), "default"),
         "balance_dust_level": float(cfg.get("balance_dust_level", 0.01)),
         "reload": bool(cfg.get("reload", True)),
@@ -531,7 +531,7 @@ def _decrypt_discord(
     disable_emoji = (
         bool(stored["disable_emoji"])
         if "disable_emoji" in stored
-        else bool(fallback.get("disable_emoji", False) if fallback else False)
+        else bool(fallback.get("disable_emoji", True) if fallback else True)
     )
     brief_style = (
         _normalize_brief_style(stored.get("brief_style"), "default")
@@ -586,7 +586,7 @@ def _decrypt_telegram(
     disable_emoji = (
         bool(stored["disable_emoji"])
         if "disable_emoji" in stored
-        else bool(fallback.get("disable_emoji", False) if fallback else False)
+        else bool(fallback.get("disable_emoji", True) if fallback else True)
     )
     brief_style = (
         _normalize_brief_style(stored.get("brief_style"), "default")
@@ -685,7 +685,7 @@ def runtime_to_public(effective: dict[str, dict[str, Any]]) -> dict[str, dict[st
             "alert_webhook_url_masked": mask_secret(d["alert_webhook_url"]),
             "timeout": int(d["timeout"]),
             "allow_custom_messages": bool(d["allow_custom_messages"]),
-            "disable_emoji": bool(d.get("disable_emoji", False)),
+            "disable_emoji": bool(d.get("disable_emoji", True)),
             "brief_style": _normalize_brief_style(d.get("brief_style"), "default"),
             "events": {
                 k: bool(d["events"].get(k, DISCORD_EVENT_DEFAULTS[k])) for k in DISCORD_EVENT_KEYS
@@ -699,7 +699,7 @@ def runtime_to_public(effective: dict[str, dict[str, Any]]) -> dict[str, dict[st
             "topic_id": t["topic_id"],
             "authorized_users": list(t["authorized_users"]),
             "allow_custom_messages": bool(t["allow_custom_messages"]),
-            "disable_emoji": bool(t.get("disable_emoji", False)),
+            "disable_emoji": bool(t.get("disable_emoji", True)),
             "brief_style": _normalize_brief_style(t.get("brief_style"), "default"),
             "balance_dust_level": float(t["balance_dust_level"]),
             "reload": bool(t["reload"]),
@@ -741,7 +741,7 @@ def _apply_discord_to_config(config: Config, discord: dict[str, Any]) -> None:
     target["alert_webhook_url"] = discord["alert_webhook_url"]
     target["timeout"] = int(discord["timeout"])
     target["allow_custom_messages"] = bool(discord["allow_custom_messages"])
-    target["disable_emoji"] = bool(discord.get("disable_emoji", False))
+    target["disable_emoji"] = bool(discord.get("disable_emoji", True))
     target["brief_style"] = _normalize_brief_style(discord.get("brief_style"), "default")
 
     events = discord["events"]
@@ -769,7 +769,7 @@ def _apply_telegram_to_config(config: Config, telegram: dict[str, Any]) -> None:
     else:
         target.pop("authorized_users", None)
     target["allow_custom_messages"] = bool(telegram["allow_custom_messages"])
-    target["disable_emoji"] = bool(telegram.get("disable_emoji", False))
+    target["disable_emoji"] = bool(telegram.get("disable_emoji", True))
     target["brief_style"] = _normalize_brief_style(telegram.get("brief_style"), "default")
     target["balance_dust_level"] = float(telegram["balance_dust_level"])
     target["reload"] = bool(telegram["reload"])
@@ -954,7 +954,7 @@ def save_discord_config(config: Config, payload: dict[str, Any]) -> dict[str, di
         disable_emoji = (
             bool(payload["disable_emoji"])
             if "disable_emoji" in payload
-            else bool(cur.get("disable_emoji", False))
+            else bool(cur.get("disable_emoji", True))
         )
         brief_style = (
             _normalize_brief_style(payload["brief_style"], "default")
@@ -1090,7 +1090,7 @@ def save_telegram_config(config: Config, payload: dict[str, Any]) -> dict[str, d
         disable_emoji = (
             bool(payload["disable_emoji"])
             if "disable_emoji" in payload
-            else bool(cur.get("disable_emoji", False))
+            else bool(cur.get("disable_emoji", True))
         )
         brief_style = (
             _normalize_brief_style(payload["brief_style"], "default")

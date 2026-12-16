@@ -24,7 +24,7 @@ from typing import Any, Literal
 from wcwidth import wcswidth
 
 
-# Unicode emoji / pictograph matcher used ONLY when disable_emoji=True is explicitly requested.
+# Unicode emoji / pictograph matcher enforced by default (zero-emoji policy).
 _EMOJI_RE = re.compile(
     r"(?:"
     r"[#*0-9]\uFE0F?\u20E3"
@@ -234,7 +234,7 @@ def _fmt_signed_pct(value: float | None) -> str:
     return f"{sign}{value * 100:.2f}%"
 
 
-def _clamp_str(value: str, limit: int, *, disable_emoji: bool = False) -> str:
+def _clamp_str(value: str, limit: int, *, disable_emoji: bool = True) -> str:
     cleaned = strip_emojis(value) if disable_emoji else value
     if len(cleaned) <= limit:
         return cleaned
@@ -925,12 +925,8 @@ def _coerce_brief_view(signal_or_brief: Any) -> dict[str, Any]:
     }
 
 
-def _direction_icon(kind: str, side_lower: str, *, disable_emoji: bool = False) -> str:
-    if disable_emoji:
-        return ""
-    if kind == "exit":
-        return "🟡 "
-    return "🔴 " if side_lower == "short" else "🟢 "
+def _direction_icon(kind: str, side_lower: str, *, disable_emoji: bool = True) -> str:
+    return ""
 
 
 def _indicator_line(v: dict[str, Any]) -> str:
@@ -979,7 +975,7 @@ def _format_rr(retreat: RetreatPlan) -> str:
 def _format_aligned_sizing_table(
     sizing_options: list[dict[str, Any]],
     *,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> list[str]:
     """East-Asian display-width (`wcwidth`) aligned table for plain-text logs/fallback."""
     if not sizing_options:
@@ -997,11 +993,9 @@ def _format_aligned_sizing_table(
         meets = bool(opt.get("meets_min_notional", True))
         min_n = float(opt.get("min_notional") or 0.0)
         if meets:
-            status = "可执行" if disable_emoji else "✅ 可执行"
+            status = "可执行"
         else:
             status = f"低于{min_n:.0f}U" if min_n > 0 else "不足额"
-            if not disable_emoji:
-                status = f"⛔ {status}"
         rows.append((label, stake, notional, max_loss, status))
 
     widths = [max(_display_width(r[col]) for r in rows) + 2 for col in range(5)]
@@ -1024,7 +1018,7 @@ def _format_aligned_sizing_table(
 def format_pentagon_brief_sections(
     signal_or_brief: Any,
     *,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> dict[str, str]:
     """Return structured Chinese decision sections (retained function name for compatibility)."""
     v = _coerce_brief_view(signal_or_brief)
@@ -1088,7 +1082,7 @@ def format_pentagon_brief_sections(
     }
 
 
-def render_plain_brief(signal_or_brief: Any, *, disable_emoji: bool = False) -> str:
+def render_plain_brief(signal_or_brief: Any, *, disable_emoji: bool = True) -> str:
     """Render clean, `wcwidth`-aligned plain-text Chinese Decision Brief."""
     v = _coerce_brief_view(signal_or_brief)
     retreat: RetreatPlan = v["retreat_plan"]
@@ -1136,35 +1130,31 @@ def render_plain_brief(signal_or_brief: Any, *, disable_emoji: bool = False) -> 
 def build_telegram_brief_buttons(
     signal_or_brief: Any,
     *,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> list[list[tuple[str, str]]]:
     """Build mobile-friendly 2x2 + 1 Telegram inline keyboard tuples `(label, callback_data)`."""
     v = _coerce_brief_view(signal_or_brief)
     sig_id = v["id"]
     if v["kind"] == "exit":
-        ok_lbl = "确认平仓" if disable_emoji else "🟡 确认平仓"
-        rj_lbl = "保留持仓" if disable_emoji else "✖ 保留持仓"
         return [
             [
-                (ok_lbl, f"approve_sig__{sig_id}__100"),
-                (rj_lbl, f"reject_sig__{sig_id}"),
+                ("确认平仓", f"approve_sig__{sig_id}__100"),
+                ("保留持仓", f"reject_sig__{sig_id}"),
             ]
         ]
 
-    icon = _direction_icon("entry", v["side_lower"], disable_emoji=disable_emoji)
     side_zh = v["side_zh"]
-    rj_lbl = "驳回放弃" if disable_emoji else "✖ 驳回放弃"
     return [
         [
-            (f"{icon}{side_zh} 全仓 100%", f"approve_sig__{sig_id}__100"),
-            (f"{icon}{side_zh} 3/4 仓", f"approve_sig__{sig_id}__75"),
+            (f"{side_zh} 全仓 100%", f"approve_sig__{sig_id}__100"),
+            (f"{side_zh} 3/4 仓", f"approve_sig__{sig_id}__75"),
         ],
         [
-            (f"{icon}{side_zh} 半仓 50%", f"approve_sig__{sig_id}__50"),
-            (f"{icon}{side_zh} 1/4 仓", f"approve_sig__{sig_id}__25"),
+            (f"{side_zh} 半仓 50%", f"approve_sig__{sig_id}__50"),
+            (f"{side_zh} 1/4 仓", f"approve_sig__{sig_id}__25"),
         ],
         [
-            (rj_lbl, f"reject_sig__{sig_id}"),
+            ("驳回放弃", f"reject_sig__{sig_id}"),
         ],
     ]
 
@@ -1173,7 +1163,7 @@ def build_discord_brief_components(
     signal_or_brief: Any,
     *,
     disabled: bool = False,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> list[dict[str, Any]]:
     """Build native Discord API v10 ActionRow + Interactive Buttons for entry/exit signals."""
     v = _coerce_brief_view(signal_or_brief)
@@ -1204,7 +1194,6 @@ def build_discord_brief_components(
 
     side_zh = v["side_zh"]
     btn_style = DISCORD_BUTTON_DANGER if v["side_lower"] == "short" else DISCORD_BUTTON_SUCCESS
-    icon = "" if disable_emoji else ("🔴 " if v["side_lower"] == "short" else "🟢 ")
     tier_defs = (
         ("全仓 100%", "100"),
         ("3/4 仓", "75"),
@@ -1215,7 +1204,7 @@ def build_discord_brief_components(
         {
             "type": DISCORD_COMPONENT_BUTTON,
             "style": btn_style,
-            "label": f"{icon}{side_zh} {lbl}",
+            "label": f"{side_zh} {lbl}",
             "custom_id": f"ft_ap:{sig_id}:{pct}",
             "disabled": disabled,
         }
@@ -1246,7 +1235,7 @@ def build_discord_brief_components(
 def _format_telegram_sizing_lines(
     sizing_options: list[dict[str, Any]],
     *,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> list[str]:
     lines: list[str] = []
     for opt in sizing_options:
@@ -1257,14 +1246,14 @@ def _format_telegram_sizing_lines(
         meets = bool(opt.get("meets_min_notional", True))
         min_n = float(opt.get("min_notional") or 0.0)
         if meets:
-            mark = "[可]" if disable_emoji else "✅"
+            mark = "[可]"
             tail = (
                 f"最大亏 <code>-{float(raw_loss):.2f} U</code>"
                 if raw_loss is not None
                 else "未设硬止损"
             )
         else:
-            mark = "[低]" if disable_emoji else "⛔"
+            mark = "[低]"
             tail = f"低于最小额 <code>{min_n:.0f} U</code>" if min_n > 0 else "低于最小额"
         lines.append(
             f"{mark} <b>{escape(label)}</b>: <code>{stake:.2f} U</code> → 仓位 "
@@ -1276,7 +1265,7 @@ def _format_telegram_sizing_lines(
 def _format_discord_sizing_lines(
     sizing_options: list[dict[str, Any]],
     *,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> str:
     lines: list[str] = []
     for opt in sizing_options:
@@ -1287,10 +1276,10 @@ def _format_discord_sizing_lines(
         meets = bool(opt.get("meets_min_notional", True))
         min_n = float(opt.get("min_notional") or 0.0)
         if meets:
-            mark = "[可]" if disable_emoji else "✅"
+            mark = "[可]"
             tail = f"最大亏 `-{float(raw_loss):.2f} U`" if raw_loss is not None else "未设硬止损"
         else:
-            mark = "[低]" if disable_emoji else "⛔"
+            mark = "[低]"
             tail = f"低于最小额 `{min_n:.0f} U`" if min_n > 0 else "低于最小额"
         lines.append(
             f"{mark} **{label}** | 保证金 `{stake:.2f} U` → 仓位 `{notional:.2f} U` | {tail}"
@@ -1302,7 +1291,7 @@ def render_telegram_brief(
     signal_or_brief: Any,
     *,
     mode_label: str = "实盘审批",
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> tuple[str, list[list[tuple[str, str]]]]:
     """Render clean, alignment-proof Telegram HTML Decision Brief (<= 4000 chars) + 2x2 buttons."""
     v = _coerce_brief_view(signal_or_brief)
@@ -1431,7 +1420,7 @@ def render_telegram_pentagon_event(
     fields: list[tuple[str, Any]] | dict[str, Any],
     action: str = "",
     category_label: str = "实盘通知",
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> str:
     """Render clean Chinese HTML operational/alert event for Telegram (tag-safe <= 4000 chars)."""
     now_str = format_local_datetime()
@@ -1530,7 +1519,7 @@ def _shrink_embed_once(embed: dict[str, Any], excess: int, *, disable_emoji: boo
 def _enforce_discord_embed_limits(
     embed: dict[str, Any],
     *,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> dict[str, Any]:
     """Clamp all Discord embed text fields (<= 1024/field, <= 5800 total)."""
     if isinstance(embed.get("author"), dict) and "name" in embed["author"]:
@@ -1575,7 +1564,7 @@ def render_discord_brief_embed(
     signal_or_brief: Any,
     *,
     include_components: bool = True,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
     settled_status: str | None = None,
     settled_detail: str | None = None,
 ) -> dict[str, Any]:
@@ -1709,7 +1698,7 @@ def format_discord_pentagon_event_embed(
     action: str = "",
     footer_text: str = "",
     timestamp: str | None = None,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> dict[str, Any]:
     """Render clean Chinese Discord Embed for operational/trade/alert events (full local time)."""
     color_map = {
@@ -1761,7 +1750,7 @@ def format_pentagon_notification(
     risk: str = "",
     action: str = "",
     *,
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> str:
     """Render a clean Chinese operational notification with full `YYYY-MM-DD HH:MM:SS` timestamp."""
     now_str = format_local_datetime()
@@ -1792,7 +1781,7 @@ def format_telegram_pentagon_brief(
     signal_or_brief: Any,
     *,
     mode_label: str = "实盘审批",
-    disable_emoji: bool = False,
+    disable_emoji: bool = True,
 ) -> str:
     """Convenience wrapper returning only the rendered Telegram HTML string."""
     html_text, _ = render_telegram_brief(

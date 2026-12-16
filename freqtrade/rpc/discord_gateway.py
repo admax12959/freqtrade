@@ -103,7 +103,7 @@ class DiscordInteractionGateway:
         alert_channel_id: str = "",
         owner_id: str = "",
         authorized_user_ids: list[str] | tuple[str, ...] = (),
-        disable_emoji: bool = False,
+        disable_emoji: bool = True,
     ) -> None:
         self._rpc = rpc
         self._bot_token = str(bot_token or "").strip()
@@ -587,7 +587,7 @@ class DiscordInteractionGateway:
         position_fraction = parse_callback_fraction(arg)
         if arg is not None and position_fraction is None:
             await self._send_ephemeral_followup(
-                session, app_id, token, f"⛔ 无效仓位档位参数: {arg}"
+                session, app_id, token, f"[参数错误] 无效仓位档位参数: {arg}"
             )
             return
 
@@ -604,7 +604,7 @@ class DiscordInteractionGateway:
 
         ok, sig, detail = await asyncio.get_running_loop().run_in_executor(None, _approve)
         if not ok and sig is not None and sig.status in ("pending", "executing"):
-            prefix = "⏳ " if sig.status == "executing" else "⛔ 仓位校验未通过: "
+            prefix = "[执行中] " if sig.status == "executing" else "[仓位校验未通过] "
             await self._send_ephemeral_followup(session, app_id, token, f"{prefix}{detail}")
             return
         if not ok and sig is not None and sig.status != "failed":
@@ -620,10 +620,10 @@ class DiscordInteractionGateway:
             )
             edited = await self._edit_original_response(session, app_id, token, updated_payload)
             if not edited:
-                prefix = "✅" if ok else "⛔"
+                prefix = "[已执行]" if ok else "[失败]"
                 await self._send_ephemeral_followup(session, app_id, token, f"{prefix} {detail}")
         else:
-            prefix = "✅" if ok else "⛔"
+            prefix = "[已执行]" if ok else "[失败]"
             await self._send_ephemeral_followup(session, app_id, token, f"{prefix} {detail}")
 
     async def _handle_interaction(
@@ -651,7 +651,7 @@ class DiscordInteractionGateway:
                 session,
                 interaction_id,
                 interaction_token,
-                {"type": 4, "data": {"content": f"⛔ {auth_err}", "flags": _EPHEMERAL_FLAG}},
+                {"type": 4, "data": {"content": f"[无权限] {auth_err}", "flags": _EPHEMERAL_FLAG}},
             )
             return
 
@@ -664,7 +664,7 @@ class DiscordInteractionGateway:
         mgr = self._get_approval_manager()
         if mgr is None:
             await self._send_ephemeral_followup(
-                session, app_id, interaction_token, "⛔ 人工审批管理器未初始化。"
+                session, app_id, interaction_token, "[未初始化] 人工审批管理器未初始化。"
             )
             return
 
@@ -681,5 +681,5 @@ class DiscordInteractionGateway:
                 session,
                 app_id,
                 interaction_token,
-                f"⛔ 处理指令时发生异常 ({type(exc).__name__}), 请在 Web 控制台核查状态。",
+                f"[异常] 处理指令时发生异常 ({type(exc).__name__}), 请在 Web 控制台核查状态。",
             )

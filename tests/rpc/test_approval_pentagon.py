@@ -1533,3 +1533,74 @@ async def test_audit_telegram_html_escape_overflow_pentagon_events_and_discord_4
     assert Discord._parse_retry_after(SimpleNamespace(headers={"Retry-After": "inf"}), 0.1) == 0.25
     assert Discord._parse_retry_after(SimpleNamespace(headers=None), 0.1) == 0.25
 
+
+def test_zero_emoji_default_policy_and_source_guard(default_conf, tmp_path):
+    """Enforce zero-emoji defaults across renderers, store defaults, and source files."""
+    from pathlib import Path
+
+    from freqtrade.rpc.api_server.api_notifications import _build_discord_test_embed
+    from freqtrade.rpc.discord_gateway import DiscordInteractionGateway
+    from freqtrade.rpc.notifications_store import get_effective_runtime
+
+    sig = _make_sample_signal(reasoning="突破确认, 顺势做多")
+    sig.reasoning = "\N{FIRE} 突破确认 \N{WHITE HEAVY CHECK MARK}"
+
+    # 1. All custom brief/event renderers default to zero emoji without explicit disable_emoji=True
+    plain = render_plain_brief(sig)
+    assert contains_emoji(plain) is False
+
+    tg_html, tg_buttons = render_telegram_brief(sig)
+    assert contains_emoji(tg_html) is False
+    assert all(not contains_emoji(lbl) for row in tg_buttons for lbl, _ in row)
+
+    dc_payload = render_discord_brief_embed(sig, include_components=True)
+    dc_embed = dc_payload["embeds"][0]
+    assert contains_emoji(dc_embed["title"]) is False
+    assert contains_emoji(dc_embed["description"]) is False
+    assert all(
+        not contains_emoji(f["name"]) and not contains_emoji(f["value"])
+        for f in dc_embed["fields"]
+    )
+    assert all(
+        not contains_emoji(btn["label"])
+        for row in dc_payload["components"]
+        for btn in row["components"]
+    )
+
+    test_embed = _build_discord_test_embed(
+        "alert",
+        "\N{WARNING SIGN} 连通测试 \N{WHITE HEAVY CHECK MARK}",
+        "bot",
+        brief_style="decision",
+    )["embeds"][0]
+    assert contains_emoji(test_embed["title"]) is False
+    assert contains_emoji(test_embed["description"]) is False
+
+    # 2. Store & Gateway defaults enforce disable_emoji=True
+    conf = default_conf.copy()
+    conf["user_data_dir"] = tmp_path
+    conf["discord"] = {"enabled": False}
+    conf["telegram"] = {"enabled": False, "token": "", "chat_id": ""}
+    eff = get_effective_runtime(conf)
+    assert eff["discord"]["disable_emoji"] is True
+    assert eff["telegram"]["disable_emoji"] is True
+
+    gw = DiscordInteractionGateway(rpc=MagicMock(), bot_token="tok")
+    assert gw._disable_emoji is True
+
+    # 3. Mechanical source guard: custom notification modules & LLM prompt contain zero emoji
+    repo_root = Path(__file__).resolve().parents[2]
+    guarded_files = [
+        "freqtrade/rpc/brief_protocol.py",
+        "freqtrade/rpc/discord.py",
+        "freqtrade/rpc/discord_gateway.py",
+        "freqtrade/rpc/approval.py",
+        "freqtrade/rpc/notifications_store.py",
+        "freqtrade/rpc/api_server/api_notifications.py",
+        "user_data/llm_prompts/binance_perps_v1/system.md",
+    ]
+    for rel in guarded_files:
+        content = (repo_root / rel).read_text(encoding="utf-8")
+        assert contains_emoji(content) is False, f"Unexpected Unicode emoji found in {rel}"
+
+

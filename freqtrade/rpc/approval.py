@@ -31,6 +31,8 @@ from freqtrade.rpc.brief_protocol import (
     build_default_retreat_plan,
     build_discord_brief_components,
     build_telegram_brief_buttons,
+    ceil_usdt,
+    compute_min_executable_option,
     compute_sizing_options,
     contains_emoji,
     format_discord_pentagon_embed,
@@ -72,6 +74,8 @@ __all__ = [
     "build_default_retreat_plan",
     "build_discord_brief_components",
     "build_telegram_brief_buttons",
+    "ceil_usdt",
+    "compute_min_executable_option",
     "compute_sizing_options",
     "contains_emoji",
     "format_discord_pentagon_embed",
@@ -81,12 +85,15 @@ __all__ = [
     "format_pentagon_brief_sections",
     "format_pentagon_notification",
     "format_telegram_pentagon_brief",
+    "is_min_size_token",
     "parse_callback_fraction",
     "parse_position_size_arg",
     "render_discord_brief_embed",
     "render_plain_brief",
     "render_telegram_brief",
     "render_telegram_pentagon_event",
+    "resolve_pair_min_notional",
+    "resolve_tradable_margin",
     "strip_emojis",
     "translate_trading_term",
 ]
@@ -124,6 +131,211 @@ _PCT_CALLBACK_TO_FRACTION: dict[str, float] = {
     "50": 0.5,
     "25": 0.25,
 }
+
+_MIN_SIZE_TOKENS: frozenset[str] = frozenset({"min", "minimum", "最小", "最小仓", "最小可下"})
+
+
+def is_min_size_token(raw: str | None) -> bool:
+    """Return True if `raw` selects the pair's minimum executable stake floor."""
+    if not raw:
+        return False
+    return str(raw).strip().lower() in _MIN_SIZE_TOKENS
+
+
+def _safe_pos_float(value: Any, *, allow_str: bool = False) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if not isinstance(value, (int, float)) and not (allow_str and isinstance(value, str)):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(parsed) and parsed > 0:
+        return parsed
+    return None
+
+
+def resolve_tradable_margin(
+    wallets: Any,
+    config: Config | dict[str, Any],
+    *,
+    safety_ratio: float = DEFAULT_TRADABLE_SAFETY_RATIO,
+    fallback: float = 0.0,
+) -> float:
+    """Resolve live tradable margin capped by both safety cushion and available_stake_amount."""
+    eff_safety = min(DEFAULT_TRADABLE_SAFETY_RATIO, max(0.1, float(safety_ratio)))
+    if wallets is not None:
+        stake_currency = str(config.get("stake_currency", "USDT"))
+        live_free: float | None = None
+        try:
+            live_free = _safe_pos_float(wallets.get_free(stake_currency))
+        except Exception:
+            logger.debug("Could not read live free margin from wallets", exc_info=True)
+
+        avail_stake: float | None = None
+        get_avail = getattr(wallets, "get_available_stake_amount", None)
+        if callable(get_avail):
+            try:
+                avail_stake = _safe_pos_float(get_avail())
+            except Exception:
+                logger.debug("Could not read available stake amount", exc_info=True)
+
+        if live_free is not None and avail_stake is not None:
+            return min(live_free * eff_safety, avail_stake)
+        if live_free is not None:
+            return live_free * eff_safety
+        if avail_stake is not None:
+            return avail_stake
+    return max(0.0, float(fallback or 0.0)) * eff_safety
+
+
+def _resolve_amount_step(exchange: Any, pair: str, market: dict[str, Any]) -> float | None:
+    get_prec = getattr(exchange, "get_precision_amount", None)
+    raw_prec = None
+    if callable(get_prec):
+        try:
+            raw_prec = get_prec(pair)
+        except Exception:
+            raw_prec = None
+    if raw_prec is None:
+        precision = market.get("precision")
+        if isinstance(precision, dict):
+            raw_prec = precision.get("amount")
+    prec_val = _safe_pos_float(raw_prec)
+    if prec_val is None:
+        return None
+    # CCXT precisionMode: TICK_SIZE=4, DECIMAL_PLACES=2
+    prec_mode = getattr(exchange, "precisionMode", None)
+    if prec_mode == 2 and prec_val >= 1 and float(int(prec_val)) == prec_val:
+        return 10.0 ** (-int(prec_val))
+    if prec_mode == 4 or prec_val < 1.0:
+        return prec_val
+    if float(int(prec_val)) == prec_val and prec_val <= 12:
+        return 10.0 ** (-int(prec_val))
+    return prec_val
+
+
+def _resolve_step_floor_notional(
+    exchange: Any,
+    pair: str,
+    market: dict[str, Any],
+    *,
+    base_notional: float,
+    raw_cost_min: float,
+    price: float,
+    contract_size: float,
+) -> float | None:
+    """Guard against coarse lot precision truncating notional below raw_cost_min."""
+    amt_to_prec = getattr(exchange, "amount_to_precision", None)
+    if raw_cost_min <= 0 or price <= 0 or not callable(amt_to_prec):
+        return None
+    try:
+        raw_contracts = base_notional / (price * contract_size)
+        prec_contracts = _safe_pos_float(amt_to_prec(pair, raw_contracts))
+        if (
+            prec_contracts is not None
+            and (prec_contracts * contract_size * price) + 1e-9 >= raw_cost_min
+        ):
+            return None
+        step = _resolve_amount_step(exchange, pair, market)
+        if step is None or step <= 0:
+            return None
+        min_contracts = math.ceil((raw_cost_min / (price * contract_size)) / step - 1e-9) * step
+        step_notional = min_contracts * contract_size * price
+        ex_cfg = getattr(exchange, "_config", None)
+        reserve = 1.0 + float(
+            ex_cfg.get("amount_reserve_percent", 0.05) if isinstance(ex_cfg, dict) else 0.05
+        )
+        return step_notional * reserve
+    except Exception:
+        logger.debug("Could not check amount precision floor for %s", pair, exc_info=True)
+        return None
+
+
+def resolve_pair_min_notional(
+    exchange: Any,
+    pair: str,
+    *,
+    ref_price: float = 0.0,
+    leverage: float = 1.0,
+    stoploss: float = 0.0,
+    fallback: float = 0.0,
+) -> float:
+    """Compute effective minimum executable notional across all exchange & Freqtrade constraints.
+
+    Unifies:
+    1. Exchange `limits.cost.min` (min quote notional),
+    2. Exchange `limits.amount.min * contractSize * ref_price` (min lot size),
+    3. Freqtrade `exchange.get_min_pair_stake_amount(pair, ref_price, stoploss, leverage)`
+       (includes `amount_reserve_percent` and stoploss reserve so `execute_entry` never rejects),
+    4. Contract step-size truncation floor so `amount_to_precision(qty) * ref_price >= cost.min`.
+    """
+    eff_lev = max(1.0, float(leverage or 1.0))
+    price = _safe_pos_float(ref_price) or 0.0
+    sl_val = (
+        float(stoploss)
+        if isinstance(stoploss, (int, float)) and math.isfinite(stoploss)
+        else 0.0
+    )
+
+    candidates: list[float] = []
+    raw_cost_min = 0.0
+    markets = getattr(exchange, "markets", None)
+    market = markets.get(pair) if isinstance(markets, dict) else None
+
+    if isinstance(market, dict):
+        contract_size = _safe_pos_float(market.get("contractSize"), allow_str=True) or 1.0
+        limits = market.get("limits")
+        if isinstance(limits, dict):
+            cost_lim = limits.get("cost")
+            c_min = _safe_pos_float(
+                cost_lim.get("min") if isinstance(cost_lim, dict) else None,
+                allow_str=True,
+            )
+            if c_min is not None:
+                raw_cost_min = c_min
+                candidates.append(c_min)
+            a_min = (
+                _safe_pos_float(
+                    (limits.get("amount") or {}).get("min")
+                    if isinstance(limits.get("amount"), dict)
+                    else None,
+                    allow_str=True,
+                )
+                if price > 0
+                else None
+            )
+            if a_min is not None:
+                candidates.append(a_min * contract_size * price)
+
+        get_min_stake = getattr(exchange, "get_min_pair_stake_amount", None)
+        if callable(get_min_stake) and price > 0:
+            try:
+                ft_min_stake = _safe_pos_float(get_min_stake(pair, price, sl_val, eff_lev))
+                if ft_min_stake is not None:
+                    candidates.append(ft_min_stake * eff_lev)
+            except Exception:
+                logger.debug(
+                    "Could not query get_min_pair_stake_amount for %s", pair, exc_info=True
+                )
+
+        if candidates:
+            step_floor = _resolve_step_floor_notional(
+                exchange,
+                pair,
+                market,
+                base_notional=max(candidates),
+                raw_cost_min=raw_cost_min,
+                price=price,
+                contract_size=contract_size,
+            )
+            if step_floor is not None:
+                candidates.append(step_floor)
+
+    if candidates:
+        return ceil_usdt(max(candidates))
+    return max(0.0, float(fallback or 0.0))
 
 
 def parse_position_size_arg(raw: str) -> tuple[float | None, float | None]:
@@ -489,56 +701,34 @@ class SignalApprovalManager:
         """Compute live tradable margin with safety cushion, capped by available_stake_amount."""
         ft = getattr(rpc, "_freqtrade", None)
         wallets = getattr(ft, "wallets", None)
-        safety = self.tradable_safety_ratio
-        if wallets is not None:
-            stake_currency = str(self._config.get("stake_currency", "USDT"))
-            live_free: float | None = None
-            try:
-                val = float(wallets.get_free(stake_currency))
-                if math.isfinite(val) and val > 0:
-                    live_free = val
-            except Exception:
-                logger.debug("Could not read live free margin from wallets", exc_info=True)
-
-            avail_stake: float | None = None
-            get_avail = getattr(wallets, "get_available_stake_amount", None)
-            if callable(get_avail):
-                try:
-                    raw_avail = get_avail()
-                    if isinstance(raw_avail, (int, float)) and not isinstance(raw_avail, bool):
-                        val_avail = float(raw_avail)
-                        if math.isfinite(val_avail) and val_avail > 0:
-                            avail_stake = val_avail
-                except Exception:
-                    logger.debug("Could not read available stake amount", exc_info=True)
-
-            if live_free is not None and avail_stake is not None:
-                return min(live_free * safety, avail_stake)
-            if live_free is not None:
-                return live_free * safety
-            if avail_stake is not None:
-                return avail_stake
-        return max(0.0, float(fallback or 0.0)) * safety
+        return resolve_tradable_margin(
+            wallets,
+            self._config,
+            safety_ratio=self.tradable_safety_ratio,
+            fallback=fallback,
+        )
 
     @staticmethod
-    def _resolve_min_notional(rpc: Any, pair: str, fallback: float) -> float:
+    def _resolve_min_notional(
+        rpc: Any,
+        pair: str,
+        fallback: float,
+        *,
+        ref_price: float = 0.0,
+        leverage: float = 1.0,
+    ) -> float:
         ft = getattr(rpc, "_freqtrade", None)
         exchange = getattr(ft, "exchange", None)
-        markets = getattr(exchange, "markets", None)
-        if isinstance(markets, dict):
-            market = markets.get(pair)
-            if isinstance(market, dict):
-                limits = market.get("limits")
-                if isinstance(limits, dict):
-                    cost = limits.get("cost")
-                    if isinstance(cost, dict) and cost.get("min") is not None:
-                        try:
-                            val = float(cost["min"])
-                            if math.isfinite(val) and val > 0:
-                                return val
-                        except (TypeError, ValueError):
-                            pass
-        return max(0.0, float(fallback or 0.0))
+        strategy = getattr(ft, "strategy", None)
+        stoploss = float(getattr(strategy, "stoploss", 0.0) or 0.0)
+        return resolve_pair_min_notional(
+            exchange,
+            pair,
+            ref_price=ref_price,
+            leverage=leverage,
+            stoploss=stoploss,
+            fallback=fallback,
+        )
 
     def submit_brief(
         self,
@@ -1065,10 +1255,16 @@ class SignalApprovalManager:
                 raw_avail = round(live_free / ratio, 4) if ratio > 0 else live_free
                 if raw_avail > 0:
                     signal.available_margin = raw_avail
-                min_cost = self._resolve_min_notional(rpc, signal.pair, signal.min_notional)
-                signal.min_notional = min_cost
                 prev_lev = signal.leverage
                 signal.leverage = self._normalize_leverage(signal.leverage, rpc=rpc)
+                min_cost = self._resolve_min_notional(
+                    rpc,
+                    signal.pair,
+                    signal.min_notional,
+                    ref_price=signal.ref_price,
+                    leverage=signal.leverage,
+                )
+                signal.min_notional = min_cost
                 if not math.isclose(signal.leverage, prev_lev, rel_tol=0.0, abs_tol=1e-9):
                     if signal.stake_amount > 0:
                         signal.notional = round(signal.stake_amount * signal.leverage, 4)
@@ -1119,6 +1315,7 @@ class SignalApprovalManager:
         position_fraction: float | None,
         stake_amount: float | None,
         leverage: float | None,
+        use_min_stake: bool,
         ref: datetime,
     ) -> tuple[PendingSignal | None, str | None, float | None, float, str]:
         """Validate signal, resolve stake/min-notional, and atomically claim for execution.
@@ -1160,6 +1357,7 @@ class SignalApprovalManager:
                     position_fraction=position_fraction,
                     stake_amount=stake_amount,
                     eff_lev=eff_lev,
+                    use_min_stake=use_min_stake,
                 )
                 if size_err:
                     return signal, None, None, eff_lev, size_err
@@ -1185,29 +1383,63 @@ class SignalApprovalManager:
         position_fraction: float | None,
         stake_amount: float | None,
         eff_lev: float,
+        use_min_stake: bool = False,
     ) -> tuple[float | None, str]:
-        eff_stake = stake_amount
-        if eff_stake is None and position_fraction is not None:
+        min_cost = self._resolve_min_notional(
+            rpc,
+            signal.pair,
+            signal.min_notional,
+            ref_price=signal.ref_price,
+            leverage=eff_lev,
+        )
+        min_stake_req = ceil_usdt(min_cost / eff_lev) if min_cost > 0 else 0.0
+
+        if use_min_stake:
             tradable_margin = self._resolve_live_tradable_margin(rpc, signal.available_margin)
             if tradable_margin <= 0:
                 return (
                     None,
-                    "当前可用保证金不足, 无法按所选档位计算下单金额, 信号仍保留待审批。",
+                    "当前可用保证金不足, 无法按最小可下档位计算下单金额, 信号仍保留待审批。",
                 )
-            eff_stake = round(tradable_margin * position_fraction, 2)
-        elif eff_stake is None:
-            eff_stake = signal.stake_amount or None
+            if min_stake_req > 0:
+                if min_stake_req > tradable_margin + 1e-9:
+                    return (
+                        None,
+                        (
+                            f"当前可用保证金 {tradable_margin:.2f} USDT 低于 {signal.pair} "
+                            f"最小可执行保证金 {min_stake_req:.2f} USDT "
+                            f"(最小名义额 {min_cost:.2f} USDT), "
+                            f"信号 {signal.id} 仍保留为待审批状态。"
+                        ),
+                    )
+                eff_stake = min(min_stake_req, round(tradable_margin, 2))
+            else:
+                eff_stake = signal.stake_amount or round(tradable_margin * 0.25, 2)
+        else:
+            eff_stake = stake_amount
+            if eff_stake is None and position_fraction is not None:
+                tradable_margin = self._resolve_live_tradable_margin(rpc, signal.available_margin)
+                if tradable_margin <= 0:
+                    return (
+                        None,
+                        "当前可用保证金不足, 无法按所选档位计算下单金额, 信号仍保留待审批。",
+                    )
+                eff_stake = round(tradable_margin * position_fraction, 2)
+            elif eff_stake is None:
+                eff_stake = signal.stake_amount or None
 
-        min_cost = self._resolve_min_notional(rpc, signal.pair, signal.min_notional)
         if eff_stake is not None and min_cost > 0:
             eff_notional = round(eff_stake * eff_lev, 2)
-            if eff_notional < min_cost:
+            if eff_notional + 1e-9 < min_cost:
                 return (
                     None,
                     (
                         f"所选仓位名义价值 {eff_notional:.2f} USDT 低于 {signal.pair} "
-                        f"交易所最小下单额 {min_cost:.2f} USDT, 信号 {signal.id} "
-                        "仍保留为待审批状态, 请改选更大仓位档位或输入自定义金额。"
+                        f"交易所最小下单额 {min_cost:.2f} USDT "
+                        f"(最小保证金 {min_stake_req:.2f} USDT), "
+                        f"信号 {signal.id} 仍保留为待审批状态, "
+                        f"请改选更大仓位档位、最小可下档位或输入不少于 "
+                        f"{min_stake_req:.2f} USDT 的自定义金额。"
                     ),
                 )
         return eff_stake, ""
@@ -1217,6 +1449,7 @@ class SignalApprovalManager:
         position_fraction: float | None,
         stake_amount: float | None,
         leverage: float | None,
+        use_min_stake: bool = False,
     ) -> str:
         if stake_amount is not None and (not math.isfinite(stake_amount) or stake_amount <= 0):
             return "保证金金额 (stake_amount) 必须为大于 0 的有限数值。"
@@ -1224,6 +1457,8 @@ class SignalApprovalManager:
             return "杠杆倍数 (leverage) 必须为大于等于 1.0 的有限数值。"
         if position_fraction is not None and position_fraction not in VALID_POSITION_FRACTIONS:
             return "仓位档位 (position_fraction) 仅支持 1.0 / 0.75 / 0.5 / 0.25。"
+        if use_min_stake and (position_fraction is not None or stake_amount is not None):
+            return "最小可下档位 (use_min_stake) 不能与固定比例或自定义保证金同时指定。"
         return ""
 
     def approve_and_execute(
@@ -1234,6 +1469,7 @@ class SignalApprovalManager:
         position_fraction: float | None = None,
         stake_amount: float | None = None,
         leverage: float | None = None,
+        use_min_stake: bool = False,
         note: str = "",
         now: datetime | None = None,
     ) -> tuple[bool, PendingSignal | None, str]:
@@ -1242,7 +1478,9 @@ class SignalApprovalManager:
         sig_key = signal_id.strip().upper()
         clean_note = strip_emojis(note or "").strip()
 
-        param_err = self._validate_approve_params(position_fraction, stake_amount, leverage)
+        param_err = self._validate_approve_params(
+            position_fraction, stake_amount, leverage, use_min_stake=use_min_stake
+        )
         if param_err:
             return False, None, param_err
 
@@ -1252,6 +1490,7 @@ class SignalApprovalManager:
             position_fraction=position_fraction,
             stake_amount=stake_amount,
             leverage=leverage,
+            use_min_stake=use_min_stake,
             ref=ref,
         )
         if claim_err or signal is None or token is None:
@@ -1315,7 +1554,12 @@ class SignalApprovalManager:
         with self._lock:
             self._executing.pop(sig_key, None)
             signal.status = "approved"
-            if position_fraction is not None:
+            if use_min_stake:
+                tier_tag = "档位 最小可下"
+                signal.decision_note = (
+                    f"{clean_note} ({tier_tag})".strip() if clean_note else tier_tag
+                )
+            elif position_fraction is not None:
                 tier_tag = f"档位 {int(position_fraction * 100)}%"
                 signal.decision_note = (
                     f"{clean_note} ({tier_tag})".strip() if clean_note else tier_tag

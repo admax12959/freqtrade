@@ -322,6 +322,8 @@ export const tradingZhCN = {
     tierMaxLossShort: '最大亏损',
     tierExecutable: '满足最小额',
     tierMinNotionalWarn: '低于最小额',
+    tierMinExecutable: '最小可下',
+    minStakeRequiredHint: '低于标的最小名义额 ({{minNotional}} U)，最小保证金需 {{minStake}} U',
     paramTier: '审批档位',
     stakeOverrideLabel: '自定义保证金 (USDT)',
     approveBtn: '批准执行',

@@ -1061,12 +1061,14 @@ async def test_telegram_pentagon_html_4tier_buttons_and_instant_ack(default_conf
     assert contains_emoji(sent_text) is False
     kb = sent_kwargs["keyboard"]
     assert len(kb) == 3
+    # 1/4 tier (28.50 < 50.0) is omitted and replaced with explicit min executable option
     assert [btn.callback_data for row in kb[:2] for btn in row] == [
         f"approve_sig__{sig.id}__100",
         f"approve_sig__{sig.id}__75",
         f"approve_sig__{sig.id}__50",
-        f"approve_sig__{sig.id}__25",
+        f"approve_sig__{sig.id}__min",
     ]
+    assert "最小 16.67U" in kb[1][1].text
     assert kb[2][0].callback_data == f"reject_sig__{sig.id}"
     assert all(not contains_emoji(btn.text) for row in kb for btn in row)
 
@@ -1576,6 +1578,28 @@ def test_zero_emoji_default_policy_and_source_guard(default_conf, tmp_path):
     assert contains_emoji(test_embed["title"]) is False
     assert contains_emoji(test_embed["description"]) is False
 
+    # 1b. Explicit disable_emoji=False honors the notification config switch bidirectionally
+    tg_html_emoji, tg_btns_emoji = render_telegram_brief(sig, disable_emoji=False)
+    assert contains_emoji(tg_html_emoji) is True
+    assert any(contains_emoji(lbl) for row in tg_btns_emoji for lbl, _ in row)
+
+    dc_emoji = render_discord_brief_embed(sig, include_components=True, disable_emoji=False)
+    assert contains_emoji(dc_emoji["embeds"][0]["title"]) is True
+    assert any(
+        contains_emoji(btn["label"])
+        for row in dc_emoji["components"]
+        for btn in row["components"]
+    )
+
+    test_embed_emoji = _build_discord_test_embed(
+        "alert",
+        "连通测试",
+        "bot",
+        disable_emoji=False,
+        brief_style="decision",
+    )["embeds"][0]
+    assert contains_emoji(test_embed_emoji["title"]) is True
+
     # 2. Store & Gateway defaults enforce disable_emoji=True
     conf = default_conf.copy()
     conf["user_data_dir"] = tmp_path
@@ -1602,5 +1626,239 @@ def test_zero_emoji_default_policy_and_source_guard(default_conf, tmp_path):
     for rel in guarded_files:
         content = (repo_root / rel).read_text(encoding="utf-8")
         assert contains_emoji(content) is False, f"Unexpected Unicode emoji found in {rel}"
+
+
+def test_unified_min_notional_resolver_all_pairs_and_min_stake_execution(
+    approval_api_client, mocker
+):
+    """End-to-end regression for Issue #2 across ETH, BTC, high-lot, and coarse-step pairs."""
+    import math
+
+    from freqtrade.rpc.approval import (
+        ceil_usdt,
+        compute_min_executable_option,
+        is_min_size_token,
+        resolve_pair_min_notional,
+    )
+
+    assert ceil_usdt(20.0 / 3.0) == pytest.approx(6.67)
+    assert ceil_usdt(10.0 / 3.0) == pytest.approx(3.34)
+    assert is_min_size_token("min") is True
+    assert is_min_size_token("最小") is True
+    assert is_min_size_token("1/4") is False
+
+    # 1. Exchange with get_min_pair_stake_amount (Freqtrade reserve + SL math: ETH 20 * 1.05 / 0.97)
+    eth_exchange = SimpleNamespace(
+        markets={
+            "ETH/USDT:USDT": {
+                "contractSize": 1.0,
+                "limits": {"cost": {"min": 20.0}, "amount": {"min": 0.001}},
+                "precision": {"amount": 0.001},
+            }
+        },
+        precisionMode=4,
+        _config={"amount_reserve_percent": 0.05},
+        get_min_pair_stake_amount=lambda pair, price, sl, lev: (20.0 * 1.05 / (1 - abs(sl))) / lev,
+        amount_to_precision=lambda pair, amt: math.floor(amt * 1000) / 1000.0,
+    )
+    eth_min = resolve_pair_min_notional(
+        eth_exchange, "ETH/USDT:USDT", ref_price=1374.6, leverage=2.0, stoploss=-0.03
+    )
+    assert eth_min == pytest.approx(21.65, abs=0.01)
+
+    # 2. High-lot-size pair where limits.amount.min * price > limits.cost.min
+    lot_exchange = SimpleNamespace(
+        markets={
+            "MKR/USDT:USDT": {
+                "contractSize": 1.0,
+                "limits": {"cost": {"min": 5.0}, "amount": {"min": 0.01}},
+            }
+        }
+    )
+    mkr_min = resolve_pair_min_notional(
+        lot_exchange, "MKR/USDT:USDT", ref_price=3500.0, leverage=2.0
+    )
+    assert mkr_min == pytest.approx(35.0, abs=0.01)
+
+    # 3. Coarse step-size pair where amount_to_precision truncates below raw cost.min
+    coarse_exchange = SimpleNamespace(
+        markets={
+            "XYZ/USDT:USDT": {
+                "contractSize": 1.0,
+                "limits": {"cost": {"min": 20.0}, "amount": {"min": 1.0}},
+                "precision": {"amount": 1.0},
+            }
+        },
+        precisionMode=4,
+        _config={"amount_reserve_percent": 0.05},
+        get_min_pair_stake_amount=lambda pair, price, sl, lev: (20.0 * 1.05) / lev,
+        amount_to_precision=lambda pair, amt: float(math.floor(amt)),
+    )
+    xyz_min = resolve_pair_min_notional(
+        coarse_exchange, "XYZ/USDT:USDT", ref_price=18.0, leverage=2.0
+    )
+    # 1 token = 18 < 20, so 2 tokens = 36 * 1.05 = 37.80 USDT
+    assert xyz_min == pytest.approx(37.80, abs=0.01)
+
+    # 4. Exact SIG-DA23 scenario: wallets.get_free=37.72, get_available_stake_amount=35.37
+    ftbot, rpc_manager, client = approval_api_client
+    mgr = ftbot.approval_manager
+    sig, created = mgr.submit_signal(
+        kind="entry",
+        pair="ETH/USDT:USDT",
+        side="long",
+        ref_price=1374.6,
+        stake_amount=18.0,
+        leverage=2.0,
+        available_margin=round(35.37 / 0.95, 4),
+        min_notional=eth_min,
+        stoploss_price=1353.98,
+        take_profit_price=1415.84,
+    )
+    assert created is True and sig is not None
+    assert sig.sizing_options[3]["meets_min_notional"] is False
+    min_opt = compute_min_executable_option(
+        sig.sizing_options,
+        sig.leverage,
+        min_notional=sig.min_notional,
+        stop_loss_margin_ratio=0.03,
+    )
+    assert min_opt is not None
+    assert min_opt["stake_amount"] == pytest.approx(10.83, abs=0.01)
+    assert min_opt["notional"] == pytest.approx(21.66, abs=0.01)
+
+    # Discord components disable 1/4 tier and expose 5th button ft_ap:<id>:min
+    dc = render_discord_brief_embed(sig, include_components=True)
+    row1 = dc["components"][0]["components"]
+    assert len(row1) == 5
+    assert row1[3]["custom_id"] == f"ft_ap:{sig.id}:25"
+    assert row1[3]["disabled"] is True
+    assert row1[4]["custom_id"] == f"ft_ap:{sig.id}:min"
+    assert row1[4]["disabled"] is False
+    assert "10.83U" in row1[4]["label"]
+
+    # When all 4 tiers are executable (e.g. BNB min=5U), NO 5th min button is added
+    sig_bnb, _ = mgr.submit_signal(
+        kind="entry",
+        pair="BNB/USDT:USDT",
+        side="long",
+        ref_price=427.4,
+        stake_amount=18.0,
+        leverage=2.0,
+        available_margin=37.72,
+        min_notional=5.42,
+    )
+    assert sig_bnb is not None
+    dc_bnb = render_discord_brief_embed(sig_bnb, include_components=True)
+    assert len(dc_bnb["components"][0]["components"]) == 4
+    assert all(btn["disabled"] is False for btn in dc_bnb["components"][0]["components"])
+
+    # REST API approve with use_min_stake=True executes exact live min stake (10.83 USDT)
+    mocker.patch.object(ftbot, "exchange", eth_exchange)
+    mocker.patch.object(ftbot.strategy, "stoploss", -0.03)
+    mocker.patch.object(ftbot.wallets, "get_free", return_value=37.72)
+    mocker.patch.object(ftbot.wallets, "get_available_stake_amount", return_value=35.37)
+    force_entry_mock = mocker.patch.object(
+        rpc_manager._rpc,
+        "_rpc_force_entry",
+        return_value=SimpleNamespace(id=202, stake_amount=10.83, leverage=2.0),
+    )
+    resp = client.post(
+        f"/api/v1/approvals/{sig.id}/approve",
+        headers=_auth_headers(),
+        json={"use_min_stake": True, "note": "web_ui_min"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["signal"]["status"] == "approved"
+    assert body["signal"]["executed_trade_id"] == 202
+    assert force_entry_mock.call_args.kwargs["stake_amount"] == pytest.approx(10.83, abs=0.01)
+
+    # BTC at $43,972 (step 0.001): 0.001*43972 = 43.97 < 50 -> step guard bumps to 2 steps (92.35U)
+    btc_exchange = SimpleNamespace(
+        markets={
+            "BTC/USDT:USDT": {
+                "contractSize": 1.0,
+                "limits": {"cost": {"min": 50.0}, "amount": {"min": 0.001}},
+                "precision": {"amount": 0.001},
+            }
+        },
+        precisionMode=4,
+        _config={"amount_reserve_percent": 0.05},
+        get_min_pair_stake_amount=lambda pair, price, sl, lev: (50.0 * 1.05 / (1 - abs(sl))) / lev,
+        amount_to_precision=lambda pair, amt: math.floor(amt * 1000) / 1000.0,
+    )
+    btc_min = resolve_pair_min_notional(
+        btc_exchange, "BTC/USDT:USDT", ref_price=43972.0, leverage=2.0, stoploss=-0.03
+    )
+    assert btc_min == pytest.approx(92.35, abs=0.01)
+
+    # Pair with 50U min_notional and fine step (0.01): 75%/50%/25% disabled, min executes at 27.07U
+    sol_exchange = SimpleNamespace(
+        markets={
+            "SOL/USDT:USDT": {
+                "contractSize": 1.0,
+                "limits": {"cost": {"min": 50.0}, "amount": {"min": 0.01}},
+                "precision": {"amount": 0.01},
+            }
+        },
+        precisionMode=4,
+        _config={"amount_reserve_percent": 0.05},
+        get_min_pair_stake_amount=lambda pair, price, sl, lev: (50.0 * 1.05 / (1 - abs(sl))) / lev,
+        amount_to_precision=lambda pair, amt: math.floor(amt * 100) / 100.0,
+    )
+    mocker.patch.object(ftbot, "exchange", sol_exchange)
+    sol_min = resolve_pair_min_notional(
+        sol_exchange, "SOL/USDT:USDT", ref_price=180.0, leverage=2.0, stoploss=-0.03
+    )
+    assert sol_min == pytest.approx(54.13, abs=0.01)
+    sig_sol, _ = mgr.submit_signal(
+        kind="entry",
+        pair="SOL/USDT:USDT",
+        side="long",
+        ref_price=180.0,
+        stake_amount=27.07,
+        leverage=2.0,
+        available_margin=round(35.37 / 0.95, 4),
+        min_notional=sol_min,
+    )
+    assert sig_sol is not None
+    assert [opt["meets_min_notional"] for opt in sig_sol.sizing_options] == [
+        True,
+        False,
+        False,
+        False,
+    ]
+    dc_sol = render_discord_brief_embed(sig_sol, include_components=True)
+    sol_row1 = dc_sol["components"][0]["components"]
+    assert [btn["disabled"] for btn in sol_row1] == [False, True, True, True, False]
+    assert sol_row1[4]["custom_id"] == f"ft_ap:{sig_sol.id}:min"
+    assert "27.07U" in sol_row1[4]["label"]
+    ok_sol, sig_sol_done, _ = mgr.approve_and_execute(
+        sig_sol.id, rpc=rpc_manager._rpc, use_min_stake=True
+    )
+    assert ok_sol is True and sig_sol_done is not None
+    assert force_entry_mock.call_args.kwargs["stake_amount"] == pytest.approx(27.07, abs=0.01)
+
+    # Strategy pre-flight suppresses dead-on-arrival entry brief when balance < min_notional
+    strat, strat_mgr, _ = _build_strategy(manual_approval_required=True, llm_enabled=True)
+    strat.wallets.get_free.return_value = 15.0
+    strat.wallets.get_available_stake_amount.return_value = 14.25
+    strat.dp._exchange = SimpleNamespace(
+        markets={"BTC/USDT:USDT": {"limits": {"cost": {"min": 100.0}}}}
+    )
+    allowed = strat.confirm_trade_entry(
+        pair="BTC/USDT:USDT",
+        order_type="limit",
+        amount=0.0005,
+        rate=87000.0,
+        time_in_force="GTC",
+        current_time=datetime.now(UTC),
+        entry_tag="ta_ema_momentum_long",
+        side="long",
+    )
+    assert allowed is False
+    assert strat_mgr.get_pending() == []
 
 

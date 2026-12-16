@@ -19,6 +19,7 @@ from freqtrade.rpc.discord_gateway import (
 def test_parse_discord_custom_id():
     assert parse_discord_custom_id("ft_ap:SIG-1234:100") == ("approve", "SIG-1234", "100")
     assert parse_discord_custom_id("ft_ap:sig-ab12:75") == ("approve", "SIG-AB12", "75")
+    assert parse_discord_custom_id("ft_ap:SIG-1234:min") == ("approve", "SIG-1234", "min")
     assert parse_discord_custom_id("ft_rj:SIG-1234") == ("reject", "SIG-1234", None)
     assert parse_discord_custom_id("ft_rf:SIG-1234") == ("refresh", "SIG-1234", None)
     assert parse_discord_custom_id("other:SIG-1234") is None
@@ -230,14 +231,51 @@ def test_discord_bot_app_attaches_buttons_and_cleans_up_gateway(default_conf, mo
     sent_json = post_mock.call_args.kwargs["json"]
     assert "components" in sent_json
     assert len(sent_json["components"]) == 2
-    assert len(sent_json["components"][0]["components"]) == 4
-    assert sent_json["components"][0]["components"][0]["custom_id"] == f"ft_ap:{sig.id}:100"
-    assert sent_json["components"][0]["components"][0]["style"] == 4  # Danger red for short
+    row1 = sent_json["components"][0]["components"]
+    # 1/4 tier (19.0 < 20.0) is disabled; 5th button offers explicit one-click min stake (10.00U)
+    assert len(row1) == 5
+    assert row1[0]["custom_id"] == f"ft_ap:{sig.id}:100"
+    assert row1[0]["style"] == 4  # Danger red for short
+    assert row1[0]["disabled"] is False
+    assert row1[3]["custom_id"] == f"ft_ap:{sig.id}:25"
+    assert row1[3]["disabled"] is True
+    assert row1[4]["custom_id"] == f"ft_ap:{sig.id}:min"
+    assert row1[4]["disabled"] is False
+    assert "10.00U" in row1[4]["label"]
     assert sent_json["components"][1]["components"][0]["custom_id"] == f"ft_rj:{sig.id}"
     assert sent_json["components"][1]["components"][1]["custom_id"] == f"ft_rf:{sig.id}"
 
     discord.cleanup()
     assert stop_mock.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_discord_gateway_min_button_executes_exact_min_stake():
+    mgr = SignalApprovalManager({"manual_approval_required": True})
+    sig, _ = mgr.submit_signal(
+        kind="entry",
+        pair="ETH/USDT:USDT",
+        side="long",
+        ref_price=1374.6,
+        stake_amount=18.0,
+        leverage=2.0,
+        available_margin=37.23,
+        min_notional=20.0,
+    )
+    assert sig is not None
+    rpc_mock = MagicMock()
+    rpc_mock._rpc_force_entry.return_value = SimpleNamespace(
+        id=91, stake_amount=10.0, leverage=2.0
+    )
+    gw = _make_gateway(mgr, rpc_mock=rpc_mock)
+
+    await gw._handle_interaction(MagicMock(), _make_interaction(f"ft_ap:{sig.id}:min"))
+    assert rpc_mock._rpc_force_entry.call_count == 1
+    assert rpc_mock._rpc_force_entry.call_args.kwargs["stake_amount"] == pytest.approx(
+        10.0, abs=0.01
+    )
+    assert sig.status == "approved"
+    assert "最小可下" in sig.decision_note
 
 
 @pytest.mark.asyncio

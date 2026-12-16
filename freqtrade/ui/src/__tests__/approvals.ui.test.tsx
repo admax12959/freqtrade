@@ -275,10 +275,14 @@ describe('ApprovalQueueCard', () => {
     expect(retreatBox).toHaveTextContent('Move stop to breakeven after +1.5% move');
     expect(retreatBox).toHaveTextContent('Close if flat after 12 candles (3h)');
 
-    // 4-tier sizing displays max loss (-X.XX U) and min notional status
+    // 4-tier sizing displays max loss (-X.XX U), disables undersized 25% tier, and exposes one-click Min Executable button
     expect(screen.getByTestId('approval-tier-SIG-1042-100')).toHaveTextContent('-29.63 U');
     expect(screen.getByTestId('approval-tier-SIG-1042-25')).toHaveTextContent('-7.41 U');
     expect(screen.getByTestId('approval-tier-SIG-1042-25')).toHaveTextContent('Below Min');
+    expect(screen.getByTestId('approval-tier-SIG-1042-25')).toBeDisabled();
+    const minBtn = screen.getByTestId('approval-tier-SIG-1042-min');
+    expect(minBtn).toBeEnabled();
+    expect(minBtn).toHaveTextContent('100');
 
     // Override stake input on entry signal
     const stakeInput = screen.getByTestId('approval-stake-input-SIG-1042');
@@ -322,6 +326,18 @@ describe('ApprovalQueueCard', () => {
       expect(approveSpy).toHaveBeenCalledWith('bot-1', 'SIG-1042', { position_fraction: 0.75 });
     });
 
+    // Selecting one-click Min Executable sends use_min_stake: true
+    fireEvent.click(screen.getByTestId('approval-tier-SIG-1042-min'));
+    fireEvent.click(screen.getByTestId('approval-approve-btn-SIG-1042'));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Confirm Approve' })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Approve' }));
+
+    await waitFor(() => {
+      expect(approveSpy).toHaveBeenCalledWith('bot-1', 'SIG-1042', { use_min_stake: true });
+    });
+
     // Clicking Reject on SIG-1043 dispatches rejectSignal
     fireEvent.click(screen.getByTestId('approval-reject-btn-SIG-1043'));
     await waitFor(() => {
@@ -337,6 +353,7 @@ describe('ApprovalQueueCard', () => {
       bluf: 'Enter LONG BTC/USDT:USDT at 94250.5 with hard stop 91800.0.',
       strategy_name: 'QwenBinancePerpsStrategy',
       available_margin: 8.79,
+      min_notional: 15,
       sizing_options: undefined,
       leverage: 3,
     });
@@ -405,16 +422,20 @@ describe('ApprovalQueueCard', () => {
     expect(tier100).toHaveTextContent('8.35U');
     expect(tier100).toHaveTextContent('-0.65 U');
 
-    // Zero or empty custom stake disables Approve & Execute (no silent fallback to signal.stake_amount)
+    // Zero, empty, or below-min custom stake disables Approve & Execute (no silent fallback)
     const stakeInput = screen.getByTestId('approval-stake-input-SIG-2001');
     const approveBtn = screen.getByTestId('approval-approve-btn-SIG-2001');
     fireEvent.change(stakeInput, { target: { value: '0' } });
     expect(approveBtn).toBeDisabled();
     fireEvent.change(stakeInput, { target: { value: '' } });
     expect(approveBtn).toBeDisabled();
+    fireEvent.change(stakeInput, { target: { value: '3' } });
+    expect(approveBtn).toBeDisabled();
+    expect(screen.getByTestId('approval-min-notional-hint-SIG-2001')).toBeInTheDocument();
 
-    // Selecting 25% tier re-enables Approve; undersized { ok: false, detail } shows inline alert
-    fireEvent.click(screen.getByTestId('approval-tier-SIG-2001-25'));
+    // Undersized 25% tier (2.09 * 3 = 6.27 < 15) is disabled; selecting executable 75% tier enables Approve
+    expect(screen.getByTestId('approval-tier-SIG-2001-25')).toBeDisabled();
+    fireEvent.click(screen.getByTestId('approval-tier-SIG-2001-75'));
     expect(approveBtn).toBeEnabled();
     fireEvent.click(approveBtn);
     await waitFor(() => {
@@ -422,15 +443,16 @@ describe('ApprovalQueueCard', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Approve' }));
 
+    // Server-side { ok: false, detail } shows inline alert and clears on next selection
     await waitFor(() => {
       expect(screen.getByTestId('approval-action-error-SIG-2001')).toHaveTextContent(
         'Notional below exchange minimum 50 USDT',
       );
     });
-    expect(approveSpy).toHaveBeenNthCalledWith(1, 'bot-1', 'SIG-2001', { position_fraction: 0.25 });
+    expect(approveSpy).toHaveBeenNthCalledWith(1, 'bot-1', 'SIG-2001', { position_fraction: 0.75 });
 
-    // Selecting larger tier (75%) clears inline error and approves successfully
-    fireEvent.click(screen.getByTestId('approval-tier-SIG-2001-75'));
+    // Selecting larger tier (100%) clears inline error and approves successfully
+    fireEvent.click(screen.getByTestId('approval-tier-SIG-2001-100'));
     expect(screen.queryByTestId('approval-action-error-SIG-2001')).not.toBeInTheDocument();
 
     fireEvent.click(approveBtn);
@@ -440,7 +462,7 @@ describe('ApprovalQueueCard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Approve' }));
 
     await waitFor(() => {
-      expect(approveSpy).toHaveBeenNthCalledWith(2, 'bot-1', 'SIG-2001', { position_fraction: 0.75 });
+      expect(approveSpy).toHaveBeenNthCalledWith(2, 'bot-1', 'SIG-2001', { position_fraction: 1.0 });
     });
   });
 

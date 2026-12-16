@@ -87,6 +87,7 @@ class ApproveSignalRequest(BaseModel):
     position_fraction: Literal[1.0, 0.75, 0.5, 0.25] | None = None
     stake_amount: float | None = Field(default=None, gt=0.0)
     leverage: float | None = Field(default=None, ge=1.0, le=125.0)
+    use_min_stake: bool = False
     note: str = Field(default="", max_length=500)
 
 
@@ -147,6 +148,7 @@ def approve_signal(
         position_fraction=req.position_fraction,
         stake_amount=req.stake_amount,
         leverage=req.leverage,
+        use_min_stake=req.use_min_stake,
         note=req.note,
     )
     if signal is None and not ok:

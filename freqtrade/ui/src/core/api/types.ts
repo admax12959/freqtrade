@@ -1445,6 +1445,7 @@ export interface ApproveSignalPayload {
   position_fraction?: ApprovalPositionFraction | null;
   stake_amount?: number | null;
   leverage?: number | null;
+  use_min_stake?: boolean;
   note?: string;
 }
 

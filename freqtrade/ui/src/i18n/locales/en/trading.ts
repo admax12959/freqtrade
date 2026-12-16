@@ -322,6 +322,8 @@ export const tradingEn = {
     tierMaxLossShort: 'Max Loss',
     tierExecutable: 'Meets Min',
     tierMinNotionalWarn: 'Below Min',
+    tierMinExecutable: 'Min Executable',
+    minStakeRequiredHint: 'Below pair min notional ({{minNotional}} U); min margin {{minStake}} U',
     paramTier: 'Sizing Tier',
     stakeOverrideLabel: 'Custom Margin (USDT)',
     approveBtn: 'Approve & Execute',

@@ -43,6 +43,7 @@ from freqtrade.persistence import Trade
 from freqtrade.persistence.custom_data import _CustomData
 from freqtrade.rpc import RPC, RPCException, RPCHandler
 from freqtrade.rpc.approval import (
+    is_min_size_token,
     parse_callback_fraction,
     parse_position_size_arg,
     render_telegram_brief,
@@ -1083,6 +1084,25 @@ class Telegram(RPCHandler):
 
     @staticmethod
     def _event_icon(msg_type: RPCMessageType, data: dict[str, Any], *, strip: bool) -> str:
+        if strip:
+            return ""
+        if msg_type in (
+            RPCMessageType.WARNING,
+            RPCMessageType.EXCEPTION,
+            RPCMessageType.PROTECTION_TRIGGER,
+            RPCMessageType.PROTECTION_TRIGGER_GLOBAL,
+            RPCMessageType.LIQUIDATION_WARNING,
+        ):
+            return "\N{WARNING SIGN}\uFE0F "
+        if msg_type in (RPCMessageType.ENTRY, RPCMessageType.ENTRY_FILL):
+            return "\N{LARGE GREEN CIRCLE} "
+        if msg_type in (RPCMessageType.EXIT, RPCMessageType.EXIT_FILL):
+            pr = data.get("profit_ratio")
+            return (
+                "\N{WHITE HEAVY CHECK MARK} "
+                if (pr is not None and float(pr) > 0)
+                else "\N{LARGE RED CIRCLE} "
+            )
         return ""
 
     @staticmethod
@@ -3569,7 +3589,7 @@ class Telegram(RPCHandler):
             return
         if not context.args:
             await self._send_msg(
-                escape("用法: /approve SIG-XXXX [100%|3/4|1/2|1/4|USDT金额] [杠杆倍数]"),
+                escape("用法: /approve SIG-XXXX [100%|3/4|1/2|1/4|min|USDT金额] [杠杆倍数]"),
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -3578,9 +3598,13 @@ class Telegram(RPCHandler):
         position_fraction: float | None = None
         stake_amount: float | None = None
         leverage: float | None = None
+        use_min_stake = False
         try:
             if len(context.args) >= 2:
-                position_fraction, stake_amount = parse_position_size_arg(context.args[1])
+                if is_min_size_token(context.args[1]):
+                    use_min_stake = True
+                else:
+                    position_fraction, stake_amount = parse_position_size_arg(context.args[1])
             if len(context.args) >= 3:
                 leverage = float(context.args[2])
         except ValueError as exc:
@@ -3595,6 +3619,7 @@ class Telegram(RPCHandler):
                 position_fraction=position_fraction,
                 stake_amount=stake_amount,
                 leverage=leverage,
+                use_min_stake=use_min_stake,
                 note="Telegram 指令审批",
             )
 
@@ -3647,8 +3672,9 @@ class Telegram(RPCHandler):
         parts = query.data.split("__")
         sig_id = parts[1].strip().upper()
         pct_token = parts[2].strip() if len(parts) >= 3 else None
-        position_fraction = parse_callback_fraction(pct_token)
-        if pct_token is not None and position_fraction is None:
+        use_min_stake = is_min_size_token(pct_token)
+        position_fraction = None if use_min_stake else parse_callback_fraction(pct_token)
+        if pct_token is not None and not use_min_stake and position_fraction is None:
             await query.answer("无效的仓位档位参数。")
             await self._send_msg(
                 escape(f"[参数错误] 信号 {sig_id} 收到无效档位参数: {pct_token}"),
@@ -3670,6 +3696,7 @@ class Telegram(RPCHandler):
                 sig_id,
                 rpc=self._rpc,
                 position_fraction=position_fraction,
+                use_min_stake=use_min_stake,
                 note="Telegram 按钮审批",
             )
 

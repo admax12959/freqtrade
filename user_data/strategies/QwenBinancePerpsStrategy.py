@@ -25,7 +25,13 @@ from pandas import DataFrame
 from freqtrade.enums import CandleType, RunMode
 from freqtrade.exchange import timeframe_to_seconds
 from freqtrade.persistence import Trade
-from freqtrade.rpc.brief_protocol import BriefMetric, RetreatPlan, build_default_retreat_plan
+from freqtrade.rpc.approval import resolve_pair_min_notional, resolve_tradable_margin
+from freqtrade.rpc.brief_protocol import (
+    BriefMetric,
+    RetreatPlan,
+    build_default_retreat_plan,
+    ceil_usdt,
+)
 from freqtrade.strategy import IStrategy
 
 
@@ -480,16 +486,31 @@ class QwenBinancePerpsStrategy(IStrategy):
                 logger.debug("Could not read free margin from wallets", exc_info=True)
         return 0.0
 
-    def _get_pair_min_notional(self, pair: str) -> float:
+    def _get_brief_available_margin(self, safety_ratio: float) -> float:
+        """Align brief available_margin with live tradable margin used at approval execution."""
+        wallets = getattr(self, "wallets", None)
+        tradable = resolve_tradable_margin(
+            wallets,
+            self.config,
+            safety_ratio=safety_ratio,
+            fallback=self._get_free_margin(),
+        )
+        if tradable <= 0:
+            return self._get_free_margin()
+        eff_ratio = min(0.95, max(0.1, float(safety_ratio)))
+        return round(tradable / eff_ratio, 4)
+
+    def _get_pair_min_notional(
+        self, pair: str, *, rate: float = 0.0, leverage: float = 1.0
+    ) -> float:
         exchange = getattr(self.dp, "_exchange", None) if self.dp else None
-        markets = getattr(exchange, "markets", None)
-        if isinstance(markets, dict):
-            market = markets.get(pair)
-            if isinstance(market, dict):
-                cost_min = (market.get("limits") or {}).get("cost", {}).get("min")
-                if _is_num(cost_min) and float(cost_min) > 0:
-                    return float(cost_min)
-        return 0.0
+        return resolve_pair_min_notional(
+            exchange,
+            pair,
+            ref_price=rate,
+            leverage=leverage,
+            stoploss=self.stoploss,
+        )
 
     def _build_situation_metrics(self, pair: str) -> list[BriefMetric]:
         metrics: list[BriefMetric] = []
@@ -767,6 +788,37 @@ class QwenBinancePerpsStrategy(IStrategy):
             pair=pair, base_cap=base_cap, dec=dec, candle_ts=candle_ts
         )
         est_stake = round(notional / est_lev, 4) if est_lev > 0 else notional
+        safety_ratio = getattr(mgr, "tradable_safety_ratio", 0.95)
+        brief_avail = self._get_brief_available_margin(safety_ratio)
+        min_notional = self._get_pair_min_notional(pair, rate=rate, leverage=est_lev)
+        tradable_margin = round(brief_avail * safety_ratio, 4) if brief_avail > 0 else 0.0
+        if (
+            min_notional > 0
+            and tradable_margin > 0
+            and (tradable_margin * est_lev) + 1e-9 < min_notional
+        ):
+            min_stake_req = ceil_usdt(min_notional / est_lev)
+            self._log_once(
+                ("entry_below_min_notional", pair, side, candle_ts, round(min_notional, 2)),
+                logging.INFO,
+                "Entry brief skipped (unexecutable min notional): pair=%s side=%s candle_ts=%s "
+                "tradable_margin=%.2f lev=%.1fx max_notional=%.2f < min_notional=%.2f "
+                "(min_stake=%.2f)",
+                pair,
+                side,
+                candle_ts,
+                tradable_margin,
+                est_lev,
+                tradable_margin * est_lev,
+                min_notional,
+                min_stake_req,
+            )
+            return None, False
+        if min_notional > 0 and est_stake * est_lev + 1e-9 < min_notional:
+            min_stake_req = ceil_usdt(min_notional / est_lev)
+            if tradable_margin <= 0 or min_stake_req <= tradable_margin + 1e-9:
+                est_stake = min_stake_req
+                notional = round(est_stake * est_lev, 4)
         sl_price, tp_price = self._compute_sl_tp(rate, side, est_lev)
         est_expires = datetime.now(UTC) + timedelta(seconds=mgr.ttl_secs)
         retreat_plan = self._build_retreat_plan(
@@ -804,8 +856,8 @@ class QwenBinancePerpsStrategy(IStrategy):
                 confidence=dec.confidence if dec is not None else None,
                 risk_scale=dec.risk_scale if dec is not None else None,
                 trace_id=dec.trace_id if dec is not None else "",
-                available_margin=self._get_free_margin(),
-                min_notional=self._get_pair_min_notional(pair),
+                available_margin=brief_avail,
+                min_notional=min_notional,
                 strategy_name=type(self).__name__,
                 situation_metrics=self._build_situation_metrics(pair),
                 assessment_points=assess_points,

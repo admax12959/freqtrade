@@ -227,6 +227,22 @@ def _fmt_usdt(value: float | None) -> str:
     return f"{value:.2f} USDT"
 
 
+def ceil_usdt(value: float) -> float:
+    """Round a positive USDT figure UP to 2 decimal places so stake*leverage >= min_notional."""
+    if not math.isfinite(value) or value <= 0:
+        return 0.0
+    return math.ceil(value * 100.0 - 1e-9) / 100.0
+
+
+def _fmt_compact_usdt_threshold(value: float) -> str:
+    if not math.isfinite(value) or value <= 0:
+        return "0"
+    rounded = round(value, 2)
+    if abs(rounded - round(rounded)) < 1e-6:
+        return f"{rounded:.0f}"
+    return f"{rounded:.2f}"
+
+
 def _fmt_signed_pct(value: float | None) -> str:
     if value is None or not math.isfinite(value):
         return ""
@@ -304,6 +320,96 @@ def compute_sizing_options(
             }
         )
     return options
+
+
+def compute_min_executable_option(
+    sizing_options: list[dict[str, Any]],
+    leverage: float,
+    *,
+    min_notional: float = 0.0,
+    stop_loss_margin_ratio: float | None = None,
+    available_margin: float | None = None,
+    tradable_ratio: float = DEFAULT_TRADABLE_SAFETY_RATIO,
+) -> dict[str, Any] | None:
+    """Return an explicit minimum-executable floor option when some tiers fall below min_notional.
+
+    Returns None when:
+    - `min_notional <= 0` or `sizing_options` is empty,
+    - all standard tiers already meet `min_notional` (no extra button needed), or
+    - tradable margin cannot even cover `min_notional` at `leverage`.
+    """
+    min_cost = max(0.0, float(min_notional or 0.0))
+    if min_cost <= 0 or not sizing_options:
+        return None
+    if all(bool(opt.get("meets_min_notional", True)) for opt in sizing_options):
+        return None
+
+    eff_lev = max(1.0, float(leverage or 1.0))
+    max_tradable = max(
+        (float(opt.get("stake_amount") or 0.0) for opt in sizing_options),
+        default=0.0,
+    )
+    if max_tradable <= 0 and available_margin is not None and available_margin > 0:
+        eff_ratio = min(DEFAULT_TRADABLE_SAFETY_RATIO, max(0.1, float(tradable_ratio)))
+        max_tradable = round(float(available_margin) * eff_ratio, 2)
+    if max_tradable <= 0:
+        return None
+
+    min_stake = ceil_usdt(min_cost / eff_lev)
+    if min_stake <= 0 or min_stake > max_tradable + 1e-9:
+        return None
+    if min_stake > max_tradable:
+        min_stake = round(max_tradable, 2)
+
+    min_notional_actual = round(min_stake * eff_lev, 2)
+    if min_notional_actual + 1e-9 < min_cost:
+        return None
+
+    sl_ratio = (
+        min(1.0, max(0.0, float(stop_loss_margin_ratio)))
+        if stop_loss_margin_ratio is not None and math.isfinite(stop_loss_margin_ratio)
+        else None
+    )
+    max_loss = round(min_stake * sl_ratio, 2) if sl_ratio is not None else None
+    return {
+        "label": "最小可下",
+        "fraction": round(min(1.0, min_stake / max_tradable), 4),
+        "stake_amount": min_stake,
+        "notional": min_notional_actual,
+        "max_loss_usdt": max_loss,
+        "min_notional": round(min_cost, 2),
+        "meets_min_notional": True,
+        "is_min_floor": True,
+    }
+
+
+def _min_option_from_view(v: dict[str, Any]) -> dict[str, Any] | None:
+    if v.get("kind") != "entry":
+        return None
+    sizing = v.get("sizing_options") or []
+    min_n = float(v.get("min_notional") or 0.0)
+    if min_n <= 0 and sizing:
+        min_n = max((float(opt.get("min_notional") or 0.0) for opt in sizing), default=0.0)
+    if min_n <= 0:
+        return None
+    retreat: RetreatPlan | None = v.get("retreat_plan")
+    sl_ratio = (
+        retreat.max_margin_loss_pct
+        if retreat is not None and retreat.max_margin_loss_pct is not None
+        else _calc_stop_margin_loss_ratio(
+            v.get("ref_price", 0.0),
+            v.get("sl_price"),
+            v.get("leverage", 1.0),
+            v.get("side_lower", "long"),
+        )
+    )
+    return compute_min_executable_option(
+        sizing,
+        float(v.get("leverage") or 1.0),
+        min_notional=min_n,
+        stop_loss_margin_ratio=sl_ratio,
+        available_margin=float(v.get("available_margin") or 0.0),
+    )
 
 
 @dataclass(frozen=True)
@@ -926,7 +1032,11 @@ def _coerce_brief_view(signal_or_brief: Any) -> dict[str, Any]:
 
 
 def _direction_icon(kind: str, side_lower: str, *, disable_emoji: bool = True) -> str:
-    return ""
+    if disable_emoji:
+        return ""
+    if kind == "exit":
+        return "\N{LARGE YELLOW CIRCLE} "
+    return "\N{LARGE RED CIRCLE} " if side_lower == "short" else "\N{LARGE GREEN CIRCLE} "
 
 
 def _indicator_line(v: dict[str, Any]) -> str:
@@ -976,6 +1086,7 @@ def _format_aligned_sizing_table(
     sizing_options: list[dict[str, Any]],
     *,
     disable_emoji: bool = True,
+    min_option: dict[str, Any] | None = None,
 ) -> list[str]:
     """East-Asian display-width (`wcwidth`) aligned table for plain-text logs/fallback."""
     if not sizing_options:
@@ -984,7 +1095,8 @@ def _format_aligned_sizing_table(
     rows: list[tuple[str, str, str, str, str]] = [
         ("档位", "保证金(U)", "仓位(U)", "最大亏(U)", "状态")
     ]
-    for opt in sizing_options:
+    display_options = [*sizing_options, *([min_option] if min_option is not None else [])]
+    for opt in display_options:
         label = str(opt.get("label") or "-")
         stake = f"{float(opt.get('stake_amount') or 0.0):.2f}"
         notional = f"{float(opt.get('notional') or 0.0):.2f}"
@@ -993,9 +1105,11 @@ def _format_aligned_sizing_table(
         meets = bool(opt.get("meets_min_notional", True))
         min_n = float(opt.get("min_notional") or 0.0)
         if meets:
-            status = "可执行"
+            status = "可执行" if disable_emoji else "\N{WHITE HEAVY CHECK MARK} 可执行"
         else:
-            status = f"低于{min_n:.0f}U" if min_n > 0 else "不足额"
+            status = f"低于{_fmt_compact_usdt_threshold(min_n)}U" if min_n > 0 else "不足额"
+            if not disable_emoji:
+                status = f"\N{NO ENTRY} {status}"
         rows.append((label, stake, notional, max_loss, status))
 
     widths = [max(_display_width(r[col]) for r in rows) + 2 for col in range(5)]
@@ -1031,8 +1145,10 @@ def format_pentagon_brief_sections(
         decision_required = f"/approve {v['id']} 确认平仓 | /reject {v['id']} 保留持仓"
     else:
         title = f"{icon}{v['side_zh']} {v['pair']} · {v['timeframe']}"
+        min_opt = _min_option_from_view(v)
+        size_hint = "100%|3/4|1/2|min" if min_opt is not None else "100%|3/4|1/2|1/4"
         decision_required = (
-            f"/approve {v['id']} 100%|3/4|1/2|1/4 或金额 | /reject {v['id']} 放弃"
+            f"/approve {v['id']} {size_hint} 或金额 | /reject {v['id']} 放弃"
         )
 
     subtitle = f"时间 {v['created_str']} | 有效至 {v['expires_str']} | 编号 {v['id']}"
@@ -1061,7 +1177,11 @@ def format_pentagon_brief_sections(
     ]
     if v["kind"] == "entry":
         sizing_txt = "\n".join(
-            _format_aligned_sizing_table(v["sizing_options"], disable_emoji=disable_emoji)
+            _format_aligned_sizing_table(
+                v["sizing_options"],
+                disable_emoji=disable_emoji,
+                min_option=_min_option_from_view(v),
+            )
         )
         execution_risk = f"{sizing_txt}\n\n" + "\n".join(retreat_lines)
     else:
@@ -1118,7 +1238,13 @@ def render_plain_brief(signal_or_brief: Any, *, disable_emoji: bool = True) -> s
     if v["kind"] == "entry":
         lines.append("")
         lines.append(f"四档仓位 (可用保证金 {_fmt_usdt(v['available_margin'])}):")
-        lines.extend(_format_aligned_sizing_table(v["sizing_options"], disable_emoji=disable_emoji))
+        lines.extend(
+            _format_aligned_sizing_table(
+                v["sizing_options"],
+                disable_emoji=disable_emoji,
+                min_option=_min_option_from_view(v),
+            )
+        )
     ind_str = _indicator_line(v)
     if ind_str:
         lines.extend(["", f"盘面指标: {ind_str}"])
@@ -1132,31 +1258,53 @@ def build_telegram_brief_buttons(
     *,
     disable_emoji: bool = True,
 ) -> list[list[tuple[str, str]]]:
-    """Build mobile-friendly 2x2 + 1 Telegram inline keyboard tuples `(label, callback_data)`."""
+    """Build mobile-friendly Telegram inline keyboard with only executable entry tiers."""
     v = _coerce_brief_view(signal_or_brief)
     sig_id = v["id"]
     if v["kind"] == "exit":
+        ok_lbl = "确认平仓" if disable_emoji else "\N{LARGE YELLOW CIRCLE} 确认平仓"
+        rj_lbl = "保留持仓" if disable_emoji else "\N{HEAVY MULTIPLICATION X} 保留持仓"
         return [
             [
-                ("确认平仓", f"approve_sig__{sig_id}__100"),
-                ("保留持仓", f"reject_sig__{sig_id}"),
+                (ok_lbl, f"approve_sig__{sig_id}__100"),
+                (rj_lbl, f"reject_sig__{sig_id}"),
             ]
         ]
 
+    icon = _direction_icon("entry", v["side_lower"], disable_emoji=disable_emoji)
     side_zh = v["side_zh"]
-    return [
-        [
-            (f"{side_zh} 全仓 100%", f"approve_sig__{sig_id}__100"),
-            (f"{side_zh} 3/4 仓", f"approve_sig__{sig_id}__75"),
-        ],
-        [
-            (f"{side_zh} 半仓 50%", f"approve_sig__{sig_id}__50"),
-            (f"{side_zh} 1/4 仓", f"approve_sig__{sig_id}__25"),
-        ],
-        [
-            ("驳回放弃", f"reject_sig__{sig_id}"),
-        ],
+    sizing_by_pct: dict[str, dict[str, Any]] = {}
+    for opt in v.get("sizing_options") or []:
+        frac = float(opt.get("fraction") or 0.0)
+        sizing_by_pct[str(round(frac * 100))] = opt
+
+    tier_defs = (
+        ("全仓 100%", "100"),
+        ("3/4 仓", "75"),
+        ("半仓 50%", "50"),
+        ("1/4 仓", "25"),
+    )
+    exec_buttons: list[tuple[str, str]] = []
+    for lbl, pct in tier_defs:
+        opt = sizing_by_pct.get(pct)
+        if opt is None or bool(opt.get("meets_min_notional", True)):
+            exec_buttons.append((f"{icon}{side_zh} {lbl}", f"approve_sig__{sig_id}__{pct}"))
+
+    min_opt = _min_option_from_view(v)
+    if min_opt is not None:
+        exec_buttons.append(
+            (
+                f"{icon}{side_zh} 最小 {float(min_opt['stake_amount']):.2f}U",
+                f"approve_sig__{sig_id}__min",
+            )
+        )
+
+    rows: list[list[tuple[str, str]]] = [
+        exec_buttons[idx : idx + 2] for idx in range(0, len(exec_buttons), 2)
     ]
+    rj_lbl = "驳回放弃" if disable_emoji else "\N{HEAVY MULTIPLICATION X} 驳回放弃"
+    rows.append([(rj_lbl, f"reject_sig__{sig_id}")])
+    return rows
 
 
 def build_discord_brief_components(
@@ -1194,22 +1342,44 @@ def build_discord_brief_components(
 
     side_zh = v["side_zh"]
     btn_style = DISCORD_BUTTON_DANGER if v["side_lower"] == "short" else DISCORD_BUTTON_SUCCESS
+    icon = _direction_icon("entry", v["side_lower"], disable_emoji=disable_emoji)
+    sizing_by_pct: dict[str, dict[str, Any]] = {}
+    for opt in v.get("sizing_options") or []:
+        frac = float(opt.get("fraction") or 0.0)
+        sizing_by_pct[str(round(frac * 100))] = opt
+
     tier_defs = (
         ("全仓 100%", "100"),
         ("3/4 仓", "75"),
         ("半仓 50%", "50"),
         ("1/4 仓", "25"),
     )
-    row1_buttons = [
-        {
-            "type": DISCORD_COMPONENT_BUTTON,
-            "style": btn_style,
-            "label": f"{side_zh} {lbl}",
-            "custom_id": f"ft_ap:{sig_id}:{pct}",
-            "disabled": disabled,
-        }
-        for lbl, pct in tier_defs
-    ]
+    row1_buttons: list[dict[str, Any]] = []
+    for lbl, pct in tier_defs:
+        opt = sizing_by_pct.get(pct)
+        tier_ok = True if opt is None else bool(opt.get("meets_min_notional", True))
+        row1_buttons.append(
+            {
+                "type": DISCORD_COMPONENT_BUTTON,
+                "style": btn_style if tier_ok else DISCORD_BUTTON_SECONDARY,
+                "label": f"{icon}{side_zh} {lbl}",
+                "custom_id": f"ft_ap:{sig_id}:{pct}",
+                "disabled": disabled or (not tier_ok),
+            }
+        )
+
+    min_opt = _min_option_from_view(v)
+    if min_opt is not None:
+        row1_buttons.append(
+            {
+                "type": DISCORD_COMPONENT_BUTTON,
+                "style": btn_style,
+                "label": f"{icon}{side_zh} 最小 {float(min_opt['stake_amount']):.2f}U",
+                "custom_id": f"ft_ap:{sig_id}:min",
+                "disabled": disabled,
+            }
+        )
+
     row2_buttons = [
         {
             "type": DISCORD_COMPONENT_BUTTON,
@@ -1236,9 +1406,11 @@ def _format_telegram_sizing_lines(
     sizing_options: list[dict[str, Any]],
     *,
     disable_emoji: bool = True,
+    min_option: dict[str, Any] | None = None,
 ) -> list[str]:
     lines: list[str] = []
-    for opt in sizing_options:
+    display_options = [*sizing_options, *([min_option] if min_option is not None else [])]
+    for opt in display_options:
         label = str(opt.get("label") or "-")
         stake = float(opt.get("stake_amount") or 0.0)
         notional = float(opt.get("notional") or 0.0)
@@ -1246,15 +1418,19 @@ def _format_telegram_sizing_lines(
         meets = bool(opt.get("meets_min_notional", True))
         min_n = float(opt.get("min_notional") or 0.0)
         if meets:
-            mark = "[可]"
+            mark = "[可]" if disable_emoji else "\N{WHITE HEAVY CHECK MARK}"
             tail = (
                 f"最大亏 <code>-{float(raw_loss):.2f} U</code>"
                 if raw_loss is not None
                 else "未设硬止损"
             )
         else:
-            mark = "[低]"
-            tail = f"低于最小额 <code>{min_n:.0f} U</code>" if min_n > 0 else "低于最小额"
+            mark = "[低]" if disable_emoji else "\N{NO ENTRY}"
+            tail = (
+                f"低于最小额 <code>{_fmt_compact_usdt_threshold(min_n)} U</code>"
+                if min_n > 0
+                else "低于最小额"
+            )
         lines.append(
             f"{mark} <b>{escape(label)}</b>: <code>{stake:.2f} U</code> → 仓位 "
             f"<code>{notional:.2f} U</code> | {tail}"
@@ -1266,9 +1442,11 @@ def _format_discord_sizing_lines(
     sizing_options: list[dict[str, Any]],
     *,
     disable_emoji: bool = True,
+    min_option: dict[str, Any] | None = None,
 ) -> str:
     lines: list[str] = []
-    for opt in sizing_options:
+    display_options = [*sizing_options, *([min_option] if min_option is not None else [])]
+    for opt in display_options:
         label = str(opt.get("label") or "-")
         stake = float(opt.get("stake_amount") or 0.0)
         notional = float(opt.get("notional") or 0.0)
@@ -1276,11 +1454,15 @@ def _format_discord_sizing_lines(
         meets = bool(opt.get("meets_min_notional", True))
         min_n = float(opt.get("min_notional") or 0.0)
         if meets:
-            mark = "[可]"
+            mark = "[可]" if disable_emoji else "\N{WHITE HEAVY CHECK MARK}"
             tail = f"最大亏 `-{float(raw_loss):.2f} U`" if raw_loss is not None else "未设硬止损"
         else:
-            mark = "[低]"
-            tail = f"低于最小额 `{min_n:.0f} U`" if min_n > 0 else "低于最小额"
+            mark = "[低]" if disable_emoji else "\N{NO ENTRY}"
+            tail = (
+                f"低于最小额 `{_fmt_compact_usdt_threshold(min_n)} U`"
+                if min_n > 0
+                else "低于最小额"
+            )
         lines.append(
             f"{mark} **{label}** | 保证金 `{stake:.2f} U` → 仓位 `{notional:.2f} U` | {tail}"
         )
@@ -1353,7 +1535,9 @@ def render_telegram_brief(
     if v["kind"] == "entry" and v["sizing_options"]:
         avail = v["available_margin"] if v["available_margin"] > 0 else v["stake_amount"]
         sizing_lines = _format_telegram_sizing_lines(
-            v["sizing_options"], disable_emoji=disable_emoji
+            v["sizing_options"],
+            disable_emoji=disable_emoji,
+            min_option=_min_option_from_view(v),
         )
         sizing_block = (
             f"<b>四档仓位</b> (可用保证金 <code>{avail:.2f} U</code>)\n"
@@ -1645,7 +1829,9 @@ def render_discord_brief_embed(
             {
                 "name": f"四档仓位 (可用保证金 {avail:.2f} USDT)",
                 "value": _format_discord_sizing_lines(
-                    v["sizing_options"], disable_emoji=disable_emoji
+                    v["sizing_options"],
+                    disable_emoji=disable_emoji,
+                    min_option=_min_option_from_view(v),
                 ),
                 "inline": False,
             }

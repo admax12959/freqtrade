@@ -167,6 +167,60 @@ function resolveSizingOptions(signal: PendingApprovalSignal): ApprovalSizingOpti
   });
 }
 
+function ceilUsdt(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.ceil(value * 100 - 1e-9) / 100;
+}
+
+function resolveMinExecutableOption(
+  signal: PendingApprovalSignal,
+  options: ApprovalSizingOption[],
+): ApprovalSizingOption | null {
+  if (signal.kind !== 'entry' || options.length === 0) {
+    return null;
+  }
+  const minNotional =
+    signal.min_notional !== undefined && Number.isFinite(signal.min_notional) && signal.min_notional > 0
+      ? signal.min_notional
+      : Math.max(...options.map((o) => (Number.isFinite(o.min_notional ?? 0) ? (o.min_notional ?? 0) : 0)), 0);
+  if (minNotional <= 0) {
+    return null;
+  }
+  if (options.every((o) => o.meets_min_notional)) {
+    return null;
+  }
+  const maxTradable = Math.max(...options.map((o) => (Number.isFinite(o.stake_amount) ? o.stake_amount : 0)), 0);
+  const effLev = Number.isFinite(signal.leverage) && signal.leverage >= 1 ? signal.leverage : 1;
+  if (maxTradable <= 0) {
+    return null;
+  }
+  const rawMinStake = ceilUsdt(minNotional / effLev);
+  if (rawMinStake <= 0 || rawMinStake > maxTradable + 1e-9) {
+    return null;
+  }
+  const minStake = Math.min(rawMinStake, Math.round(maxTradable * 100) / 100);
+  const notional = Math.round(minStake * effLev * 100) / 100;
+  if (notional + 1e-9 < minNotional) {
+    return null;
+  }
+  const stopDistRatio = estimateStopDistanceRatio(signal);
+  const maxLossUsdt =
+    stopDistRatio !== null
+      ? Math.min(minStake, Math.round(notional * stopDistRatio * 100) / 100)
+      : undefined;
+  return {
+    label: 'min',
+    fraction: Math.min(1, Math.round((minStake / maxTradable) * 10000) / 10000),
+    stake_amount: minStake,
+    notional,
+    max_loss_usdt: maxLossUsdt,
+    min_notional: Math.round(minNotional * 100) / 100,
+    meets_min_notional: true,
+  };
+}
+
 function formatCompactUsdt(value: number): string {
   if (!Number.isFinite(value)) {
     return '—';
@@ -275,6 +329,7 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
   const [selectedFractions, setSelectedFractions] = useState<
     Record<string, ApprovalPositionFraction | null>
   >({});
+  const [selectedMinStakes, setSelectedMinStakes] = useState<Record<string, boolean>>({});
   const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
 
   const fetchApprovals = useCallback(
@@ -312,6 +367,7 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
     setData(null);
     setStakeOverrides({});
     setSelectedFractions({});
+    setSelectedMinStakes({});
     setActionErrors({});
     setBusySignalId(null);
 
@@ -388,8 +444,37 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
 
   const getSelectionSummary = (signal: PendingApprovalSignal) => {
     const activeFraction = selectedFractions[signal.id] ?? null;
+    const isMinSelected = Boolean(selectedMinStakes[signal.id]);
     const options = resolveSizingOptions(signal);
+    const minOption = resolveMinExecutableOption(signal, options);
     const stopDistRatio = estimateStopDistanceRatio(signal);
+    const effLev = Number.isFinite(signal.leverage) && signal.leverage >= 1 ? signal.leverage : 1;
+    const minNotionalVal =
+      signal.min_notional !== undefined && Number.isFinite(signal.min_notional) && signal.min_notional > 0
+        ? signal.min_notional
+        : 0;
+    const minRequiredStake = minNotionalVal > 0 ? ceilUsdt(minNotionalVal / effLev) : null;
+
+    if (isMinSelected && minOption) {
+      return {
+        positionFraction: null as ApprovalPositionFraction | null,
+        useMinStake: true,
+        stakeAmount: minOption.stake_amount,
+        notional: minOption.notional,
+        maxLossUsdt:
+          minOption.max_loss_usdt !== undefined && Number.isFinite(minOption.max_loss_usdt)
+            ? minOption.max_loss_usdt
+            : null,
+        tierText: t('approvals.tierMinExecutable'),
+        meetsMinNotional: true,
+        isValid: true,
+        options,
+        minOption,
+        minNotionalVal,
+        minRequiredStake,
+      };
+    }
+
     const activeOption =
       activeFraction !== null
         ? (options.find((o) => Math.abs(o.fraction - activeFraction) < 0.001) ?? null)
@@ -398,6 +483,7 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
     if (activeOption) {
       return {
         positionFraction: activeFraction,
+        useMinStake: false,
         stakeAmount: activeOption.stake_amount,
         notional: activeOption.notional,
         maxLossUsdt:
@@ -408,6 +494,9 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
         meetsMinNotional: activeOption.meets_min_notional,
         isValid: true,
         options,
+        minOption,
+        minNotionalVal,
+        minRequiredStake,
       };
     }
 
@@ -427,15 +516,13 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
         ? Math.min(effectiveStake, Math.round(effectiveNotional * stopDistRatio * 100) / 100)
         : null;
     const meetsMinNotional =
-      signal.min_notional !== undefined &&
-      Number.isFinite(signal.min_notional) &&
-      signal.min_notional > 0 &&
-      effectiveNotional !== null
-        ? effectiveNotional >= signal.min_notional
+      minNotionalVal > 0 && effectiveNotional !== null
+        ? effectiveNotional + 1e-9 >= minNotionalVal
         : true;
 
     return {
       positionFraction: null as ApprovalPositionFraction | null,
+      useMinStake: false,
       stakeAmount: effectiveStake,
       notional: effectiveNotional,
       maxLossUsdt,
@@ -443,6 +530,9 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
       meetsMinNotional,
       isValid: isStakeValid,
       options,
+      minOption,
+      minNotionalVal,
+      minRequiredStake,
     };
   };
 
@@ -467,7 +557,9 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
       }
       let payload: ApproveSignalPayload = {};
       if (signal.kind === 'entry') {
-        if (selection.positionFraction !== null) {
+        if (selection.useMinStake) {
+          payload = { use_min_stake: true };
+        } else if (selection.positionFraction !== null) {
           payload = { position_fraction: selection.positionFraction };
         } else if (
           selection.stakeAmount !== null &&
@@ -1075,6 +1167,7 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                                 px="xs"
                                 styles={{ label: { whiteSpace: 'normal', width: '100%' } }}
                                 variant={isSelected ? 'filled' : 'outline'}
+                                disabled={!opt.meets_min_notional}
                                 color={
                                   !opt.meets_min_notional
                                     ? 'orange'
@@ -1083,8 +1176,12 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                                       : 'gray'
                                 }
                                 onClick={() => {
-                                  if (frac !== null) {
+                                  if (frac !== null && opt.meets_min_notional) {
                                     clearSignalError(signal.id);
+                                    setSelectedMinStakes((prev) => ({
+                                      ...prev,
+                                      [signal.id]: false,
+                                    }));
                                     setSelectedFractions((prev) => ({
                                       ...prev,
                                       [signal.id]: frac,
@@ -1153,7 +1250,61 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                             );
                           })}
                         </SimpleGrid>
+                        {selection.minOption ? (
+                          <Button
+                            size="xs"
+                            variant={selection.useMinStake ? 'filled' : 'light'}
+                            color="teal"
+                            onClick={() => {
+                              clearSignalError(signal.id);
+                              setSelectedFractions((prev) => ({
+                                ...prev,
+                                [signal.id]: null,
+                              }));
+                              setSelectedMinStakes((prev) => ({
+                                ...prev,
+                                [signal.id]: true,
+                              }));
+                              setStakeOverrides((prev) => {
+                                const next = { ...prev };
+                                delete next[signal.id];
+                                return next;
+                              });
+                            }}
+                            data-testid={`approval-tier-${signal.id}-min`}
+                          >
+                            {t('approvals.tierMinExecutable')}:{' '}
+                            {formatCompactUsdt(selection.minOption.stake_amount)}U ({' '}
+                            {t('approvals.tierNotionalShort')}{' '}
+                            {formatCompactUsdt(selection.minOption.notional)}U
+                            {selection.minOption.max_loss_usdt !== undefined
+                              ? ` · ${formatMaxLossUsdt(selection.minOption.max_loss_usdt)}`
+                              : ''}
+                            )
+                          </Button>
+                        ) : null}
                       </Stack>
+                    ) : null}
+
+                    {signal.kind === 'entry' &&
+                    selection.isValid &&
+                    !selection.meetsMinNotional &&
+                    selection.minRequiredStake !== null ? (
+                      <Alert
+                        color="orange"
+                        variant="light"
+                        py={4}
+                        px="sm"
+                        icon={<IconAlertTriangle size={14} />}
+                        data-testid={`approval-min-notional-hint-${signal.id}`}
+                      >
+                        <Text size="xs" fw={600}>
+                          {t('approvals.minStakeRequiredHint', {
+                            minNotional: formatCompactUsdt(selection.minNotionalVal),
+                            minStake: formatCompactUsdt(selection.minRequiredStake),
+                          })}
+                        </Text>
+                      </Alert>
                     ) : null}
 
                     {inlineError ? (
@@ -1188,6 +1339,10 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                             }
                             onChange={(val) => {
                               clearSignalError(signal.id);
+                              setSelectedMinStakes((prev) => ({
+                                ...prev,
+                                [signal.id]: false,
+                              }));
                               setSelectedFractions((prev) => ({
                                 ...prev,
                                 [signal.id]: null,
@@ -1220,7 +1375,10 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                           variant="filled"
                           leftSection={<IconCheck size={14} />}
                           loading={isBusy}
-                          disabled={signal.kind === 'entry' && !selection.isValid}
+                          disabled={
+                            signal.kind === 'entry' &&
+                            (!selection.isValid || !selection.meetsMinNotional)
+                          }
                           onClick={() => handleApproveClick(signal)}
                           data-testid={`approval-approve-btn-${signal.id}`}
                         >

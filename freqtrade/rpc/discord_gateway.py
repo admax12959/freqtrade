@@ -60,6 +60,12 @@ _OP_HEARTBEAT_ACK = 11
 _FATAL_CLOSE_CODES = frozenset({4004, 4010, 4011, 4012, 4013, 4014})
 
 
+def _cleanup_db_session() -> None:
+    session = getattr(Trade, "session", None)
+    if session is not None:
+        session.remove()
+
+
 def _jitter_seconds(low: float, high: float) -> float:
     return low + (high - low) * (secrets.randbelow(1000) / 1000.0)
 
@@ -522,7 +528,7 @@ class DiscordInteractionGateway:
             try:
                 return mgr.refresh_pending_signal(sig_id, rpc=self._rpc)
             finally:
-                Trade.session.remove()
+                _cleanup_db_session()
 
         sig = await asyncio.get_running_loop().run_in_executor(None, _refresh)
         if sig is None:
@@ -549,7 +555,7 @@ class DiscordInteractionGateway:
             try:
                 return mgr.reject_signal(sig_id, note="Discord 按钮驳回")
             finally:
-                Trade.session.remove()
+                _cleanup_db_session()
 
         ok, sig, detail = await asyncio.get_running_loop().run_in_executor(None, _reject)
         if not ok:
@@ -594,7 +600,7 @@ class DiscordInteractionGateway:
                     note="Discord 按钮审批",
                 )
             finally:
-                Trade.session.remove()
+                _cleanup_db_session()
 
         ok, sig, detail = await asyncio.get_running_loop().run_in_executor(None, _approve)
         if not ok and sig is not None and sig.status in ("pending", "executing"):

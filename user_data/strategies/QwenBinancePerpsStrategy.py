@@ -50,8 +50,10 @@ class QwenBinancePerpsStrategy(IStrategy):
         dataframe["ema_slow"] = ta.EMA(dataframe, timeperiod=21)
         dataframe["atr"] = ta.ATR(dataframe, timeperiod=14)
         dataframe["adx"] = ta.ADX(dataframe, timeperiod=14)
-        upper, middle, lower = ta.BBANDS(dataframe, timeperiod=20)
-        dataframe["bb_width"] = (upper - lower) / middle.replace(0, float("nan"))
+        bbands = ta.BBANDS(dataframe, timeperiod=20)
+        dataframe["bb_width"] = (bbands["upperband"] - bbands["lowerband"]) / bbands[
+            "middleband"
+        ].replace(0, float("nan"))
         return dataframe
 
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:

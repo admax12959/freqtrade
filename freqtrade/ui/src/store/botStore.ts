@@ -705,6 +705,9 @@ export const useBotStore = create<BotStoreState>()(
           if (type.startsWith('protection_trigger')) {
             void get().refreshLiveSnapshot(botId);
           }
+          if (type === 'warning') {
+            void useLlmStore.getState().fetchStatus(botId);
+          }
         }
       },
     }),

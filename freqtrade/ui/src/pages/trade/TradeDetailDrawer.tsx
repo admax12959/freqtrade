@@ -6,6 +6,7 @@ import {
   Badge,
   Button,
   Card,
+  Code,
   Drawer,
   Group,
   SimpleGrid,
@@ -13,6 +14,7 @@ import {
   Stack,
   Table,
   Text,
+  Timeline,
   Tooltip,
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
@@ -28,13 +30,21 @@ import {
 import dayjs from 'dayjs';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
+import { ApiError } from '@/core/api/client';
 import { freqtradeApi } from '@/core/api/freqtradeApi';
-import type { CustomDataEntry, TradeSchema } from '@/core/api/types';
+import { llmApi } from '@/core/api/llmApi';
+import type {
+  CustomDataEntry,
+  OrderAttributionOut,
+  TradeAttributionOut,
+  TradeSchema,
+} from '@/core/api/types';
 import { resourceCoordinator } from '@/core/state/epochResource';
 import { formatNullableNumber, formatNullablePercent } from '@/core/state/selectors';
 import { useDelayedBusy } from '@/core/timing/useDelayedBusy';
 import { useHitstop } from '@/core/timing/useHitstop';
 import { useBotStore } from '@/store/botStore';
+import { useLlmStore } from '@/store/llmStore';
 
 export interface TradeDetailDrawerProps {
   opened: boolean;
@@ -61,10 +71,52 @@ function formatCustomValue(val: unknown): string {
   }
 }
 
+function triggerSourceBadgeColor(source: string): string {
+  switch (source) {
+    case 'llm_council':
+      return 'teal';
+    case 'llm_single':
+      return 'blue';
+    case 'strategy_ta':
+      return 'indigo';
+    case 'exchange_stoploss':
+      return 'orange';
+    case 'human_force':
+      return 'red';
+    case 'human_approval':
+      return 'violet';
+    default:
+      return 'gray';
+  }
+}
+
+function eventTypeBadgeColor(eventType: string): string {
+  switch (eventType) {
+    case 'entry':
+      return 'green';
+    case 'pos_adjust':
+      return 'blue';
+    case 'partial_exit':
+      return 'cyan';
+    case 'exit':
+      return 'gray';
+    case 'stoploss':
+      return 'orange';
+    case 'force_exit':
+      return 'red';
+    default:
+      return 'gray';
+  }
+}
+
+function isLlmTriggerSource(source: string): boolean {
+  return source === 'llm_council' || source === 'llm_single';
+}
+
 /**
  * 3-Tier Progressive Disclosure Trade Detail Drawer:
  * - Tier 1: Headline PnL, leverage, liquidation, funding, StopLoss, rates, & deep link to `/llm/logs?trade_id={id}`.
- * - Tier 2 (`Accordion`): Execution Orders + `custom_data`.
+ * - Tier 2 (`Accordion`): 6-Event Lifecycle Attribution Timeline + Execution Orders + `custom_data`.
  * - Tier 3 (`Accordion`): Raw Trade JSON via Mantine `CodeHighlight`.
  */
 export function TradeDetailDrawer({
@@ -80,9 +132,12 @@ export function TradeDetailDrawer({
   const { t } = useTranslation('trading');
   const navigate = useNavigate();
   const refreshLiveSnapshot = useBotStore((s) => s.refreshLiveSnapshot);
+  const councilUnsupported = useLlmStore((s) => s.byBot[botId]?.councilUnsupported ?? false);
+  const markCouncilUnsupported = useLlmStore((s) => s.markCouncilUnsupported);
 
   const [trade, setTrade] = useState<TradeSchema | null>(initialTrade ?? null);
   const [customData, setCustomData] = useState<CustomDataEntry[]>([]);
+  const [attribution, setAttribution] = useState<TradeAttributionOut | null>(null);
   const [loading, setLoading] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [notFound, setNotFound] = useState(false);
@@ -96,16 +151,22 @@ export function TradeDetailDrawer({
     }
     setTrade(initialTrade ?? null);
     setCustomData([]);
+    setAttribution(null);
     setNotFound(false);
 
     const key = `trade:detail:${botId}`;
     const token = resourceCoordinator.begin(key, botId);
     setLoading(true);
 
+    const attributionPromise = councilUnsupported
+      ? Promise.resolve<TradeAttributionOut | null>(null)
+      : llmApi.getTradeAttribution(botId, tradeId, { signal: token.signal });
+
     void Promise.allSettled([
       freqtradeApi.tradeDetail(botId, tradeId, { signal: token.signal }),
       freqtradeApi.tradeCustomData(botId, tradeId, undefined, { signal: token.signal }),
-    ]).then(([detailRes, customRes]) => {
+      attributionPromise,
+    ]).then(([detailRes, customRes, attrRes]) => {
       if (!resourceCoordinator.isCurrent(token, useBotStore.getState().activeBotId ?? undefined)) {
         return;
       }
@@ -119,13 +180,20 @@ export function TradeDetailDrawer({
         const entries = customRes.value.flatMap((entry) => entry.custom_data ?? []);
         setCustomData(entries);
       }
+
+      if (attrRes.status === 'fulfilled') {
+        setAttribution(attrRes.value);
+      } else if (attrRes.reason instanceof ApiError && attrRes.reason.status === 404) {
+        markCouncilUnsupported(botId, true);
+        setAttribution(null);
+      }
       setLoading(false);
     });
 
     return () => {
       resourceCoordinator.abort(key);
     };
-  }, [botId, initialTrade, opened, tradeId]);
+  }, [botId, councilUnsupported, initialTrade, markCouncilUnsupported, opened, tradeId]);
 
   const rawJson = useMemo(() => {
     if (!trade) {
@@ -227,6 +295,99 @@ export function TradeDetailDrawer({
         });
       }
     });
+  };
+
+  const renderAttributionEvent = (ev: OrderAttributionOut) => {
+    const eventLabel = t(`trade.attribution.events.${ev.event_type}`, {
+      defaultValue: ev.event_type,
+    });
+    const sourceLabel = t(`trade.attribution.sources.${ev.trigger_source}`, {
+      defaultValue: ev.trigger_source,
+    });
+    const isNonLlm = ev.run_id === null && !isLlmTriggerSource(ev.trigger_source);
+
+    return (
+      <Timeline.Item
+        key={ev.id}
+        color={eventTypeBadgeColor(ev.event_type)}
+        title={
+          <Group gap={6} wrap="wrap">
+            <Badge
+              size="xs"
+              variant="filled"
+              color={eventTypeBadgeColor(ev.event_type)}
+              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+            >
+              {eventLabel}
+            </Badge>
+            <Badge
+              size="xs"
+              variant="light"
+              color={triggerSourceBadgeColor(ev.trigger_source)}
+              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+              data-testid={`attribution-source-${ev.id}`}
+            >
+              {sourceLabel}
+            </Badge>
+            {isNonLlm ? (
+              <Badge
+                size="xs"
+                variant="outline"
+                color="gray"
+                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                data-testid={`attribution-nonllm-${ev.id}`}
+              >
+                {t('trade.attribution.unlinkedSource')}
+              </Badge>
+            ) : null}
+          </Group>
+        }
+        data-testid={`attribution-event-${ev.event_type}-${ev.id}`}
+      >
+        <Stack gap={4} mt={4}>
+          <Group gap="xs" wrap="wrap">
+            <Text size="xs" c="dimmed" ff="monospace">
+              {ev.ts_utc}
+            </Text>
+            {ev.order_id ? (
+              <Text size="xs" c="dimmed" ff="monospace">
+                {t('trade.attribution.orderId')}: {ev.order_id}
+              </Text>
+            ) : null}
+            {ev.run_id ? (
+              <Code>{`${t('trade.attribution.runId')}: ${ev.run_id.slice(0, 8)}`}</Code>
+            ) : null}
+            {ev.quant_enter_tag ? (
+              <Text size="xs" c="dimmed">
+                {t('trade.attribution.enterTag')}: {ev.quant_enter_tag}
+              </Text>
+            ) : null}
+            {ev.exit_reason ? (
+              <Text size="xs" c="dimmed">
+                {t('trade.attribution.exitReason')}: {ev.exit_reason}
+              </Text>
+            ) : null}
+          </Group>
+
+          {ev.trace_id ? (
+            <Group gap="xs">
+              <Button
+                size="compact-xs"
+                variant="light"
+                rightSection={<IconExternalLink size={12} />}
+                onClick={() => {
+                  onClose();
+                  navigate(`/llm/logs?trace_id=${encodeURIComponent(ev.trace_id!)}`);
+                }}
+                data-testid={`attribution-trace-link-${ev.id}`}
+              >
+                {t('trade.attribution.inspectTrace')}
+              </Button>
+            </Group>
+          ) : null}
+        </Stack>
+      </Timeline.Item>
+    );
   };
 
   return (
@@ -500,7 +661,32 @@ export function TradeDetailDrawer({
           </Card>
 
           {/* Tier 2 & Tier 3: Accordion progressive disclosure */}
-          <Accordion variant="separated" multiple defaultValue={['orders']}>
+          <Accordion variant="separated" multiple defaultValue={['attribution', 'orders']}>
+            {attribution !== null && !councilUnsupported ? (
+              <Accordion.Item value="attribution" data-testid="trade-attribution-section">
+                <Accordion.Control>
+                  <Text size="sm" fw={600}>
+                    {t('trade.attribution.title', { count: attribution.events.length })}
+                  </Text>
+                </Accordion.Control>
+                <Accordion.Panel>
+                  {attribution.events.length === 0 ? (
+                    <Text size="sm" c="dimmed">
+                      {t('trade.attribution.empty')}
+                    </Text>
+                  ) : (
+                    <Timeline
+                      bulletSize={18}
+                      lineWidth={2}
+                      data-testid="trade-attribution-timeline"
+                    >
+                      {attribution.events.map(renderAttributionEvent)}
+                    </Timeline>
+                  )}
+                </Accordion.Panel>
+              </Accordion.Item>
+            ) : null}
+
             <Accordion.Item value="orders">
               <Accordion.Control>
                 <Text size="sm" fw={600}>

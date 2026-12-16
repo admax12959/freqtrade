@@ -20,6 +20,10 @@ export const commonEn = {
     loading: 'Loading…',
     noData: 'No data',
     armedAbortHint: 'Click again or press Esc to abort',
+    strategy: 'Strategy',
+    epoch: 'Epoch',
+    reason: 'Reason',
+    submit: 'Submit',
   },
   nav: {
     sectionCore: 'Trading & Research',

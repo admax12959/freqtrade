@@ -8,6 +8,7 @@ export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
   readonly url: string;
+  readonly payload?: unknown;
   readonly isTimeout: boolean;
   readonly isAbort: boolean;
   readonly isNetwork: boolean;
@@ -16,6 +17,7 @@ export class ApiError extends Error {
     status: number;
     detail: string;
     url: string;
+    payload?: unknown;
     isTimeout?: boolean;
     isAbort?: boolean;
     isNetwork?: boolean;
@@ -25,6 +27,7 @@ export class ApiError extends Error {
     this.status = params.status;
     this.detail = params.detail;
     this.url = params.url;
+    this.payload = params.payload;
     this.isTimeout = Boolean(params.isTimeout);
     this.isAbort = Boolean(params.isAbort);
     this.isNetwork = Boolean(params.isNetwork);
@@ -126,36 +129,47 @@ function createBoundedController(
   };
 }
 
-async function extractErrorDetail(resp: Response): Promise<string> {
+async function extractErrorInfo(resp: Response): Promise<{ detail: string; payload?: unknown }> {
   try {
     const text = await resp.text();
     if (!text) {
-      return `HTTP ${resp.status}`;
+      return { detail: `HTTP ${resp.status}` };
     }
     try {
       const parsed = JSON.parse(text) as { detail?: unknown; error?: unknown; message?: unknown };
       if (typeof parsed.detail === 'string') {
-        return parsed.detail;
+        return { detail: parsed.detail, payload: parsed };
       }
       if (Array.isArray(parsed.detail)) {
-        return parsed.detail
+        const detail = parsed.detail
           .map((item: { msg?: string; loc?: unknown[] }) =>
             item.loc ? `${item.loc.join('.')}: ${item.msg ?? ''}` : (item.msg ?? JSON.stringify(item)),
           )
           .join('; ');
+        return { detail, payload: parsed.detail };
+      }
+      if (parsed.detail && typeof parsed.detail === 'object') {
+        const obj = parsed.detail as Record<string, unknown>;
+        const detail =
+          typeof obj.message === 'string' && obj.message.trim()
+            ? obj.message
+            : typeof obj.code === 'string' && obj.code.trim()
+              ? obj.code
+              : text.slice(0, 300);
+        return { detail, payload: parsed.detail };
       }
       if (typeof parsed.error === 'string') {
-        return parsed.error;
+        return { detail: parsed.error, payload: parsed };
       }
       if (typeof parsed.message === 'string') {
-        return parsed.message;
+        return { detail: parsed.message, payload: parsed };
       }
-      return text.slice(0, 300);
+      return { detail: text.slice(0, 300), payload: parsed };
     } catch {
-      return text.slice(0, 300);
+      return { detail: text.slice(0, 300) };
     }
   } catch {
-    return `HTTP ${resp.status}`;
+    return { detail: `HTTP ${resp.status}` };
   }
 }
 
@@ -235,8 +249,8 @@ export async function botFetch<T>(
   }
 
   if (!resp.ok) {
-    const detail = await extractErrorDetail(resp);
-    throw new ApiError({ status: resp.status, detail, url });
+    const { detail, payload } = await extractErrorInfo(resp);
+    throw new ApiError({ status: resp.status, detail, url, payload });
   }
 
   if (options.method === 'HEAD' || resp.status === 204) {
@@ -275,7 +289,8 @@ export async function loginWithCredentials(
       signal: controller.signal,
     });
     if (!resp.ok) {
-      throw new ApiError({ status: resp.status, detail: await extractErrorDetail(resp), url });
+      const { detail, payload } = await extractErrorInfo(resp);
+      throw new ApiError({ status: resp.status, detail, url, payload });
     }
     return (await resp.json()) as { access_token: string; refresh_token: string };
   } catch (err) {

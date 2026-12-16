@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActionIcon,
   Alert,
@@ -10,6 +10,7 @@ import {
   Modal,
   NumberInput,
   PasswordInput,
+  Progress,
   Select,
   SimpleGrid,
   Skeleton,
@@ -35,8 +36,16 @@ import {
   IconTrash,
 } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
+import { LlmPreflightHeader } from '@/components/llm/LlmPreflightHeader';
+import {
+  circuitBadgeColor,
+  errorBadgeColor,
+  extractApiError,
+  isAbortError,
+  LLM_RESPONSE_FORMATS,
+} from '@/components/llm/formatters';
+import { ApiError } from '@/core/api/client';
 import { llmApi } from '@/core/api/llmApi';
-import { runOptimisticEntityMutation } from '@/core/api/optimistic';
 import { useProbeBusy } from '@/core/api/probeGate';
 import {
   COLAB_LLAMA_CPP_PRESET,
@@ -45,19 +54,12 @@ import {
   type ProviderTestOut,
   type ProviderUpdatePayload,
   type ResponseFormatMode,
-  type RoleSlot,
+  type StructuredApiErrorPayload,
 } from '@/core/api/types';
 import { formatNullableMs } from '@/core/state/selectors';
 import { useDelayedBusy } from '@/core/timing/useDelayedBusy';
 import { useBotStore } from '@/store/botStore';
 import { useLlmStore } from '@/store/llmStore';
-import {
-  errorBadgeColor,
-  extractApiError,
-  isAbortError,
-  LLM_RESPONSE_FORMATS,
-  LLM_ROLE_SLOTS,
-} from '@/components/llm/formatters';
 
 interface ProviderFormValues {
   name: string;
@@ -65,7 +67,6 @@ interface ProviderFormValues {
   model: string;
   api_key: string;
   clear_api_key: boolean;
-  role_slot: RoleSlot;
   response_format_mode: ResponseFormatMode;
   send_chat_template_kwargs: boolean;
   timeout_connect_s: number;
@@ -81,7 +82,6 @@ const DEFAULT_FORM_VALUES: ProviderFormValues = {
   model: '',
   api_key: '',
   clear_api_key: false,
-  role_slot: 'fast',
   response_format_mode: 'json_object',
   send_chat_template_kwargs: false,
   timeout_connect_s: 5,
@@ -93,6 +93,22 @@ const DEFAULT_FORM_VALUES: ProviderFormValues = {
 
 const EMPTY_PROVIDERS: ProviderOut[] = [];
 
+function resolveProviderError(
+  err: unknown,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  if (err instanceof ApiError) {
+    const payload = err.payload as StructuredApiErrorPayload | undefined;
+    if (payload?.code) {
+      const translated = t(`errors.${payload.code}`, { defaultValue: '' });
+      if (translated) {
+        return translated;
+      }
+    }
+  }
+  return extractApiError(err, t('common.unknownError'));
+}
+
 export function LlmProvidersPage() {
   const { t } = useTranslation('llm');
   const activeBotId = useBotStore((s) => s.activeBotId);
@@ -101,7 +117,6 @@ export function LlmProvidersPage() {
   );
   const fetchProviders = useLlmStore((s) => s.fetchProviders);
   const fetchStatus = useLlmStore((s) => s.fetchStatus);
-  const setProviderActiveLocal = useLlmStore((s) => s.setProviderActiveLocal);
 
   const probeBusy = useProbeBusy(activeBotId);
   const [loading, setLoading] = useState(false);
@@ -127,6 +142,26 @@ export function LlmProvidersPage() {
     },
   });
 
+  const isActivationKeyDirty = useMemo(() => {
+    if (!editingProvider) {
+      return false;
+    }
+    return (
+      form.values.model.trim() !== editingProvider.model ||
+      form.values.base_url.trim() !== editingProvider.base_url ||
+      form.values.response_format_mode !== editingProvider.response_format_mode ||
+      form.values.send_chat_template_kwargs !== editingProvider.send_chat_template_kwargs ||
+      Number(form.values.max_tokens) !== editingProvider.max_tokens
+    );
+  }, [
+    editingProvider,
+    form.values.base_url,
+    form.values.max_tokens,
+    form.values.model,
+    form.values.response_format_mode,
+    form.values.send_chat_template_kwargs,
+  ]);
+
   const loadProviders = useCallback(async () => {
     if (!activeBotId) {
       return;
@@ -134,15 +169,15 @@ export function LlmProvidersPage() {
     setLoading(true);
     setError(null);
     try {
-      await fetchProviders(activeBotId);
+      await Promise.all([fetchProviders(activeBotId), fetchStatus(activeBotId)]);
     } catch (err) {
       if (!isAbortError(err)) {
-        setError(extractApiError(err, t('common.unknownError')));
+        setError(resolveProviderError(err, t));
       }
     } finally {
       setLoading(false);
     }
-  }, [activeBotId, fetchProviders, t]);
+  }, [activeBotId, fetchProviders, fetchStatus, t]);
 
   useEffect(() => {
     setTestResult(null);
@@ -157,7 +192,6 @@ export function LlmProvidersPage() {
       model: COLAB_LLAMA_CPP_PRESET.model,
       api_key: '',
       clear_api_key: editingProvider !== null,
-      role_slot: COLAB_LLAMA_CPP_PRESET.role_slot ?? 'fast',
       response_format_mode: COLAB_LLAMA_CPP_PRESET.response_format_mode ?? 'json_object',
       send_chat_template_kwargs: COLAB_LLAMA_CPP_PRESET.send_chat_template_kwargs ?? false,
       timeout_connect_s: COLAB_LLAMA_CPP_PRESET.timeout_connect_s ?? 5,
@@ -179,7 +213,6 @@ export function LlmProvidersPage() {
         model: COLAB_LLAMA_CPP_PRESET.model,
         api_key: '',
         clear_api_key: false,
-        role_slot: COLAB_LLAMA_CPP_PRESET.role_slot ?? 'fast',
         response_format_mode: COLAB_LLAMA_CPP_PRESET.response_format_mode ?? 'json_object',
         send_chat_template_kwargs: COLAB_LLAMA_CPP_PRESET.send_chat_template_kwargs ?? false,
         timeout_connect_s: COLAB_LLAMA_CPP_PRESET.timeout_connect_s ?? 5,
@@ -200,7 +233,6 @@ export function LlmProvidersPage() {
       model: provider.model,
       api_key: '',
       clear_api_key: false,
-      role_slot: provider.role_slot,
       response_format_mode: provider.response_format_mode,
       send_chat_template_kwargs: provider.send_chat_template_kwargs,
       timeout_connect_s: provider.timeout_connect_s,
@@ -223,7 +255,6 @@ export function LlmProvidersPage() {
           name: values.name.trim(),
           base_url: values.base_url.trim(),
           model: values.model.trim(),
-          role_slot: values.role_slot,
           response_format_mode: values.response_format_mode,
           send_chat_template_kwargs: values.send_chat_template_kwargs,
           timeout_connect_s: values.timeout_connect_s,
@@ -248,7 +279,6 @@ export function LlmProvidersPage() {
           base_url: values.base_url.trim(),
           model: values.model.trim(),
           api_key: values.api_key.trim() || '',
-          role_slot: values.role_slot,
           response_format_mode: values.response_format_mode,
           send_chat_template_kwargs: values.send_chat_template_kwargs,
           timeout_connect_s: values.timeout_connect_s,
@@ -269,44 +299,12 @@ export function LlmProvidersPage() {
     } catch (err) {
       notifications.show({
         color: 'red',
-        message: extractApiError(err, t('common.unknownError')),
+        message: resolveProviderError(err, t),
       });
     } finally {
       setSaving(false);
     }
   });
-
-  const handleActivate = async (provider: ProviderOut) => {
-    if (!activeBotId || provider.is_active) {
-      return;
-    }
-    const prevActiveId = providers.find((p) => p.is_active)?.id ?? null;
-
-    await runOptimisticEntityMutation({
-      entityKey: `llm-provider-activate:${activeBotId}`,
-      applyOptimistic: () => {
-        setProviderActiveLocal(activeBotId, provider.id, true);
-      },
-      rollbackEntity: () => {
-        if (prevActiveId) {
-          setProviderActiveLocal(activeBotId, prevActiveId, true);
-        } else {
-          setProviderActiveLocal(activeBotId, provider.id, false);
-        }
-      },
-      execute: () => llmApi.activateProvider(activeBotId, provider.id),
-      onSuccess: () => {
-        notifications.show({
-          color: 'teal',
-          title: t('providers.activateSuccessTitle'),
-          message: t('providers.activateSuccessMsg', { name: provider.name }),
-        });
-        void fetchProviders(activeBotId);
-        void fetchStatus(activeBotId);
-      },
-      errorTitle: t('providers.activateRollbackTitle'),
-    });
-  };
 
   const handleTest = async (provider: ProviderOut) => {
     if (!activeBotId || probeBusy) {
@@ -321,7 +319,7 @@ export function LlmProvidersPage() {
       if (!isAbortError(err)) {
         notifications.show({
           color: 'red',
-          message: extractApiError(err, t('common.unknownError')),
+          message: resolveProviderError(err, t),
         });
       }
     } finally {
@@ -330,7 +328,7 @@ export function LlmProvidersPage() {
   };
 
   const handleDelete = (provider: ProviderOut) => {
-    if (!activeBotId) {
+    if (!activeBotId || (provider.bound_roles?.length ?? 0) > 0) {
       return;
     }
     modals.openConfirmModal({
@@ -352,7 +350,7 @@ export function LlmProvidersPage() {
         } catch (err) {
           notifications.show({
             color: 'red',
-            message: extractApiError(err, t('common.unknownError')),
+            message: resolveProviderError(err, t),
           });
         }
       },
@@ -369,6 +367,8 @@ export function LlmProvidersPage() {
 
   return (
     <Stack gap="md" miw={0} data-testid="llm-providers-page">
+      <LlmPreflightHeader />
+
       <Group justify="space-between" align="center" wrap="wrap" gap="sm">
         <Title order={3}>{t('providers.title')}</Title>
         <Group gap="xs" wrap="wrap">
@@ -481,121 +481,156 @@ export function LlmProvidersPage() {
             {t('providers.empty')}
           </Text>
         ) : (
-          <Table.ScrollContainer minWidth={720}>
+          <Table.ScrollContainer minWidth={820}>
             <Table striped highlightOnHover verticalSpacing="xs">
               <Table.Thead>
                 <Table.Tr>
                   <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.columns.name')}</Table.Th>
-                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.columns.roleSlot')}</Table.Th>
                   <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.columns.model')}</Table.Th>
                   <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.columns.baseUrl')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.boundRolesCol')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.circuitCol')}</Table.Th>
+                  <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.quotaCol')}</Table.Th>
                   <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('providers.columns.actions')}</Table.Th>
                 </Table.Tr>
               </Table.Thead>
               <Table.Tbody>
-                {providers.map((prov) => (
-                  <Table.Tr key={prov.id} data-testid={`provider-row-${prov.id}`}>
-                    <Table.Td>
-                      <Group gap="xs" wrap="nowrap">
+                {providers.map((prov) => {
+                  const boundRoles = prov.bound_roles ?? [];
+                  const isInUse = boundRoles.length > 0;
+                  const circuitState = prov.circuit_state || 'CLOSED';
+                  const ratio = Number.isFinite(prov.daily_token_ratio)
+                    ? prov.daily_token_ratio
+                    : 0;
+                  const quotaPct = Math.round(ratio * 100);
+                  const quotaColor = quotaPct >= 100 ? 'red' : quotaPct >= 85 ? 'yellow' : 'blue';
+
+                  return (
+                    <Table.Tr key={prov.id} data-testid={`provider-row-${prov.id}`}>
+                      <Table.Td>
                         <Tooltip label={prov.name}>
                           <Text size="sm" fw={600} truncate="end" maw={180}>
                             {prov.name}
                           </Text>
                         </Tooltip>
-                        {prov.is_active ? (
-                          <Badge
+                      </Table.Td>
+                      <Table.Td>
+                        <Tooltip label={prov.model}>
+                          <Text size="xs" ff="monospace" truncate="end" maw={200}>
+                            {prov.model}
+                          </Text>
+                        </Tooltip>
+                      </Table.Td>
+                      <Table.Td>
+                        <Tooltip label={prov.base_url}>
+                          <Text size="xs" ff="monospace" truncate="end" maw={200}>
+                            {prov.base_url}
+                          </Text>
+                        </Tooltip>
+                      </Table.Td>
+                      <Table.Td>
+                        <Group gap={4} wrap="wrap">
+                          {isInUse ? (
+                            boundRoles.map((roleLabel) => (
+                              <Badge
+                                key={roleLabel}
+                                size="xs"
+                                variant="light"
+                                color="teal"
+                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                                data-testid={`provider-bound-role-${prov.id}`}
+                              >
+                                {roleLabel}
+                              </Badge>
+                            ))
+                          ) : (
+                            <Badge
+                              size="xs"
+                              variant="outline"
+                              color="gray"
+                              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                            >
+                              {t('providers.unbound')}
+                            </Badge>
+                          )}
+                        </Group>
+                      </Table.Td>
+                      <Table.Td>
+                        <Badge
+                          size="xs"
+                          variant={circuitState === 'CLOSED' ? 'light' : 'filled'}
+                          color={circuitBadgeColor(circuitState)}
+                          style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                          data-testid={`provider-circuit-${prov.id}`}
+                        >
+                          {circuitState}
+                        </Badge>
+                      </Table.Td>
+                      <Table.Td>
+                        <Stack gap={2} w={140} data-testid={`provider-quota-${prov.id}`}>
+                          <Progress
+                            value={Math.max(0, Math.min(100, quotaPct))}
                             size="xs"
-                            color="teal"
-                            variant="filled"
-                            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                            color={quotaColor}
+                          />
+                          <Text size="xs" c="dimmed" ff="monospace" style={{ whiteSpace: 'nowrap' }}>
+                            {t('providers.quotaDetail', {
+                              requests: prov.today_requests ?? 0,
+                              tokens: prov.today_tokens ?? 0,
+                              pct: quotaPct,
+                            })}
+                          </Text>
+                        </Stack>
+                      </Table.Td>
+                      <Table.Td>
+                        <Group gap={4} wrap="nowrap">
+                          <Button
+                            size="compact-xs"
+                            variant="light"
+                            color="blue"
+                            leftSection={<IconPlugConnected size={12} />}
+                            disabled={probeBusy}
+                            loading={testingProviderId === prov.id}
+                            onClick={() => void handleTest(prov)}
+                            data-testid={`test-provider-${prov.id}`}
                           >
-                            {t('common.active')}
-                          </Badge>
-                        ) : null}
-                      </Group>
-                    </Table.Td>
-                    <Table.Td>
-                      <Badge
-                        size="xs"
-                        variant="light"
-                        color="blue"
-                        style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
-                      >
-                        {prov.role_slot}
-                      </Badge>
-                    </Table.Td>
-                    <Table.Td>
-                      <Tooltip label={prov.model}>
-                        <Text size="xs" ff="monospace" truncate="end" maw={220}>
-                          {prov.model}
-                        </Text>
-                      </Tooltip>
-                    </Table.Td>
-                    <Table.Td>
-                      <Tooltip label={prov.base_url}>
-                        <Text size="xs" ff="monospace" truncate="end" maw={240}>
-                          {prov.base_url}
-                        </Text>
-                      </Tooltip>
-                    </Table.Td>
-                    <Table.Td>
-                      <Group gap={4} wrap="nowrap">
-                        <Button
-                          size="compact-xs"
-                          variant="light"
-                          color="blue"
-                          leftSection={<IconPlugConnected size={12} />}
-                          disabled={probeBusy}
-                          loading={testingProviderId === prov.id}
-                          onClick={() => void handleTest(prov)}
-                          data-testid={`test-provider-${prov.id}`}
-                        >
-                          {testingProviderId === prov.id
-                            ? t('providers.testing')
-                            : t('providers.testButton')}
-                        </Button>
-                        <Button
-                          size="compact-xs"
-                          variant={prov.is_active ? 'subtle' : 'light'}
-                          color="teal"
-                          disabled={prov.is_active}
-                          onClick={() => void handleActivate(prov)}
-                          data-testid={`activate-provider-${prov.id}`}
-                        >
-                          {prov.is_active ? t('common.active') : t('common.activate')}
-                        </Button>
-                        <Tooltip label={t('common.edit')}>
-                          <ActionIcon
-                            size="sm"
-                            variant="default"
-                            aria-label={t('common.edit')}
-                            onClick={() => openEditModal(prov)}
+                            {testingProviderId === prov.id
+                              ? t('providers.testing')
+                              : t('providers.testButton')}
+                          </Button>
+                          <Tooltip label={t('common.edit')}>
+                            <ActionIcon
+                              size="sm"
+                              variant="default"
+                              aria-label={t('common.edit')}
+                              onClick={() => openEditModal(prov)}
+                              data-testid={`edit-provider-${prov.id}`}
+                            >
+                              <IconEdit size={14} />
+                            </ActionIcon>
+                          </Tooltip>
+                          <Tooltip
+                            label={
+                              isInUse ? t('providers.deleteInUseTooltip') : t('common.delete')
+                            }
                           >
-                            <IconEdit size={14} />
-                          </ActionIcon>
-                        </Tooltip>
-                        <Tooltip
-                          label={
-                            prov.is_active
-                              ? t('providers.deleteActiveTooltip')
-                              : t('common.delete')
-                          }
-                        >
-                          <ActionIcon
-                            size="sm"
-                            variant="subtle"
-                            color="red"
-                            aria-label={t('common.delete')}
-                            disabled={prov.is_active}
-                            onClick={() => handleDelete(prov)}
-                          >
-                            <IconTrash size={14} />
-                          </ActionIcon>
-                        </Tooltip>
-                      </Group>
-                    </Table.Td>
-                  </Table.Tr>
-                ))}
+                            <ActionIcon
+                              size="sm"
+                              variant="subtle"
+                              color="red"
+                              aria-label={t('common.delete')}
+                              disabled={isInUse}
+                              onClick={() => handleDelete(prov)}
+                              data-testid={`delete-provider-${prov.id}`}
+                            >
+                              <IconTrash size={14} />
+                            </ActionIcon>
+                          </Tooltip>
+                        </Group>
+                      </Table.Td>
+                    </Table.Tr>
+                  );
+                })}
               </Table.Tbody>
             </Table>
           </Table.ScrollContainer>
@@ -611,6 +646,7 @@ export function LlmProvidersPage() {
             ? t('providers.modal.editTitle', { name: editingProvider.name })
             : t('providers.modal.createTitle')
         }
+        data-testid="provider-form-modal"
       >
         <form onSubmit={handleSubmit}>
           <Stack gap="sm">
@@ -627,23 +663,23 @@ export function LlmProvidersPage() {
               </Button>
             </Group>
 
-            <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-              <TextInput
-                label={t('providers.modal.nameLabel')}
-                placeholder={t('providers.modal.namePlaceholder')}
-                required
-                {...form.getInputProps('name')}
-              />
-              <Select
-                label={t('providers.modal.roleSlotLabel')}
-                data={LLM_ROLE_SLOTS.map((slot) => ({
-                  value: slot,
-                  label: t(`roleSlots.${slot}`),
-                }))}
-                allowDeselect={false}
-                {...form.getInputProps('role_slot')}
-              />
-            </SimpleGrid>
+            {isActivationKeyDirty ? (
+              <Alert
+                color="yellow"
+                variant="light"
+                icon={<IconAlertTriangle size={16} />}
+                data-testid="activation-key-warning"
+              >
+                <Text size="xs">{t('providers.activationKeyInvalidationWarn')}</Text>
+              </Alert>
+            ) : null}
+
+            <TextInput
+              label={t('providers.modal.nameLabel')}
+              placeholder={t('providers.modal.namePlaceholder')}
+              required
+              {...form.getInputProps('name')}
+            />
 
             <TextInput
               label={t('providers.modal.baseUrlLabel')}

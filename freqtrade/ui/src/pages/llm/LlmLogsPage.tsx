@@ -34,6 +34,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { useSearchParams } from 'react-router-dom';
 import { DecisionCardDrawer } from '@/components/llm/DecisionCardDrawer';
+import { LlmPreflightHeader } from '@/components/llm/LlmPreflightHeader';
 import {
   actionBadgeColor,
   circuitBadgeColor,
@@ -48,7 +49,7 @@ import {
   shortHash,
 } from '@/components/llm/formatters';
 import { llmApi } from '@/core/api/llmApi';
-import type { AuditLogItemOut, AuditLogQuery } from '@/core/api/types';
+import type { AuditLogItemOut, AuditLogQuery, HumanDecision, LLMRole } from '@/core/api/types';
 import { resourceCoordinator } from '@/core/state/epochResource';
 import { formatNullableMs, formatNullablePercent } from '@/core/state/selectors';
 import { useDelayedBusy } from '@/core/timing/useDelayedBusy';
@@ -57,6 +58,16 @@ import { useBotStore } from '@/store/botStore';
 import { useLlmStore } from '@/store/llmStore';
 import { useUiStore } from '@/store/uiStore';
 
+const LLM_ROLES: readonly LLMRole[] = ['reviewer', 'critic'];
+const HUMAN_DECISIONS: readonly HumanDecision[] = [
+  'none',
+  'pending',
+  'approved',
+  'rejected',
+  'expired',
+  'voided_by_halt',
+];
+
 interface LogFilters {
   pair: string;
   action: string | null;
@@ -64,6 +75,10 @@ interface LogFilters {
   gate_outcome: string | null;
   prompt_hash: string;
   trade_id: number | '';
+  run_id: string;
+  role: string | null;
+  quant_strategy: string;
+  human_decision: string | null;
 }
 
 const EMPTY_FILTERS: LogFilters = {
@@ -73,6 +88,10 @@ const EMPTY_FILTERS: LogFilters = {
   gate_outcome: null,
   prompt_hash: '',
   trade_id: '',
+  run_id: '',
+  role: null,
+  quant_strategy: '',
+  human_decision: null,
 };
 
 function parseTradeIdParam(raw: string | null): number | '' {
@@ -98,6 +117,7 @@ export function LlmLogsPage() {
   const urlTradeId = parseTradeIdParam(
     searchParams.get('trade_id') ?? searchParams.get('tradeId'),
   );
+  const urlTraceId = (searchParams.get('trace_id') ?? '').trim();
 
   const [draftFilters, setDraftFilters] = useState<LogFilters>(() => ({
     ...EMPTY_FILTERS,
@@ -116,24 +136,46 @@ export function LlmLogsPage() {
   const [error, setError] = useState<string | null>(null);
 
   const [selectedItem, setSelectedItem] = useState<AuditLogItemOut | null>(null);
-  const [drawerOpened, setDrawerOpened] = useState(false);
+  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(urlTraceId || null);
+  const [drawerOpened, setDrawerOpened] = useState(Boolean(urlTraceId));
 
   const showSkeleton = useDelayedBusy(loading && items.length === 0);
   const { triggerImpact, getImpactBg, clearAll } = useImpactFrame(180);
   const seenTracesRef = useRef<Set<string>>(new Set());
   const hasHydratedRef = useRef(false);
 
-  // Sync URL ?trade_id= query into filters when URL query changes
+  // Sync URL ?trade_id= & ?trace_id= query params on mount/change
   useEffect(() => {
-    const paramVal = parseTradeIdParam(
+    const paramTradeId = parseTradeIdParam(
       searchParams.get('trade_id') ?? searchParams.get('tradeId'),
     );
-    if (paramVal !== '') {
-      setDraftFilters((prev) => (prev.trade_id === paramVal ? prev : { ...prev, trade_id: paramVal }));
-      setAppliedFilters((prev) => (prev.trade_id === paramVal ? prev : { ...prev, trade_id: paramVal }));
+    if (paramTradeId !== '') {
+      setDraftFilters((prev) =>
+        prev.trade_id === paramTradeId ? prev : { ...prev, trade_id: paramTradeId },
+      );
+      setAppliedFilters((prev) =>
+        prev.trade_id === paramTradeId ? prev : { ...prev, trade_id: paramTradeId },
+      );
       setPage(1);
     }
+
+    const paramTraceId = (searchParams.get('trace_id') ?? '').trim();
+    if (paramTraceId) {
+      setSelectedTraceId(paramTraceId);
+      setDrawerOpened(true);
+    }
   }, [searchParams]);
+
+  // Match initialItem for ?trace_id= once items arrive
+  useEffect(() => {
+    if (!selectedTraceId) {
+      return;
+    }
+    const found = items.find((r) => r.trace_id === selectedTraceId);
+    if (found && selectedItem?.trace_id !== found.trace_id) {
+      setSelectedItem(found);
+    }
+  }, [items, selectedItem?.trace_id, selectedTraceId]);
 
   // Reset seen traces on bot switch
   useEffect(() => {
@@ -162,6 +204,10 @@ export function LlmLogsPage() {
           typeof appliedFilters.trade_id === 'number' && Number.isFinite(appliedFilters.trade_id)
             ? appliedFilters.trade_id
             : undefined,
+        run_id: appliedFilters.run_id.trim() || undefined,
+        role: appliedFilters.role || undefined,
+        quant_strategy: appliedFilters.quant_strategy.trim() || undefined,
+        human_decision: appliedFilters.human_decision || undefined,
         limit: pageSize,
         offset: (page - 1) * pageSize,
       };
@@ -227,7 +273,7 @@ export function LlmLogsPage() {
     };
   }, [activeBotId, handleRefreshAll]);
 
-  // 10s auto-refresh timer (Principle #9 Liveness: cleans up on unmount / disable / bot switch)
+  // 10s auto-refresh timer (Principle #9 Liveness)
   useEffect(() => {
     if (!activeBotId || !autoRefresh) {
       return;
@@ -261,6 +307,17 @@ export function LlmLogsPage() {
     setSearchParams(nextParams, { replace: true });
   };
 
+  const handleCloseDrawer = () => {
+    setDrawerOpened(false);
+    setSelectedTraceId(null);
+    setSelectedItem(null);
+    if (searchParams.has('trace_id')) {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('trace_id');
+      setSearchParams(nextParams, { replace: true });
+    }
+  };
+
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   const errorCountBadges = useMemo(() => {
@@ -280,6 +337,8 @@ export function LlmLogsPage() {
 
   return (
     <Stack gap="md" miw={0} data-testid="llm-logs-page">
+      <LlmPreflightHeader />
+
       <Group justify="space-between" align="center" wrap="wrap" gap="sm">
         <Title order={3}>{t('logs.title')}</Title>
         <Group gap="sm" wrap="wrap">
@@ -304,7 +363,6 @@ export function LlmLogsPage() {
 
       {/* Top Health KPI Cards */}
       <SimpleGrid cols={{ base: 1, sm: 2, lg: 4 }} spacing="sm">
-        {/* Card 1: Circuit Breaker */}
         <Card withBorder radius="md" p="sm" miw={0}>
           <Stack gap={6} miw={0}>
             <Text size="xs" fw={600} c="dimmed" truncate="end">
@@ -345,7 +403,6 @@ export function LlmLogsPage() {
           </Stack>
         </Card>
 
-        {/* Card 2: Active Provider & Prompt */}
         <Card withBorder radius="md" p="sm" miw={0}>
           <Stack gap={6} miw={0}>
             <Text size="xs" fw={600} c="dimmed" truncate="end">
@@ -397,7 +454,6 @@ export function LlmLogsPage() {
           </Stack>
         </Card>
 
-        {/* Card 3: 1h Latency P50 / P95 */}
         <Card withBorder radius="md" p="sm" miw={0}>
           <Stack gap={6} miw={0}>
             <Text size="xs" fw={600} c="dimmed" truncate="end">
@@ -424,7 +480,6 @@ export function LlmLogsPage() {
           </Stack>
         </Card>
 
-        {/* Card 4: 1h Error Rate & Counts */}
         <Card withBorder radius="md" p="sm" miw={0}>
           <Stack gap={6} miw={0}>
             <Text size="xs" fw={600} c="dimmed" truncate="end">
@@ -554,16 +609,57 @@ export function LlmLogsPage() {
         </Stack>
       </Card>
 
-      {/* Filter Bar */}
+      {/* Filter Bar (including run_id, role, quant_strategy, human_decision) */}
       <Card withBorder radius="md" p="sm" miw={0}>
         <Stack gap="xs">
-          <SimpleGrid cols={{ base: 1, sm: 2, md: 3, lg: 6 }} spacing="xs">
+          <SimpleGrid cols={{ base: 1, sm: 2, md: 3, lg: 5 }} spacing="xs">
             <TextInput
               size="xs"
               label={t('logs.filters.pair')}
               placeholder={t('logs.filters.pairPlaceholder')}
               value={draftFilters.pair}
               onChange={(e) => setDraftFilters((f) => ({ ...f, pair: e.currentTarget.value }))}
+            />
+            <TextInput
+              size="xs"
+              label={t('logs.filters.runId')}
+              placeholder={t('logs.filters.runIdPlaceholder')}
+              value={draftFilters.run_id}
+              onChange={(e) => setDraftFilters((f) => ({ ...f, run_id: e.currentTarget.value }))}
+              data-testid="llm-logs-run-id-filter"
+            />
+            <Select
+              size="xs"
+              label={t('logs.filters.role')}
+              placeholder={t('common.all')}
+              clearable
+              data={LLM_ROLES.map((r) => ({ value: r, label: t(`roles.${r}`) }))}
+              value={draftFilters.role}
+              onChange={(v) => setDraftFilters((f) => ({ ...f, role: v }))}
+              data-testid="llm-logs-role-filter"
+            />
+            <TextInput
+              size="xs"
+              label={t('logs.filters.quantStrategy')}
+              placeholder={t('logs.filters.quantStrategyPlaceholder')}
+              value={draftFilters.quant_strategy}
+              onChange={(e) =>
+                setDraftFilters((f) => ({ ...f, quant_strategy: e.currentTarget.value }))
+              }
+              data-testid="llm-logs-strategy-filter"
+            />
+            <Select
+              size="xs"
+              label={t('logs.filters.humanDecision')}
+              placeholder={t('common.all')}
+              clearable
+              data={HUMAN_DECISIONS.map((h) => ({
+                value: h,
+                label: t(`logs.humanDecisions.${h}`),
+              }))}
+              value={draftFilters.human_decision}
+              onChange={(v) => setDraftFilters((f) => ({ ...f, human_decision: v }))}
+              data-testid="llm-logs-human-decision-filter"
             />
             <Select
               size="xs"
@@ -661,12 +757,14 @@ export function LlmLogsPage() {
           </Text>
         ) : (
           <Stack gap="sm" miw={0}>
-            <Table.ScrollContainer minWidth={680}>
+            <Table.ScrollContainer minWidth={820}>
               <Table striped highlightOnHover verticalSpacing="xs">
                 <Table.Thead>
                   <Table.Tr>
                     <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.time')}</Table.Th>
                     <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.pair')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.role')}</Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.runId')}</Table.Th>
                     <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.action')}</Table.Th>
                     <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.confidence')}</Table.Th>
                     <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('logs.table.latency')}</Table.Th>
@@ -677,6 +775,7 @@ export function LlmLogsPage() {
                   {items.map((row) => {
                     const impactBg = getImpactBg(row.trace_id, colorScheme);
                     const hasError = row.error_class !== 'NONE';
+                    const isCritic = row.role === 'critic';
                     return (
                       <Table.Tr
                         key={row.trace_id}
@@ -684,6 +783,7 @@ export function LlmLogsPage() {
                         style={{ cursor: 'pointer' }}
                         onClick={() => {
                           setSelectedItem(row);
+                          setSelectedTraceId(row.trace_id);
                           setDrawerOpened(true);
                         }}
                         data-testid={`llm-log-row-${row.trace_id}`}
@@ -710,12 +810,40 @@ export function LlmLogsPage() {
                         <Table.Td>
                           <Badge
                             size="xs"
-                            color={actionBadgeColor(row.action)}
-                            variant="filled"
+                            variant="light"
+                            color={isCritic ? 'violet' : 'blue'}
                             style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
                           >
-                            {row.action.toUpperCase()}
+                            {t(`roles.${row.role || 'reviewer'}`, {
+                              defaultValue: row.role || 'reviewer',
+                            })}
                           </Badge>
+                        </Table.Td>
+                        <Table.Td>
+                          <Text size="xs" ff="monospace" c="dimmed">
+                            {row.run_id ? shortHash(row.run_id, 8) : '—'}
+                          </Text>
+                        </Table.Td>
+                        <Table.Td>
+                          {isCritic && row.veto !== null ? (
+                            <Badge
+                              size="xs"
+                              color={row.veto ? 'red' : 'teal'}
+                              variant="filled"
+                              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                            >
+                              {row.veto ? t('logs.vetoYes') : t('logs.vetoNo')}
+                            </Badge>
+                          ) : (
+                            <Badge
+                              size="xs"
+                              color={actionBadgeColor(row.action)}
+                              variant="filled"
+                              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                            >
+                              {row.action.toUpperCase()}
+                            </Badge>
+                          )}
                         </Table.Td>
                         <Table.Td>
                           <Group gap={6} wrap="nowrap" w={92}>
@@ -756,6 +884,26 @@ export function LlmLogsPage() {
                                 {row.gate_outcome}
                               </Badge>
                             )}
+                            {row.execution_status === 'cancelled_early' ? (
+                              <Badge
+                                size="xs"
+                                variant="outline"
+                                color="orange"
+                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                              >
+                                {t('logs.executionStatuses.cancelled_early')}
+                              </Badge>
+                            ) : null}
+                            {row.is_truncated ? (
+                              <Badge
+                                size="xs"
+                                variant="outline"
+                                color="yellow"
+                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                              >
+                                {t('logs.table.truncated')}
+                              </Badge>
+                            ) : null}
                             {row.linked_trade_id !== null ? (
                               <Badge
                                 size="xs"
@@ -811,9 +959,9 @@ export function LlmLogsPage() {
 
       <DecisionCardDrawer
         opened={drawerOpened}
-        onClose={() => setDrawerOpened(false)}
+        onClose={handleCloseDrawer}
         botId={activeBotId}
-        traceId={selectedItem?.trace_id ?? null}
+        traceId={selectedTraceId}
         initialItem={selectedItem}
       />
     </Stack>

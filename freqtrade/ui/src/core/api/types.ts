@@ -803,6 +803,269 @@ export type ResponseFormatMode = 'json_schema' | 'json_object' | 'none';
 export type RoleSlot = 'fast' | 'reasoning' | 'eval';
 export type CircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
 
+export type LLMRole = 'reviewer' | 'critic';
+export type AgentMode = 'single' | 'multi';
+export type HeterogeneityStatus =
+  | 'heterogeneous'
+  | 'same_model_diff_prompt'
+  | 'single'
+  | 'blocked';
+export type TriggerSource =
+  | 'llm_council'
+  | 'llm_single'
+  | 'strategy_ta'
+  | 'exchange_stoploss'
+  | 'human_force'
+  | 'human_approval';
+export type AttributionEventType =
+  | 'entry'
+  | 'pos_adjust'
+  | 'partial_exit'
+  | 'exit'
+  | 'stoploss'
+  | 'force_exit';
+export type HumanDecision =
+  | 'none'
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'expired'
+  | 'voided_by_halt';
+export type ExecutionStatus = 'completed' | 'cancelled_early';
+export type ForwardStatus = 'pending' | 'materialized' | 'unavailable';
+export type CertificateSourceEnv = 'live' | 'dry_run' | 'cold_start_override' | 'legacy_migrated';
+export type CertificateStatus =
+  | 'passed'
+  | 'failed'
+  | 'missing'
+  | 'legacy_migrated'
+  | 'cold_start_override';
+export type SnapshotSource = 'live' | 'dry_run';
+export type ColdStartAction = 'import_dryrun' | 'override';
+export type PreflightInvariantKey = 'reviewer' | 'critic' | 'distinct' | 'risk';
+export type PreflightInvariantStatus = 'ok' | 'warn' | 'error' | 'na';
+
+export interface CriticDecisionPayload {
+  veto: boolean;
+  confidence: number;
+  risk_multiplier: number;
+  reason_code: string;
+  thesis_falsifiers: string[];
+}
+
+export interface CouncilDecision {
+  run_id: string;
+  agent_mode: AgentMode;
+  binding_epoch: number;
+  machine_verdict: 'hold' | 'long' | 'short' | 'exit' | string;
+  final_confidence: number;
+  final_risk_scale: number;
+  reason_code: string;
+  reviewer_trace_id: string | null;
+  critic_trace_id: string | null;
+  ref_price: number | null;
+}
+
+export interface GateCheckOut {
+  code: string;
+  actual: unknown;
+  threshold: unknown;
+  verdict: 'PASS' | 'FAIL';
+}
+
+export interface StructuredApiErrorPayload {
+  code?: string;
+  message?: string;
+  gates?: GateCheckOut[];
+  [key: string]: unknown;
+}
+
+export interface PreflightInvariantOut {
+  key: PreflightInvariantKey;
+  status: PreflightInvariantStatus;
+  code: string;
+  detail: string;
+  link_path: string;
+}
+
+export interface PromptTemplateOut {
+  template_id: string;
+  role: LLMRole;
+  profile: string;
+  version: string;
+  system_template: string;
+  user_template: string;
+  required_vars: string[];
+  temperature: number;
+  max_tokens: number;
+  allow_thinking: boolean;
+  output_schema_version: string;
+  prompt_hash: string;
+}
+
+export interface RuntimeConfigUpdate {
+  agent_mode: AgentMode;
+}
+
+export interface ColdStartStatusOut {
+  live_scored_samples: number;
+  path_a_dryrun_available: boolean;
+  path_a_dryrun_samples: number;
+  path_a_has_matching_cert: boolean;
+  path_b_eligible: boolean;
+  path_b_used: boolean;
+}
+
+export interface EvalCertificateOut {
+  cert_id: number;
+  activation_key: string;
+  quant_strategy: string;
+  timeframe: string;
+  role: LLMRole;
+  prompt_version_id: string;
+  prompt_hash: string;
+  resolved_model_id: string;
+  provider_endpoint_scope: string;
+  source_env: CertificateSourceEnv | string;
+  eval_run_id: string | null;
+  passed: boolean;
+  audit_reason: string;
+  metrics: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface StrategyBindingOut {
+  quant_strategy: string;
+  role: LLMRole;
+  prompt_version_id: string;
+  provider_id: string;
+  enabled: boolean;
+  updated_at: string;
+  activation_key: string;
+  certificate_status: CertificateStatus | string;
+  latest_certificate: EvalCertificateOut | null;
+  cold_start_status: ColdStartStatusOut | null;
+}
+
+export interface StrategyBindingListOut {
+  quant_strategy: string | null;
+  agent_mode: AgentMode;
+  binding_epoch: number;
+  heterogeneity_status: HeterogeneityStatus;
+  bindings: StrategyBindingOut[];
+  cold_start_status?: ColdStartStatusOut | null;
+}
+
+export interface StrategyBindingUpdate {
+  prompt_version_id: string;
+  provider_id: string;
+  enabled?: boolean;
+  cold_start_action?: ColdStartAction | null;
+  audit_reason?: string;
+}
+
+export interface HaltStateOut {
+  is_halted: boolean;
+  halt_code: string;
+  actual_value: number | null;
+  threshold_value: number | null;
+  trigger_detail: Record<string, unknown>;
+  halted_at: string | null;
+  active_epoch_id: number | null;
+  current_baseline_capital: number | null;
+  snapshot_is_degraded: boolean;
+}
+
+export interface RiskEpochOut {
+  epoch_id: number;
+  baseline_total_pnl_abs: number;
+  peak_pnl_abs: number;
+  baseline_capital: number;
+  created_at: string;
+  boundary_closed_trade_ids?: number[];
+  audit_reason: string;
+}
+
+export interface HaltResumeRequest {
+  audit_reason: string;
+  confirmed_capital: number;
+}
+
+export interface HaltResumeResponse {
+  risk_epoch?: RiskEpochOut;
+  epoch_id?: number;
+  halt_state?: HaltStateOut;
+  status?: LLMStatusOut;
+}
+
+export interface OrderAttributionOut {
+  id: number;
+  trade_id: number;
+  order_id: string;
+  event_type: AttributionEventType | string;
+  trigger_source: TriggerSource | string;
+  run_id: string | null;
+  trace_id: string | null;
+  quant_enter_tag: string;
+  exit_reason: string;
+  ts_utc: string;
+}
+
+export interface DecisionRunVoteSummary {
+  run_id: string;
+  ts_utc: string;
+  quant_strategy: string;
+  pair: string;
+  timeframe: string;
+  agent_mode: AgentMode | string;
+  binding_epoch: number;
+  candidate_side: string;
+  ref_price: number | null;
+  machine_verdict: string;
+  final_confidence: number;
+  final_risk_scale: number;
+  reason_code: string;
+  reviewer_trace_id: string | null;
+  critic_trace_id: string | null;
+  human_decision: HumanDecision | string;
+}
+
+export interface TradeAttributionOut {
+  trade_id: number;
+  events: OrderAttributionOut[];
+  runs: DecisionRunVoteSummary[];
+}
+
+export interface MachineLedgerRow {
+  group_key: string;
+  quant_strategy: string;
+  role: LLMRole | string;
+  prompt_version_id: string;
+  provider_model_snapshot: string;
+  n_signals: number;
+  action_rate: number | null;
+  veto_rate: number | null;
+  avg_fwd_ret_4_bps: number | null;
+  filter_alpha_bps: number | null;
+  missing_fwd_n: number;
+  coverage_pct: number | null;
+}
+
+export interface LiveLedgerRow {
+  group_key: string;
+  quant_strategy: string;
+  prompt_version_id: string;
+  n_trades: number;
+  win_rate: number | null;
+  profit_factor: number | null;
+  realized_pnl_abs: number;
+  avg_mfe_pct: number | null;
+  avg_mae_pct: number | null;
+  human_approved_n: number;
+  human_rejected_n: number;
+  human_expired_n: number;
+}
+
 export interface ProviderOut {
   id: string;
   name: string;
@@ -819,6 +1082,11 @@ export interface ProviderOut {
   rpm_limit: number;
   daily_token_limit: number;
   is_active: boolean;
+  bound_roles: string[];
+  circuit_state: CircuitState | string;
+  today_requests: number;
+  today_tokens: number;
+  daily_token_ratio: number;
   created_at: string;
   updated_at: string;
 }
@@ -854,6 +1122,9 @@ export interface PromptVersionOut {
   id: string;
   profile: string;
   version: string;
+  role: LLMRole;
+  hash_version: number;
+  source_template_id: string;
   prompt_hash: string;
   system_template: string;
   user_template: string;
@@ -869,6 +1140,8 @@ export interface PromptVersionOut {
 export interface PromptCreatePayload {
   profile: string;
   version?: string | null;
+  role?: LLMRole;
+  source_template_id?: string;
   system_template: string;
   user_template: string;
   required_vars?: string[];
@@ -888,6 +1161,7 @@ export interface PromptDiffOut {
 export interface PromptPreviewRequest {
   system_template: string;
   user_template: string;
+  role?: LLMRole;
   required_vars?: string[] | null;
   source_trace_id?: string | null;
   sample_vars?: Record<string, unknown> | null;
@@ -940,6 +1214,13 @@ export interface LLMStatusOut {
   consecutive_failures: number;
   active_provider: ProviderOut | null;
   active_prompt: ActivePromptRef | null;
+  active_strategy: string | null;
+  epoch_initialized: boolean;
+  agent_mode: AgentMode;
+  binding_epoch: number;
+  heterogeneity_status: HeterogeneityStatus;
+  preflight_invariants: PreflightInvariantOut[];
+  halt_state: HaltStateOut;
   latency_p50_ms: number | null;
   latency_p95_ms: number | null;
   total_requests_1h: number;
@@ -968,6 +1249,14 @@ export interface AuditLogItemOut {
   was_entry_candidate: boolean;
   gate_outcome: string;
   linked_trade_id: number | null;
+  run_id: string | null;
+  role: LLMRole | string;
+  execution_status: ExecutionStatus | string;
+  veto: boolean | null;
+  risk_multiplier: number | null;
+  is_truncated: boolean;
+  quant_strategy: string | null;
+  human_decision: HumanDecision | string | null;
 }
 
 export interface AuditLogListOut {
@@ -998,6 +1287,10 @@ export interface AuditLogQuery {
   action?: string;
   gate_outcome?: string;
   trade_id?: number;
+  run_id?: string;
+  role?: LLMRole | string;
+  quant_strategy?: string;
+  human_decision?: HumanDecision | string;
   since?: string;
   until?: string;
   limit?: number;
@@ -1038,6 +1331,8 @@ export interface LiveAttributionGroup {
 export interface LiveAttributionOut {
   summary: LiveAttributionSummary;
   by_group: LiveAttributionGroup[];
+  machine_ledger: MachineLedgerRow[];
+  live_ledger: LiveLedgerRow[];
 }
 
 export interface EvalRunCreatePayload {
@@ -1046,6 +1341,10 @@ export interface EvalRunCreatePayload {
   arm_a_prompt_id: string;
   arm_b_provider_id?: string | null;
   arm_b_prompt_id?: string | null;
+  quant_strategy?: string | null;
+  timeframe?: string | null;
+  role?: LLMRole | null;
+  snapshot_source?: SnapshotSource;
   pair?: string | null;
   since?: string | null;
   until?: string | null;
@@ -1063,11 +1362,17 @@ export interface EvalRunOut {
   arm_a_prompt_id: string;
   arm_b_provider_id: string | null;
   arm_b_prompt_id: string | null;
+  quant_strategy: string;
+  timeframe: string;
+  role: LLMRole | string;
+  snapshot_source: SnapshotSource | string;
+  activation_key: string;
   total_samples: number;
   completed_samples: number;
   summary_metrics: Record<string, unknown>;
   passed_gates: boolean | null;
   gate_reasons: string[];
+  gate_details: GateCheckOut[];
   error_msg: string;
   started_at: string;
   finished_at: string | null;
@@ -1092,6 +1397,11 @@ export interface EvalSampleOut {
   hit_4: boolean | null;
   hit_12: boolean | null;
   sim_pnl_bps: number | null;
+  role?: LLMRole | string;
+  candidate_side?: string;
+  veto?: boolean | null;
+  risk_multiplier?: number | null;
+  net_ret_4_bps?: number | null;
 }
 
 export interface EvalSampleListOut {

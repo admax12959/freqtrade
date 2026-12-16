@@ -11,6 +11,7 @@ import {
   CopyButton,
   Drawer,
   Group,
+  List,
   Progress,
   ScrollArea,
   SimpleGrid,
@@ -30,7 +31,12 @@ import { useNavigate } from 'react-router-dom';
 import { llmApi } from '@/core/api/llmApi';
 import type { AuditLogDetailOut, AuditLogItemOut } from '@/core/api/types';
 import { resourceCoordinator } from '@/core/state/epochResource';
-import { formatNullableMs, formatNullableNumber, formatNullablePercent, safeRatio } from '@/core/state/selectors';
+import {
+  formatNullableMs,
+  formatNullableNumber,
+  formatNullablePercent,
+  safeRatio,
+} from '@/core/state/selectors';
 import { useDelayedBusy } from '@/core/timing/useDelayedBusy';
 import {
   actionBadgeColor,
@@ -48,6 +54,11 @@ export interface DecisionCardDrawerProps {
   botId: string | null;
   traceId: string | null;
   initialItem?: AuditLogItemOut | null;
+}
+
+interface CouncilPairState {
+  reviewer: AuditLogItemOut | AuditLogDetailOut | null;
+  critic: AuditLogItemOut | AuditLogDetailOut | null;
 }
 
 function CopyableCodeBlock({
@@ -95,6 +106,15 @@ function CopyableCodeBlock({
   );
 }
 
+function getParsedDecision(
+  row: AuditLogItemOut | AuditLogDetailOut | null,
+): Record<string, unknown> | null {
+  if (!row || !('parsed_decision' in row)) {
+    return null;
+  }
+  return row.parsed_decision ?? null;
+}
+
 export function DecisionCardDrawer({
   opened,
   onClose,
@@ -106,6 +126,10 @@ export function DecisionCardDrawer({
   const navigate = useNavigate();
 
   const [detail, setDetail] = useState<AuditLogDetailOut | null>(null);
+  const [councilPair, setCouncilPair] = useState<CouncilPairState>({
+    reviewer: null,
+    critic: null,
+  });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const showSkeleton = useDelayedBusy(loading);
@@ -113,6 +137,7 @@ export function DecisionCardDrawer({
   useEffect(() => {
     if (!opened || !botId || !traceId) {
       setDetail(null);
+      setCouncilPair({ reviewer: null, critic: null });
       setError(null);
       setLoading(false);
       return;
@@ -123,6 +148,7 @@ export function DecisionCardDrawer({
     setLoading(true);
     setError(null);
     setDetail(null);
+    setCouncilPair({ reviewer: null, critic: null });
 
     void resourceCoordinator
       .run(
@@ -154,6 +180,59 @@ export function DecisionCardDrawer({
   }, [opened, botId, traceId, t]);
 
   const summary: AuditLogItemOut | null = detail ?? initialItem;
+  const activeRunId = summary?.run_id ?? null;
+
+  // Fetch council siblings when run_id is present so Reviewer & Critic vote cards render side-by-side
+  useEffect(() => {
+    if (!opened || !botId || !activeRunId) {
+      setCouncilPair({ reviewer: null, critic: null });
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+
+    void llmApi
+      .listLogs(botId, { run_id: activeRunId, limit: 10, offset: 0 }, { signal: controller.signal })
+      .then(async (resp) => {
+        if (!active) {
+          return;
+        }
+        const reviewerRow = resp.items.find((item) => item.role === 'reviewer') ?? null;
+        const criticRow = resp.items.find((item) => item.role === 'critic') ?? null;
+        if (!reviewerRow || !criticRow) {
+          setCouncilPair({ reviewer: null, critic: null });
+          return;
+        }
+
+        const [reviewerDetail, criticDetail] = await Promise.all([
+          detail && detail.trace_id === reviewerRow.trace_id
+            ? Promise.resolve(detail)
+            : llmApi
+                .getLogDetail(botId, reviewerRow.trace_id, { signal: controller.signal })
+                .catch(() => reviewerRow),
+          detail && detail.trace_id === criticRow.trace_id
+            ? Promise.resolve(detail)
+            : llmApi
+                .getLogDetail(botId, criticRow.trace_id, { signal: controller.signal })
+                .catch(() => criticRow),
+        ]);
+
+        if (active) {
+          setCouncilPair({ reviewer: reviewerDetail, critic: criticDetail });
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setCouncilPair({ reviewer: null, critic: null });
+        }
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [opened, botId, activeRunId, detail]);
 
   const confidencePct = summary ? Math.max(0, Math.min(100, summary.confidence * 100)) : 0;
   const riskScalePct = summary ? Math.max(0, Math.min(100, summary.risk_scale * 100)) : 0;
@@ -169,6 +248,18 @@ export function DecisionCardDrawer({
   const queuePct = detail ? (safeRatio(detail.queue_wait_ms, totalStageMs) ?? 0) * 100 : 0;
   const httpPct = detail ? (safeRatio(detail.http_ms, totalStageMs) ?? 0) * 100 : 0;
   const parsePct = detail ? (safeRatio(detail.parse_ms, totalStageMs) ?? 0) * 100 : 0;
+
+  const hasCouncilPair = Boolean(councilPair.reviewer && councilPair.critic);
+  const reviewerParsed = getParsedDecision(councilPair.reviewer);
+  const criticParsed = getParsedDecision(councilPair.critic);
+  const reviewerReason =
+    reviewerParsed && typeof reviewerParsed.reason === 'string' ? reviewerParsed.reason : null;
+  const criticReasonCode =
+    criticParsed && typeof criticParsed.reason_code === 'string' ? criticParsed.reason_code : null;
+  const criticFalsifiers =
+    criticParsed && Array.isArray(criticParsed.thesis_falsifiers)
+      ? criticParsed.thesis_falsifiers.filter((f): f is string => typeof f === 'string')
+      : [];
 
   return (
     <Drawer
@@ -189,6 +280,16 @@ export function DecisionCardDrawer({
               style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
             >
               {t(`actions.${summary.action}`, { defaultValue: summary.action.toUpperCase() })}
+            </Badge>
+          ) : null}
+          {summary?.role ? (
+            <Badge
+              color={summary.role === 'critic' ? 'violet' : 'blue'}
+              variant="light"
+              size="sm"
+              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+            >
+              {t(`roles.${summary.role}`, { defaultValue: summary.role })}
             </Badge>
           ) : null}
         </Group>
@@ -232,6 +333,30 @@ export function DecisionCardDrawer({
                   >
                     {summary.error_class}
                   </Badge>
+                  {summary.execution_status ? (
+                    <Badge
+                      color={summary.execution_status === 'cancelled_early' ? 'orange' : 'teal'}
+                      variant="outline"
+                      size="sm"
+                      style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                      data-testid="decision-execution-status"
+                    >
+                      {t(`logs.executionStatuses.${summary.execution_status}`, {
+                        defaultValue: summary.execution_status,
+                      })}
+                    </Badge>
+                  ) : null}
+                  {summary.is_truncated ? (
+                    <Badge
+                      color="yellow"
+                      variant="filled"
+                      size="sm"
+                      style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                      data-testid="decision-truncated-badge"
+                    >
+                      {t('drawer.truncatedBadge')}
+                    </Badge>
+                  ) : null}
                 </Group>
                 <Text size="xs" c="dimmed" ff="monospace">
                   {formatUtcTimestamp(summary.ts_utc)}
@@ -254,6 +379,14 @@ export function DecisionCardDrawer({
                     )}
                   </CopyButton>
                 </Group>
+                {summary.run_id ? (
+                  <Group gap={6} wrap="nowrap">
+                    <Text size="xs" c="dimmed">
+                      {t('drawer.runId')}:
+                    </Text>
+                    <Code data-testid="decision-run-id">{shortHash(summary.run_id, 12)}</Code>
+                  </Group>
+                ) : null}
                 <Group gap={6} wrap="nowrap">
                   <Text size="xs" c="dimmed">
                     {t('drawer.promptHash')}:
@@ -269,6 +402,45 @@ export function DecisionCardDrawer({
                     )}
                   </CopyButton>
                 </Group>
+              </Group>
+
+              <Group gap="md" wrap="wrap">
+                {summary.quant_strategy ? (
+                  <Group gap={6} wrap="nowrap">
+                    <Text size="xs" c="dimmed">
+                      {t('drawer.quantStrategy')}:
+                    </Text>
+                    <Text size="xs" fw={600} ff="monospace" data-testid="decision-strategy">
+                      {summary.quant_strategy}
+                    </Text>
+                  </Group>
+                ) : null}
+                {summary.human_decision ? (
+                  <Group gap={6} wrap="nowrap">
+                    <Text size="xs" c="dimmed">
+                      {t('drawer.humanDecision')}:
+                    </Text>
+                    <Badge
+                      size="xs"
+                      variant="light"
+                      color={
+                        summary.human_decision === 'approved'
+                          ? 'green'
+                          : summary.human_decision === 'rejected' ||
+                              summary.human_decision === 'voided_by_halt'
+                            ? 'red'
+                            : summary.human_decision === 'pending'
+                              ? 'yellow'
+                              : 'gray'
+                      }
+                      data-testid="decision-human-decision"
+                    >
+                      {t(`logs.humanDecisions.${summary.human_decision}`, {
+                        defaultValue: summary.human_decision,
+                      })}
+                    </Badge>
+                  </Group>
+                ) : null}
               </Group>
 
               <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
@@ -357,6 +529,118 @@ export function DecisionCardDrawer({
           <Stack gap="sm">
             <Skeleton height={120} radius="md" />
             <Skeleton height={160} radius="md" />
+          </Stack>
+        ) : null}
+
+        {/* Side-by-Side Council Votes (when run_id has both Reviewer and Critic) */}
+        {hasCouncilPair && councilPair.reviewer && councilPair.critic ? (
+          <Stack gap="xs" miw={0} data-testid="council-votes-comparison">
+            <Text size="xs" fw={700} c="dimmed">
+              {t('logs.councilComparisonTitle')}
+            </Text>
+            <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
+              {/* Reviewer Vote Card */}
+              <Card withBorder radius="sm" p="sm" data-testid="council-reviewer-card">
+                <Stack gap="xs">
+                  <Group justify="space-between" wrap="nowrap">
+                    <Badge size="xs" variant="light" color="blue">
+                      {t('logs.reviewerCardTitle')}
+                    </Badge>
+                    <Badge
+                      size="xs"
+                      variant="filled"
+                      color={actionBadgeColor(councilPair.reviewer.action)}
+                    >
+                      {councilPair.reviewer.action.toUpperCase()}
+                    </Badge>
+                  </Group>
+                  <Group justify="space-between">
+                    <Text size="xs" c="dimmed">
+                      {t('drawer.confidence')}
+                    </Text>
+                    <Text size="xs" fw={600} ff="monospace">
+                      {formatNullablePercent(councilPair.reviewer.confidence, {
+                        isRatio: true,
+                        decimals: 1,
+                      })}
+                    </Text>
+                  </Group>
+                  <Group justify="space-between">
+                    <Text size="xs" c="dimmed">
+                      {t('drawer.riskScale')}
+                    </Text>
+                    <Text size="xs" fw={600} ff="monospace">
+                      {formatNullablePercent(councilPair.reviewer.risk_scale, {
+                        isRatio: true,
+                        decimals: 1,
+                      })}
+                    </Text>
+                  </Group>
+                  {reviewerReason ? (
+                    <Text size="xs" c="dimmed">
+                      {reviewerReason}
+                    </Text>
+                  ) : null}
+                </Stack>
+              </Card>
+
+              {/* Critic Vote Card */}
+              <Card withBorder radius="sm" p="sm" data-testid="council-critic-card">
+                <Stack gap="xs">
+                  <Group justify="space-between" wrap="nowrap">
+                    <Badge size="xs" variant="light" color="violet">
+                      {t('logs.criticCardTitle')}
+                    </Badge>
+                    <Badge
+                      size="xs"
+                      variant="filled"
+                      color={councilPair.critic.veto ? 'red' : 'teal'}
+                    >
+                      {councilPair.critic.veto ? t('logs.vetoYes') : t('logs.vetoNo')}
+                    </Badge>
+                  </Group>
+                  <Group justify="space-between">
+                    <Text size="xs" c="dimmed">
+                      {t('drawer.confidence')}
+                    </Text>
+                    <Text size="xs" fw={600} ff="monospace">
+                      {formatNullablePercent(councilPair.critic.confidence, {
+                        isRatio: true,
+                        decimals: 1,
+                      })}
+                    </Text>
+                  </Group>
+                  <Group justify="space-between">
+                    <Text size="xs" c="dimmed">
+                      {t('logs.table.riskMultiplier')}
+                    </Text>
+                    <Text size="xs" fw={600} ff="monospace">
+                      {formatNullableNumber(councilPair.critic.risk_multiplier, 2)}x
+                    </Text>
+                  </Group>
+                  {criticReasonCode ? (
+                    <Group justify="space-between" wrap="nowrap">
+                      <Text size="xs" c="dimmed">
+                        {t('logs.reasonCodeLabel')}
+                      </Text>
+                      <Code>{criticReasonCode}</Code>
+                    </Group>
+                  ) : null}
+                  {criticFalsifiers.length > 0 ? (
+                    <Stack gap={2}>
+                      <Text size="xs" fw={600} c="dimmed">
+                        {t('logs.thesisFalsifiersLabel')}
+                      </Text>
+                      <List size="xs" spacing={2}>
+                        {criticFalsifiers.map((f, idx) => (
+                          <List.Item key={idx}>{f}</List.Item>
+                        ))}
+                      </List>
+                    </Stack>
+                  ) : null}
+                </Stack>
+              </Card>
+            </SimpleGrid>
           </Stack>
         ) : null}
 

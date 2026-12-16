@@ -5,7 +5,6 @@ import {
   Badge,
   Button,
   Card,
-  Code,
   CopyButton,
   Divider,
   Drawer,
@@ -15,6 +14,7 @@ import {
   NumberInput,
   Pagination,
   Progress,
+  SegmentedControl,
   Select,
   SimpleGrid,
   Skeleton,
@@ -31,6 +31,7 @@ import {
   IconAlertTriangle,
   IconCheck,
   IconCopy,
+  IconExternalLink,
   IconEye,
   IconFilter,
   IconInfoCircle,
@@ -38,12 +39,13 @@ import {
   IconPlayerStop,
   IconRefresh,
   IconRotateClockwise,
-  IconTrophy,
 } from '@tabler/icons-react';
 import type * as echarts from 'echarts';
 import { useTranslation } from 'react-i18next';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { EChartBox } from '@/components/charts/EChartBox';
 import { DecisionCardDrawer } from '@/components/llm/DecisionCardDrawer';
+import { LlmPreflightHeader } from '@/components/llm/LlmPreflightHeader';
 import {
   actionBadgeColor,
   errorBadgeColor,
@@ -55,14 +57,16 @@ import {
   type EvalArmSummary,
 } from '@/components/llm/formatters';
 import { llmApi } from '@/core/api/llmApi';
-import { runOptimisticEntityMutation } from '@/core/api/optimistic';
 import type {
   EvalRunCreatePayload,
   EvalRunOut,
   EvalSampleOut,
+  GateCheckOut,
   LiveAttributionOut,
+  LLMRole,
   PromptVersionOut,
   ProviderOut,
+  SnapshotSource,
 } from '@/core/api/types';
 import { resourceCoordinator } from '@/core/state/epochResource';
 import {
@@ -91,6 +95,10 @@ const EMPTY_LIVE_FILTERS: LiveFilters = {
 
 interface EvalLaunchFormValues {
   name: string;
+  quant_strategy: string;
+  timeframe: string;
+  role: LLMRole;
+  snapshot_source: SnapshotSource;
   arm_a_provider_id: string;
   arm_a_prompt_id: string;
   arm_b_provider_id: string;
@@ -106,49 +114,128 @@ interface EvalLaunchFormValues {
 
 const EMPTY_PROVIDERS: ProviderOut[] = [];
 const EMPTY_PROMPTS: PromptVersionOut[] = [];
+const ROLES: readonly LLMRole[] = ['reviewer', 'critic'];
 
 function resolveRunGateDisplay(
   run: EvalRunOut,
   t: (key: string) => string,
-): { color: string; label: string; canPromote: boolean } {
+): { color: string; label: string; passed: boolean } {
   if (run.status === 'running' || run.status === 'pending') {
-    return { color: 'gray', label: t('eval.replaySection.gatePending'), canPromote: false };
+    return { color: 'gray', label: t('eval.replaySection.gatePending'), passed: false };
   }
   if (run.total_samples <= 0 || run.completed_samples <= 0) {
     return {
       color: 'orange',
       label: t('eval.replaySection.gateInsufficient'),
-      canPromote: false,
+      passed: false,
     };
   }
   if (run.passed_gates === true) {
-    return { color: 'teal', label: t('eval.replaySection.gatePassed'), canPromote: true };
+    return { color: 'teal', label: t('eval.replaySection.gatePassed'), passed: true };
   }
-  return { color: 'red', label: t('eval.replaySection.gateFailed'), canPromote: false };
+  return { color: 'red', label: t('eval.replaySection.gateFailed'), passed: false };
 }
 
 function formatHitCell(val: boolean | null): string {
   if (val === null) {
     return '—';
   }
-  return val ? '✓' : '✗';
+  return val ? 'Y' : 'N';
+}
+
+function formatGateValue(value: unknown): string {
+  if (value === null || value === undefined) {
+    return '—';
+  }
+  if (typeof value === 'number') {
+    return Number.isInteger(value) ? String(value) : value.toFixed(4);
+  }
+  return String(value);
+}
+
+function GateDetailsTable({
+  gates,
+  t,
+}: {
+  gates: GateCheckOut[];
+  t: (key: string) => string;
+}) {
+  return (
+    <Stack gap={6} miw={0} data-testid="eval-gate-details-table">
+      <Text size="xs" fw={700} c="dimmed">
+        {t('eval.twoLedger.gateTableTitle')}
+      </Text>
+      <Table.ScrollContainer minWidth={420}>
+        <Table striped verticalSpacing="xs">
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.gateColCode')}</Table.Th>
+              <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.gateColActual')}</Table.Th>
+              <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.gateColThreshold')}</Table.Th>
+              <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.gateColVerdict')}</Table.Th>
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            {gates.map((g, idx) => {
+              const isPass = g.verdict === 'PASS';
+              return (
+                <Table.Tr key={`${g.code}-${idx}`}>
+                  <Table.Td ff="monospace">
+                    <Text size="xs" fw={600} ff="monospace">
+                      {g.code}
+                    </Text>
+                  </Table.Td>
+                  <Table.Td ff="monospace">
+                    <Text size="xs" ff="monospace">
+                      {formatGateValue(g.actual)}
+                    </Text>
+                  </Table.Td>
+                  <Table.Td ff="monospace">
+                    <Text size="xs" ff="monospace">
+                      {formatGateValue(g.threshold)}
+                    </Text>
+                  </Table.Td>
+                  <Table.Td>
+                    <Badge
+                      size="xs"
+                      variant="filled"
+                      color={isPass ? 'green' : 'red'}
+                      style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                    >
+                      {isPass ? t('eval.twoLedger.gatePass') : t('eval.twoLedger.gateFail')}
+                    </Badge>
+                  </Table.Td>
+                </Table.Tr>
+              );
+            })}
+          </Table.Tbody>
+        </Table>
+      </Table.ScrollContainer>
+    </Stack>
+  );
 }
 
 export function LlmEvalPage() {
   const { t } = useTranslation('llm');
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+
   const activeBotId = useBotStore((s) => s.activeBotId);
-  const providers = useLlmStore(
-    (s) => (activeBotId ? s.byBot[activeBotId]?.providers : undefined) ?? EMPTY_PROVIDERS,
-  );
-  const prompts = useLlmStore(
-    (s) => (activeBotId ? s.byBot[activeBotId]?.prompts : undefined) ?? EMPTY_PROMPTS,
-  );
+  const runtime = useBotStore((s) => (activeBotId ? s.runtimeByBot[activeBotId] : undefined));
+  const botLlm = useLlmStore((s) => (activeBotId ? s.byBot[activeBotId] : undefined));
+  const providers = botLlm?.providers ?? EMPTY_PROVIDERS;
+  const prompts = botLlm?.prompts ?? EMPTY_PROMPTS;
+  const currentStrategy =
+    botLlm?.selectedStrategy ??
+    botLlm?.status?.active_strategy ??
+    runtime?.showConfig?.strategy ??
+    '';
+
   const fetchProviders = useLlmStore((s) => s.fetchProviders);
   const fetchPrompts = useLlmStore((s) => s.fetchPrompts);
   const fetchStatus = useLlmStore((s) => s.fetchStatus);
-  const setPromptActiveLocal = useLlmStore((s) => s.setPromptActiveLocal);
 
-  // Section 1: Live Attribution state
+  // Section 1: Live Attribution + Two-Ledger state
   const [liveDraftFilters, setLiveDraftFilters] = useState<LiveFilters>(EMPTY_LIVE_FILTERS);
   const [liveFilters, setLiveFilters] = useState<LiveFilters>(EMPTY_LIVE_FILTERS);
   const [liveData, setLiveData] = useState<LiveAttributionOut | null>(null);
@@ -180,6 +267,10 @@ export function LlmEvalPage() {
   const launchForm = useForm<EvalLaunchFormValues>({
     initialValues: {
       name: '',
+      quant_strategy: currentStrategy,
+      timeframe: '5m',
+      role: 'reviewer',
+      snapshot_source: 'live',
       arm_a_provider_id: '',
       arm_a_prompt_id: '',
       arm_b_provider_id: '',
@@ -200,7 +291,6 @@ export function LlmEvalPage() {
     },
   });
 
-  // Lookup maps for readable names
   const providerNameMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const p of providers) {
@@ -222,11 +312,15 @@ export function LlmEvalPage() {
       return;
     }
     try {
-      await Promise.all([fetchProviders(activeBotId), fetchPrompts(activeBotId)]);
+      await Promise.all([
+        fetchProviders(activeBotId),
+        fetchPrompts(activeBotId),
+        fetchStatus(activeBotId),
+      ]);
     } catch {
       // Errors handled individually by primary fetches
     }
-  }, [activeBotId, fetchProviders, fetchPrompts]);
+  }, [activeBotId, fetchPrompts, fetchProviders, fetchStatus]);
 
   const loadLiveAttribution = useCallback(async () => {
     if (!activeBotId) {
@@ -247,6 +341,7 @@ export function LlmEvalPage() {
               until: liveFilters.until.trim() || undefined,
               provider_id: liveFilters.provider_id || undefined,
               prompt_hash: liveFilters.prompt_hash.trim() || undefined,
+              quant_strategy: currentStrategy || undefined,
             },
             { signal },
           ),
@@ -262,7 +357,7 @@ export function LlmEvalPage() {
     } finally {
       setLiveLoading(false);
     }
-  }, [activeBotId, liveFilters, t]);
+  }, [activeBotId, currentStrategy, liveFilters, t]);
 
   const loadEvalRuns = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -319,6 +414,45 @@ export function LlmEvalPage() {
     };
   }, [activeBotId, loadEvalRuns]);
 
+  // Honor Path A deep-link query params (?snapshot_source=dry_run&role=...&strategy=...)
+  useEffect(() => {
+    const srcParam = searchParams.get('snapshot_source');
+    if (srcParam !== 'dry_run') {
+      return;
+    }
+    const roleParam: LLMRole = searchParams.get('role') === 'critic' ? 'critic' : 'reviewer';
+    const stratParam = searchParams.get('strategy') || currentStrategy;
+    const defaultProv = providers[0];
+    const defaultPrompt = prompts.find((p) => p.role === roleParam) ?? prompts[0];
+
+    launchForm.setValues({
+      name: `DryRun PathA ${roleParam} ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`,
+      quant_strategy: stratParam,
+      timeframe: '5m',
+      role: roleParam,
+      snapshot_source: 'dry_run',
+      arm_a_provider_id: defaultProv?.id ?? '',
+      arm_a_prompt_id: defaultPrompt?.id ?? '',
+      arm_b_provider_id: '',
+      arm_b_prompt_id: '',
+      pair: '',
+      since: '',
+      until: '',
+      limit: 50,
+      fee_stress_multiplier: 1.5,
+      min_samples: 20,
+      max_json_error_rate: 0.05,
+    });
+    setLaunchModalOpened(true);
+
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('snapshot_source');
+    nextParams.delete('role');
+    nextParams.delete('strategy');
+    setSearchParams(nextParams, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
+
   const hasActiveRun = useMemo(
     () => runs.some((r) => r.status === 'running' || r.status === 'pending'),
     [runs],
@@ -338,7 +472,6 @@ export function LlmEvalPage() {
     };
   }, [activeBotId, hasActiveRun, loadEvalRuns]);
 
-  // Keep selected run & drawer run synced with latest polled runs
   const selectedRun = useMemo(() => {
     if (selectedRunId) {
       const found = runs.find((r) => r.id === selectedRunId);
@@ -407,12 +540,16 @@ export function LlmEvalPage() {
   }, [activeBotId, samplesDrawerRun, samplesPage, t]);
 
   const openLaunchModal = () => {
-    const activeProv = providers.find((p) => p.is_active) ?? providers[0];
-    const activePrompt = prompts.find((p) => p.is_active) ?? prompts[0];
+    const defaultProv = providers[0];
+    const defaultPrompt = prompts[0];
     launchForm.setValues({
       name: `Eval ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`,
-      arm_a_provider_id: activeProv?.id ?? '',
-      arm_a_prompt_id: activePrompt?.id ?? '',
+      quant_strategy: currentStrategy,
+      timeframe: '5m',
+      role: defaultPrompt?.role ?? 'reviewer',
+      snapshot_source: 'live',
+      arm_a_provider_id: defaultProv?.id ?? '',
+      arm_a_prompt_id: defaultPrompt?.id ?? '',
       arm_b_provider_id: '',
       arm_b_prompt_id: '',
       pair: '',
@@ -434,6 +571,10 @@ export function LlmEvalPage() {
     try {
       const payload: EvalRunCreatePayload = {
         name: values.name.trim(),
+        quant_strategy: values.quant_strategy.trim() || null,
+        timeframe: values.timeframe.trim() || null,
+        role: values.role,
+        snapshot_source: values.snapshot_source,
         arm_a_provider_id: values.arm_a_provider_id,
         arm_a_prompt_id: values.arm_a_prompt_id,
         arm_b_provider_id: values.arm_b_provider_id || null,
@@ -483,40 +624,7 @@ export function LlmEvalPage() {
     }
   };
 
-  const handleActivateWinningPrompt = async (run: EvalRunOut) => {
-    if (!activeBotId) {
-      return;
-    }
-    const winningPromptId = run.arm_b_prompt_id ?? run.arm_a_prompt_id;
-    const winningLabel = promptLabelMap.get(winningPromptId) ?? shortHash(winningPromptId, 8);
-    const prevActiveId = prompts.find((p) => p.is_active)?.id ?? null;
-
-    await runOptimisticEntityMutation({
-      entityKey: `llm-prompt-activate:${activeBotId}`,
-      applyOptimistic: () => {
-        setPromptActiveLocal(activeBotId, winningPromptId, true);
-      },
-      rollbackEntity: () => {
-        if (prevActiveId) {
-          setPromptActiveLocal(activeBotId, prevActiveId, true);
-        } else {
-          setPromptActiveLocal(activeBotId, winningPromptId, false);
-        }
-      },
-      execute: () => llmApi.activatePrompt(activeBotId, winningPromptId),
-      onSuccess: () => {
-        notifications.show({
-          color: 'teal',
-          message: t('eval.replaySection.activateWinnerSuccess', { label: winningLabel }),
-        });
-        void fetchPrompts(activeBotId);
-        void fetchStatus(activeBotId);
-      },
-      errorTitle: t('eval.replaySection.activateWinnerRollback'),
-    });
-  };
-
-  // ECharts bar chart for by_group comparison (zero inline hex colors — uses ECharts built-in theme palette)
+  // ECharts bar chart for by_group comparison (zero inline hex colors)
   const groupChartOption = useMemo<echarts.EChartsOption>(() => {
     const groups = liveData?.by_group ?? [];
     const labels = groups.map(
@@ -559,7 +667,7 @@ export function LlmEvalPage() {
     () =>
       providers.map((p) => ({
         value: p.id,
-        label: `${p.name} (${p.model})${p.is_active ? ' ★' : ''}`,
+        label: `${p.name} (${p.model})`,
       })),
     [providers],
   );
@@ -568,7 +676,7 @@ export function LlmEvalPage() {
     () =>
       prompts.map((p) => ({
         value: p.id,
-        label: `${p.profile}@${p.version} (${shortHash(p.prompt_hash, 8)})${p.is_active ? ' ★' : ''}`,
+        label: `${p.profile}@${p.version} [${p.role}] (${shortHash(p.prompt_hash, 8)})`,
       })),
     [prompts],
   );
@@ -577,6 +685,16 @@ export function LlmEvalPage() {
     () => (selectedRun ? parseEvalSummary(selectedRun.summary_metrics) : null),
     [selectedRun],
   );
+
+  const machineRows = liveData?.machine_ledger ?? [];
+  const liveRows = liveData?.live_ledger ?? [];
+  const machineTotals = useMemo(() => {
+    const totalSignals = machineRows.reduce((acc, r) => acc + r.n_signals, 0);
+    const totalMissing = machineRows.reduce((acc, r) => acc + r.missing_fwd_n, 0);
+    const coverage =
+      totalSignals > 0 ? Math.max(0, Math.min(100, ((totalSignals - totalMissing) / totalSignals) * 100)) : null;
+    return { totalSignals, totalMissing, coverage };
+  }, [machineRows]);
 
   if (!activeBotId) {
     return (
@@ -647,9 +765,11 @@ export function LlmEvalPage() {
 
   return (
     <Stack gap="lg" miw={0} data-testid="llm-eval-page">
+      <LlmPreflightHeader />
+
       <Title order={3}>{t('eval.title')}</Title>
 
-      {/* ==================== SECTION 1: LIVE / DRY-RUN ATTRIBUTION ==================== */}
+      {/* ==================== SECTION 1: TWO-LEDGER ATTRIBUTION ==================== */}
       <Card withBorder radius="md" p="md" miw={0}>
         <Stack gap="md" miw={0}>
           <Group justify="space-between" align="center" wrap="wrap" gap="sm">
@@ -726,7 +846,7 @@ export function LlmEvalPage() {
             </Button>
           </Group>
 
-          {/* Prominent Counterfactual Methodology Alert */}
+          {/* Counterfactual Methodology Alert */}
           <Alert
             color="blue"
             variant="light"
@@ -827,165 +947,192 @@ export function LlmEvalPage() {
                   })}
                 </Text>
               </Card>
-
-              <Card withBorder radius="sm" p="sm" miw={0}>
-                <Text size="xs" c="dimmed" truncate="end">
-                  {t('eval.liveSection.kpi.filterAlpha1')}
-                </Text>
-                <Text size="lg" fw={700} ff="monospace">
-                  {formatNullablePercent(summary.filter_alpha_1, { isRatio: true })}
-                </Text>
-              </Card>
-
-              <Card withBorder radius="sm" p="sm" miw={0}>
-                <Text size="xs" c="dimmed" truncate="end">
-                  {t('eval.liveSection.kpi.filterAlpha4')}
-                </Text>
-                <Text size="lg" fw={700} ff="monospace">
-                  {formatNullablePercent(summary.filter_alpha_4, { isRatio: true })}
-                </Text>
-              </Card>
-
-              <Card withBorder radius="sm" p="sm" miw={0}>
-                <Text size="xs" c="dimmed" truncate="end">
-                  {t('eval.liveSection.kpi.filterAlpha12')}
-                </Text>
-                <Text size="lg" fw={700} ff="monospace">
-                  {formatNullablePercent(summary.filter_alpha_12, { isRatio: true })}
-                </Text>
-              </Card>
-
-              <Card withBorder radius="sm" p="sm" miw={0}>
-                <Text size="xs" c="dimmed" truncate="end">
-                  {t('eval.liveSection.kpi.dodgedLoss4')}
-                </Text>
-                <Text size="lg" fw={700} ff="monospace" data-testid="live-dodged-loss">
-                  {formatNullablePercent(summary.dodged_loss_rate_4, { isRatio: true })}
-                </Text>
-              </Card>
             </SimpleGrid>
           ) : null}
 
-          <Divider />
+          {/* Spatially Separated Machine Ledger */}
+          <Card withBorder radius="sm" p="sm" miw={0} data-testid="eval-machine-ledger">
+            <Stack gap="xs" miw={0}>
+              <Group justify="space-between" wrap="wrap" gap="xs">
+                <Title order={5}>{t('eval.twoLedger.machineLedgerTitle')}</Title>
+                {machineTotals.totalSignals > 0 ? (
+                  <Badge size="xs" variant="light" color="blue" ff="monospace">
+                    {t('eval.twoLedger.missingFwdDisclosure', {
+                      missing: machineTotals.totalMissing,
+                      coverage:
+                        machineTotals.coverage !== null ? machineTotals.coverage.toFixed(1) : '—',
+                    })}
+                  </Badge>
+                ) : null}
+              </Group>
 
-          {/* By-Group Table & Chart */}
-          <Stack gap="sm" miw={0}>
-            <Title order={5}>{t('eval.liveSection.groupTableTitle')}</Title>
-            {!liveData || liveData.by_group.length === 0 ? (
-              <Text size="sm" c="dimmed">
-                {t('eval.liveSection.emptyGroups')}
-              </Text>
-            ) : (
-              <>
-                <Table.ScrollContainer minWidth={640}>
+              {machineRows.length === 0 ? (
+                <Text size="xs" c="dimmed">
+                  {t('eval.twoLedger.emptyMachine')}
+                </Text>
+              ) : (
+                <Table.ScrollContainer minWidth={920}>
                   <Table striped highlightOnHover verticalSpacing="xs">
                     <Table.Thead>
                       <Table.Tr>
-                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
-                          {t('eval.liveSection.columns.promptHash')}
-                        </Table.Th>
-                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
-                          {t('eval.liveSection.columns.provider')}
-                        </Table.Th>
-                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
-                          {t('eval.liveSection.columns.trades')}
-                        </Table.Th>
-                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
-                          {t('eval.liveSection.columns.realizedPnl')}
-                        </Table.Th>
-                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
-                          {t('eval.liveSection.columns.winRate')}
-                        </Table.Th>
-                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
-                          {t('eval.liveSection.columns.filterAlpha4')}
-                        </Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.machineCols.strategy')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.machineCols.role')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.machineCols.prompt')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.machineCols.model')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.machineCols.signals')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.machineCols.actionRate')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.machineCols.vetoRate')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.machineCols.avgFwd4Bps')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.machineCols.filterAlphaBps')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.machineCols.missingFwd')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.machineCols.coveragePct')}</Table.Th>
                       </Table.Tr>
                     </Table.Thead>
                     <Table.Tbody>
-                      {liveData.by_group.map((g) => {
-                        const groupHasTrades = g.trades > 0;
-                        const provLabel = providerNameMap.get(g.provider_id) ?? g.provider_id;
-                        const extraMetricsTooltip = `${t('eval.liveSection.columns.avgMfe')}: ${formatNullablePercent(groupHasTrades ? g.avg_mfe_pct : null, { isRatio: false })} · ${t('eval.liveSection.columns.avgMae')}: ${formatNullablePercent(groupHasTrades ? g.avg_mae_pct : null, { isRatio: false })} · ${t('eval.liveSection.columns.dodgedLoss4')}: ${formatNullablePercent(g.dodged_loss_rate_4, { isRatio: true })}`;
-                        return (
-                          <Table.Tr key={`${g.prompt_hash}:${g.provider_id}`}>
-                            <Table.Td>
-                              <Group gap={4} wrap="nowrap">
-                                <Code>{shortHash(g.prompt_hash, 8)}</Code>
-                                <CopyButton value={g.prompt_hash} timeout={1500}>
-                                  {({ copied, copy }) => (
-                                    <Tooltip label={copied ? t('common.copied') : t('common.copy')}>
-                                      <ActionIcon
-                                        size="xs"
-                                        variant="subtle"
-                                        onClick={copy}
-                                        aria-label={t('common.copy')}
-                                      >
-                                        {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                                      </ActionIcon>
-                                    </Tooltip>
-                                  )}
-                                </CopyButton>
-                              </Group>
-                            </Table.Td>
-                            <Table.Td>
-                              <Tooltip label={provLabel}>
-                                <Text size="xs" truncate="end" maw={180}>
-                                  {provLabel}
-                                </Text>
-                              </Tooltip>
-                            </Table.Td>
-                            <Table.Td>
-                              <Text size="xs" ff="monospace">
-                                {g.trades}
-                              </Text>
-                            </Table.Td>
-                            <Table.Td>
-                              <Tooltip label={extraMetricsTooltip}>
-                                <Text
-                                  size="xs"
-                                  ff="monospace"
-                                  c={
-                                    groupHasTrades
-                                      ? g.realized_pnl_abs >= 0
-                                        ? 'teal'
-                                        : 'red'
-                                      : undefined
-                                  }
-                                >
-                                  {groupHasTrades ? formatNullableNumber(g.realized_pnl_abs, 4) : '—'}
-                                </Text>
-                              </Tooltip>
-                            </Table.Td>
-                            <Table.Td>
-                              <Text size="xs" ff="monospace">
-                                {formatNullablePercent(groupHasTrades ? g.win_rate : null, {
-                                  isRatio: true,
-                                })}
-                              </Text>
-                            </Table.Td>
-                            <Table.Td>
-                              <Tooltip label={extraMetricsTooltip}>
-                                <Text size="xs" ff="monospace">
-                                  {formatNullablePercent(g.filter_alpha_4, { isRatio: true })}
-                                </Text>
-                              </Tooltip>
-                            </Table.Td>
-                          </Table.Tr>
-                        );
-                      })}
+                      {machineRows.map((row) => (
+                        <Table.Tr key={row.group_key}>
+                          <Table.Td>
+                            <Text size="xs" ff="monospace">
+                              {row.quant_strategy}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td>
+                            <Badge
+                              size="xs"
+                              variant="light"
+                              color={row.role === 'critic' ? 'violet' : 'blue'}
+                              style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                            >
+                              {t(`roles.${row.role}`, { defaultValue: row.role })}
+                            </Badge>
+                          </Table.Td>
+                          <Table.Td>
+                            <Text size="xs" ff="monospace">
+                              {promptLabelMap.get(row.prompt_version_id) ??
+                                shortHash(row.prompt_version_id, 8)}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td>
+                            <Text size="xs" ff="monospace" truncate="end" maw={160}>
+                              {row.provider_model_snapshot || '—'}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td ff="monospace">{row.n_signals}</Table.Td>
+                          <Table.Td ff="monospace">
+                            {formatNullablePercent(row.action_rate, { isRatio: true })}
+                          </Table.Td>
+                          <Table.Td ff="monospace">
+                            {formatNullablePercent(row.veto_rate, { isRatio: true })}
+                          </Table.Td>
+                          <Table.Td ff="monospace">
+                            {row.avg_fwd_ret_4_bps !== null
+                              ? `${row.avg_fwd_ret_4_bps.toFixed(2)} bps`
+                              : '—'}
+                          </Table.Td>
+                          <Table.Td ff="monospace">
+                            {row.filter_alpha_bps !== null
+                              ? `${row.filter_alpha_bps.toFixed(2)} bps`
+                              : '—'}
+                          </Table.Td>
+                          <Table.Td ff="monospace">{row.missing_fwd_n}</Table.Td>
+                          <Table.Td ff="monospace">
+                            {row.coverage_pct !== null ? `${row.coverage_pct.toFixed(1)}%` : '—'}
+                          </Table.Td>
+                        </Table.Tr>
+                      ))}
                     </Table.Tbody>
                   </Table>
                 </Table.ScrollContainer>
+              )}
+            </Stack>
+          </Card>
 
-                <Stack gap={4} miw={0} mt="xs">
-                  <Text size="sm" fw={600}>
-                    {t('eval.liveSection.chartTitle')}
-                  </Text>
-                  <EChartBox option={groupChartOption} height={280} />
-                </Stack>
-              </>
-            )}
-          </Stack>
+          {/* Spatially Separated Live Ledger */}
+          <Card withBorder radius="sm" p="sm" miw={0} data-testid="eval-live-ledger">
+            <Stack gap="xs" miw={0}>
+              <Title order={5}>{t('eval.twoLedger.liveLedgerTitle')}</Title>
+
+              {liveRows.length === 0 ? (
+                <Text size="xs" c="dimmed">
+                  {t('eval.twoLedger.emptyLive')}
+                </Text>
+              ) : (
+                <Table.ScrollContainer minWidth={920}>
+                  <Table striped highlightOnHover verticalSpacing="xs">
+                    <Table.Thead>
+                      <Table.Tr>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.liveCols.strategy')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.liveCols.prompt')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.liveCols.trades')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.liveCols.winRate')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.liveCols.profitFactor')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.liveCols.realizedPnl')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.liveCols.avgMfePct')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.liveCols.avgMaePct')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.liveCols.humanApproved')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.liveCols.humanRejected')}</Table.Th>
+                        <Table.Th style={{ whiteSpace: 'nowrap' }}>{t('eval.twoLedger.liveCols.humanExpired')}</Table.Th>
+                      </Table.Tr>
+                    </Table.Thead>
+                    <Table.Tbody>
+                      {liveRows.map((row) => (
+                        <Table.Tr key={row.group_key}>
+                          <Table.Td>
+                            <Text size="xs" ff="monospace">
+                              {row.quant_strategy}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td>
+                            <Text size="xs" ff="monospace">
+                              {promptLabelMap.get(row.prompt_version_id) ??
+                                shortHash(row.prompt_version_id, 8)}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td ff="monospace">{row.n_trades}</Table.Td>
+                          <Table.Td ff="monospace">
+                            {formatNullablePercent(row.win_rate, { isRatio: true })}
+                          </Table.Td>
+                          <Table.Td ff="monospace">
+                            {formatNullableNumber(row.profit_factor, 2)}
+                          </Table.Td>
+                          <Table.Td ff="monospace">
+                            <Text
+                              size="xs"
+                              ff="monospace"
+                              c={row.realized_pnl_abs >= 0 ? 'teal' : 'red'}
+                            >
+                              {formatNullableNumber(row.realized_pnl_abs, 4)}
+                            </Text>
+                          </Table.Td>
+                          <Table.Td ff="monospace">
+                            {formatNullablePercent(row.avg_mfe_pct, { isRatio: false })}
+                          </Table.Td>
+                          <Table.Td ff="monospace">
+                            {formatNullablePercent(row.avg_mae_pct, { isRatio: false })}
+                          </Table.Td>
+                          <Table.Td ff="monospace">{row.human_approved_n}</Table.Td>
+                          <Table.Td ff="monospace">{row.human_rejected_n}</Table.Td>
+                          <Table.Td ff="monospace">{row.human_expired_n}</Table.Td>
+                        </Table.Tr>
+                      ))}
+                    </Table.Tbody>
+                  </Table>
+                </Table.ScrollContainer>
+              )}
+            </Stack>
+          </Card>
+
+          {liveData && liveData.by_group.length > 0 ? (
+            <>
+              <Divider />
+              <Stack gap={4} miw={0}>
+                <Text size="sm" fw={600}>
+                  {t('eval.liveSection.chartTitle')}
+                </Text>
+                <EChartBox option={groupChartOption} height={260} />
+              </Stack>
+            </>
+          ) : null}
         </Stack>
       </Card>
 
@@ -1037,12 +1184,15 @@ export function LlmEvalPage() {
               {t('eval.replaySection.emptyRuns')}
             </Text>
           ) : (
-            <Table.ScrollContainer minWidth={680}>
+            <Table.ScrollContainer minWidth={720}>
               <Table striped highlightOnHover verticalSpacing="xs">
                 <Table.Thead>
                   <Table.Tr>
                     <Table.Th style={{ whiteSpace: 'nowrap' }}>
                       {t('eval.replaySection.columns.name')}
+                    </Table.Th>
+                    <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                      {t('eval.twoLedger.roleLabel')}
                     </Table.Th>
                     <Table.Th style={{ whiteSpace: 'nowrap' }}>
                       {t('eval.replaySection.columns.status')}
@@ -1086,10 +1236,29 @@ export function LlmEvalPage() {
                       >
                         <Table.Td>
                           <Tooltip label={runTooltip}>
-                            <Text size="xs" fw={600} truncate="end" maw={220}>
-                              {run.name}
-                            </Text>
+                            <Group gap={6} wrap="nowrap">
+                              <Text size="xs" fw={600} truncate="end" maw={200}>
+                                {run.name}
+                              </Text>
+                              {run.snapshot_source === 'dry_run' ? (
+                                <Badge size="xs" variant="outline" color="blue">
+                                  dry_run
+                                </Badge>
+                              ) : null}
+                            </Group>
                           </Tooltip>
+                        </Table.Td>
+                        <Table.Td>
+                          <Badge
+                            size="xs"
+                            variant="light"
+                            color={run.role === 'critic' ? 'violet' : 'blue'}
+                            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                          >
+                            {t(`roles.${run.role || 'reviewer'}`, {
+                              defaultValue: run.role || 'reviewer',
+                            })}
+                          </Badge>
                         </Table.Td>
                         <Table.Td>
                           <Badge
@@ -1173,15 +1342,16 @@ export function LlmEvalPage() {
                             >
                               {t('eval.replaySection.inspectButton')}
                             </Button>
-                            {gate.canPromote ? (
+                            {gate.passed ? (
                               <Button
                                 size="compact-xs"
                                 color="teal"
-                                leftSection={<IconTrophy size={12} />}
-                                onClick={() => void handleActivateWinningPrompt(run)}
-                                data-testid={`activate-winner-${run.id}`}
+                                variant="light"
+                                rightSection={<IconExternalLink size={12} />}
+                                onClick={() => navigate('/llm/prompts')}
+                                data-testid={`go-to-binding-${run.id}`}
                               >
-                                {t('eval.replaySection.activateWinnerButton')}
+                                {t('eval.twoLedger.goToBindingButton')}
                               </Button>
                             ) : null}
                           </Group>
@@ -1194,16 +1364,28 @@ export function LlmEvalPage() {
             </Table.ScrollContainer>
           )}
 
-          {/* Selected Run Arm Comparison & Gate Reasons */}
+          {/* Selected Run Arm Comparison & Structured Gate Table */}
           {selectedRun ? (
             <Card withBorder radius="sm" p="sm" miw={0}>
               <Stack gap="sm" miw={0}>
                 <Group justify="space-between" wrap="wrap" gap="xs">
-                  <Text size="sm" fw={700}>
-                    {t('eval.replaySection.selectedRunSummaryTitle', {
-                      name: selectedRun.name,
-                    })}
-                  </Text>
+                  <Group gap="xs" wrap="wrap">
+                    <Text size="sm" fw={700}>
+                      {t('eval.replaySection.selectedRunSummaryTitle', {
+                        name: selectedRun.name,
+                      })}
+                    </Text>
+                    {selectedRun.quant_strategy ? (
+                      <Badge size="xs" variant="outline" ff="monospace">
+                        {selectedRun.quant_strategy}
+                      </Badge>
+                    ) : null}
+                    {selectedRun.timeframe ? (
+                      <Badge size="xs" variant="outline" ff="monospace">
+                        {selectedRun.timeframe}
+                      </Badge>
+                    ) : null}
+                  </Group>
                   {selectedRunParsed?.feeStressMultiplier !== null &&
                   selectedRunParsed?.feeStressMultiplier !== undefined ? (
                     <Badge
@@ -1222,7 +1404,9 @@ export function LlmEvalPage() {
                   </Alert>
                 ) : null}
 
-                {selectedRun.gate_reasons.length > 0 ? (
+                {selectedRun.gate_details && selectedRun.gate_details.length > 0 ? (
+                  <GateDetailsTable gates={selectedRun.gate_details} t={t} />
+                ) : selectedRun.gate_reasons.length > 0 ? (
                   <Alert
                     color={
                       selectedRun.passed_gates && selectedRun.completed_samples > 0 ? 'teal' : 'orange'
@@ -1282,6 +1466,7 @@ export function LlmEvalPage() {
         onClose={() => setLaunchModalOpened(false)}
         size="lg"
         title={t('eval.replaySection.launchModal.title')}
+        data-testid="eval-launch-modal"
       >
         <form onSubmit={handleLaunchEval}>
           <Stack gap="sm">
@@ -1291,6 +1476,42 @@ export function LlmEvalPage() {
               required
               {...launchForm.getInputProps('name')}
             />
+
+            <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
+              <TextInput
+                label={t('eval.twoLedger.strategyLabel')}
+                placeholder="QwenBinancePerpsStrategy"
+                {...launchForm.getInputProps('quant_strategy')}
+              />
+              <TextInput
+                label={t('eval.twoLedger.timeframeLabel')}
+                placeholder="5m"
+                {...launchForm.getInputProps('timeframe')}
+              />
+              <Select
+                label={t('eval.twoLedger.roleLabel')}
+                allowDeselect={false}
+                data={ROLES.map((r) => ({ value: r, label: t(`roles.${r}`) }))}
+                data-testid="eval-launch-role"
+                {...launchForm.getInputProps('role')}
+              />
+            </SimpleGrid>
+
+            <Stack gap={4}>
+              <Text size="xs" fw={500}>
+                {t('eval.twoLedger.snapshotSourceLabel')}
+              </Text>
+              <SegmentedControl
+                size="xs"
+                fullWidth
+                data={[
+                  { value: 'live', label: t('eval.twoLedger.snapshotLive') },
+                  { value: 'dry_run', label: t('eval.twoLedger.snapshotDryRun') },
+                ]}
+                data-testid="eval-launch-snapshot-source"
+                {...launchForm.getInputProps('snapshot_source')}
+              />
+            </Stack>
 
             <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
               <Select
@@ -1431,21 +1652,27 @@ export function LlmEvalPage() {
                     </Badge>
                   </Group>
 
-                  {drawerGate.canPromote ? (
+                  {drawerGate.passed ? (
                     <Button
                       size="xs"
                       color="teal"
-                      leftSection={<IconTrophy size={14} />}
-                      onClick={() => void handleActivateWinningPrompt(syncedDrawerRun)}
+                      variant="light"
+                      rightSection={<IconExternalLink size={14} />}
+                      onClick={() => {
+                        setSamplesDrawerRun(null);
+                        navigate('/llm/prompts');
+                      }}
                     >
-                      {t('eval.replaySection.activateWinnerButton')}
+                      {t('eval.twoLedger.goToBindingButton')}
                     </Button>
                   ) : null}
                 </Group>
               );
             })()}
 
-            {syncedDrawerRun.gate_reasons.length > 0 ? (
+            {syncedDrawerRun.gate_details && syncedDrawerRun.gate_details.length > 0 ? (
+              <GateDetailsTable gates={syncedDrawerRun.gate_details} t={t} />
+            ) : syncedDrawerRun.gate_reasons.length > 0 ? (
               <Alert
                 color={
                   syncedDrawerRun.passed_gates && syncedDrawerRun.completed_samples > 0
@@ -1571,13 +1798,29 @@ export function LlmEvalPage() {
                               </Tooltip>
                             </Table.Td>
                             <Table.Td>
-                              <Button
-                                size="compact-xs"
-                                variant="subtle"
-                                onClick={() => setInspectTraceId(s.source_trace_id)}
-                              >
-                                {shortHash(s.source_trace_id, 8)}
-                              </Button>
+                              <Group gap={4} wrap="nowrap">
+                                <Button
+                                  size="compact-xs"
+                                  variant="subtle"
+                                  onClick={() => setInspectTraceId(s.source_trace_id)}
+                                >
+                                  {shortHash(s.source_trace_id, 8)}
+                                </Button>
+                                <CopyButton value={s.source_trace_id} timeout={1500}>
+                                  {({ copied, copy }) => (
+                                    <Tooltip label={copied ? t('common.copied') : t('common.copy')}>
+                                      <ActionIcon
+                                        size="xs"
+                                        variant="subtle"
+                                        onClick={copy}
+                                        aria-label={t('common.copy')}
+                                      >
+                                        {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                                      </ActionIcon>
+                                    </Tooltip>
+                                  )}
+                                </CopyButton>
+                              </Group>
                             </Table.Td>
                           </Table.Tr>
                         );

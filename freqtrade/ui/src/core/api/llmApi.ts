@@ -8,17 +8,26 @@ import type {
   EvalRunCreatePayload,
   EvalRunOut,
   EvalSampleListOut,
+  HaltResumeRequest,
+  HaltResumeResponse,
   LiveAttributionOut,
+  LLMRole,
   LLMStatusOut,
   PromptCreatePayload,
   PromptDiffOut,
   PromptPreviewRequest,
   PromptPreviewResponse,
+  PromptTemplateOut,
   PromptVersionOut,
   ProviderCreatePayload,
   ProviderOut,
   ProviderTestOut,
   ProviderUpdatePayload,
+  RuntimeConfigUpdate,
+  StrategyBindingListOut,
+  StrategyBindingOut,
+  StrategyBindingUpdate,
+  TradeAttributionOut,
 } from './types';
 
 export const llmApi = {
@@ -48,12 +57,6 @@ export const llmApi = {
       { method: 'DELETE', ...opts },
     ),
 
-  activateProvider: (botId: string, providerId: string, opts?: RequestOpts) =>
-    botFetch<ProviderOut>(botId, `/llm/providers/${encodeURIComponent(providerId)}/activate`, {
-      method: 'POST',
-      ...opts,
-    }),
-
   testProvider: (botId: string, providerId: string, opts?: RequestOpts) =>
     probeGate.run(botId, () =>
       botFetch<ProviderTestOut>(botId, `/llm/providers/${encodeURIComponent(providerId)}/test`, {
@@ -63,7 +66,10 @@ export const llmApi = {
       }),
     ),
 
-  // --- Prompts ---
+  // --- Prompts & Starter Templates ---
+  listTemplates: (botId: string, opts?: RequestOpts) =>
+    botFetch<{ templates: PromptTemplateOut[] }>(botId, '/llm/templates', opts),
+
   listPrompts: (botId: string, opts?: RequestOpts) =>
     botFetch<{ prompts: PromptVersionOut[] }>(botId, '/llm/prompts', opts),
 
@@ -87,15 +93,50 @@ export const llmApi = {
     return payload.run_real_ai ? probeGate.run(botId, exec) : exec();
   },
 
-  activatePrompt: (botId: string, promptId: string, opts?: RequestOpts) =>
-    botFetch<PromptVersionOut>(botId, `/llm/prompts/${encodeURIComponent(promptId)}/activate`, {
-      method: 'POST',
+  // --- Council Config, 2D Bindings & Halt Control ---
+  updateConfig: (botId: string, payload: RuntimeConfigUpdate, opts?: RequestOpts) =>
+    botFetch<LLMStatusOut>(botId, '/llm/config', { method: 'PUT', body: payload, ...opts }),
+
+  listBindings: (botId: string, strategy?: string | null, opts?: RequestOpts) =>
+    botFetch<StrategyBindingListOut>(botId, '/llm/bindings', {
+      query: { strategy: strategy || undefined },
       ...opts,
     }),
 
+  updateBinding: (
+    botId: string,
+    strategy: string,
+    role: LLMRole,
+    payload: StrategyBindingUpdate,
+    opts?: RequestOpts,
+  ) =>
+    botFetch<StrategyBindingOut>(
+      botId,
+      `/llm/bindings/${encodeURIComponent(strategy)}/${encodeURIComponent(role)}`,
+      { method: 'PUT', body: payload, ...opts },
+    ),
+
+  resumeHalt: (botId: string, payload: HaltResumeRequest, opts?: RequestOpts) =>
+    botFetch<HaltResumeResponse>(botId, '/llm/halt/resume', {
+      method: 'POST',
+      body: payload,
+      ...opts,
+    }),
+
+  getTradeAttribution: (botId: string, tradeId: number, opts?: RequestOpts) =>
+    botFetch<TradeAttributionOut>(
+      botId,
+      `/llm/trades/${encodeURIComponent(String(tradeId))}/attribution`,
+      opts,
+    ),
+
   // --- Status & Request Audit Logs ---
-  getStatus: (botId: string, opts?: RequestOpts) =>
-    botFetch<LLMStatusOut>(botId, '/llm/status', opts),
+  getStatus: (botId: string, opts?: RequestOpts & { strategy?: string | null }) =>
+    botFetch<LLMStatusOut>(botId, '/llm/status', {
+      query: { strategy: opts?.strategy || undefined },
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
+    }),
 
   listLogs: (botId: string, query: AuditLogQuery = {}, opts?: RequestOpts) =>
     botFetch<AuditLogListOut>(botId, '/llm/logs', {
@@ -107,6 +148,10 @@ export const llmApi = {
         action: query.action,
         gate_outcome: query.gate_outcome,
         trade_id: query.trade_id,
+        run_id: query.run_id,
+        role: query.role,
+        quant_strategy: query.quant_strategy,
+        human_decision: query.human_decision,
         since: query.since,
         until: query.until,
         limit: query.limit ?? 50,
@@ -121,7 +166,13 @@ export const llmApi = {
   // --- Evaluation & Offline A/B Replay ---
   getLiveAttribution: (
     botId: string,
-    query: { since?: string; until?: string; prompt_hash?: string; provider_id?: string } = {},
+    query: {
+      since?: string;
+      until?: string;
+      prompt_hash?: string;
+      provider_id?: string;
+      quant_strategy?: string;
+    } = {},
     opts?: RequestOpts,
   ) => botFetch<LiveAttributionOut>(botId, '/llm/eval/live-attribution', { query, ...opts }),
 

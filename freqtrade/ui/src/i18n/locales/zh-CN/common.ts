@@ -20,6 +20,10 @@ export const commonZhCN = {
     loading: '加载中…',
     noData: '暂无数据',
     armedAbortHint: '再次点击或按 Esc 取消',
+    strategy: '策略',
+    epoch: '纪元',
+    reason: '原因',
+    submit: '提交',
   },
   nav: {
     sectionCore: '交易与研究',

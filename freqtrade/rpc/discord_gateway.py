@@ -19,11 +19,13 @@ import asyncio
 import json
 import logging
 import secrets
+import ssl
 import threading
 import time
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
+import certifi
 
 from freqtrade.persistence import Trade
 from freqtrade.rpc.approval import parse_callback_fraction
@@ -209,7 +211,9 @@ class DiscordInteractionGateway:
     async def _gateway_loop(self) -> None:
         backoff = 1.0
         timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             try:
                 while not self._stop_event.is_set():
                     t_start = time.monotonic()

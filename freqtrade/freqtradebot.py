@@ -521,6 +521,10 @@ class FreqtradeBot(LoggingMixin):
         for order in trade.orders:
             if not order.order_id:
                 continue
+            status_l = str(getattr(order, "status", "") or "").lower()
+            filled_qty = float(getattr(order, "filled", 0.0) or 0.0)
+            if filled_qty <= 0.0 and status_l != "closed":
+                continue
             is_sl = bool(order.ft_order_side == "stoploss")
             is_entry = bool(order.ft_order_side == trade.entry_side)
             if is_sl:

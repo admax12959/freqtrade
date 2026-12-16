@@ -400,6 +400,10 @@ class OrderAttributionReconciler:
                 orphan_count += 1
             return attr_count, orphan_count
 
+        existing_events_by_order: dict[str, set[str]] = defaultdict(set)
+        for existing in self._store.list_trade_attributions(rec.trade_id):
+            existing_events_by_order[existing.order_id].add(existing.event_type.value)
+
         for idx, order in enumerate(rec.orders):
             order_id = str(order.get("order_id") or f"trade-{rec.trade_id}-ord-{idx}")
             raw_ev = str(order.get("event_type") or AttributionEventType.ENTRY.value)
@@ -407,6 +411,20 @@ class OrderAttributionReconciler:
                 event_type = AttributionEventType(raw_ev).value
             except ValueError:
                 event_type = AttributionEventType.ENTRY.value
+
+            existing_evs = existing_events_by_order.get(order_id, set())
+            if event_type in (
+                AttributionEventType.PARTIAL_EXIT.value,
+                AttributionEventType.EXIT.value,
+            ) and bool(
+                existing_evs
+                & {
+                    AttributionEventType.EXIT.value,
+                    AttributionEventType.FORCE_EXIT.value,
+                    AttributionEventType.STOPLOSS.value,
+                }
+            ):
+                continue
 
             run_id = str(order.get("run_id") or "") or order_runs.get(order_id)
             if not run_id and event_type == AttributionEventType.ENTRY.value:
@@ -773,14 +791,12 @@ def _summarize_machine_group(
         else None
     )
     avg_fwd = round(sum(all_bps) / len(all_bps), 2) if all_bps else None
+    coverage_pct = round((completed_n / n_signals) * 100.0, 2) if n_signals > 0 else 0.0
     if role == LLMRole.REVIEWER.value:
         filter_alpha = (
             round((sum(approved_bps) / len(approved_bps)) - (sum(all_bps) / len(all_bps)), 2)
             if approved_bps and all_bps
             else None
-        )
-        coverage_pct = (
-            round(((n_signals - missing_fwd_n) / n_signals) * 100.0, 2) if n_signals > 0 else 0.0
         )
     else:
         filter_alpha = (
@@ -791,7 +807,6 @@ def _summarize_machine_group(
             if non_vetoed_bps and vetoed_bps
             else None
         )
-        coverage_pct = round((completed_n / n_signals) * 100.0, 2) if n_signals > 0 else 0.0
 
     return MachineLedgerRow(
         group_key=f"{strat}|{role}|{prompt_vid}|{model_snap}",
@@ -876,8 +891,10 @@ def _build_live_ledger(
     for attr in attributions:
         if attr.event_type != AttributionEventType.ENTRY:
             continue
+        if not attr.run_id and not attr.trace_id:
+            continue
         outcome = outcomes_by_trade.get(attr.trade_id)
-        if outcome is None:
+        if outcome is None or bool(outcome.get("is_open")):
             continue
         run = run_by_id.get(attr.run_id) if attr.run_id else None
         strat = str((run or {}).get("quant_strategy") or outcome.get("quant_strategy") or "")
@@ -890,7 +907,11 @@ def _build_live_ledger(
     rows: list[LiveLedgerRow] = []
     for strat, p_vid in all_keys:
         tids = trade_ids_by_group.get((strat, p_vid), set())
-        t_outcomes = [outcomes_by_trade[tid] for tid in tids if tid in outcomes_by_trade]
+        t_outcomes = [
+            outcomes_by_trade[tid]
+            for tid in tids
+            if tid in outcomes_by_trade and not bool(outcomes_by_trade[tid].get("is_open"))
+        ]
         stats = _aggregate_trade_outcomes(t_outcomes)
         hc = human_counts[(strat, p_vid)]
         rows.append(
@@ -957,7 +978,10 @@ def _build_v2_summary_and_groups(
     linked_tids = {
         a.trade_id
         for a in attributions
-        if a.event_type == AttributionEventType.ENTRY and a.trade_id in outcomes_by_trade
+        if a.event_type == AttributionEventType.ENTRY
+        and (a.run_id or a.trace_id)
+        and a.trade_id in outcomes_by_trade
+        and not bool(outcomes_by_trade[a.trade_id].get("is_open"))
     }
     linked_outcomes = [outcomes_by_trade[tid] for tid in linked_tids]
     t_stats = _aggregate_trade_outcomes(linked_outcomes)

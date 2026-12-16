@@ -217,6 +217,8 @@ def synthesize_multi_decision(
 
     if reviewer.execution_status != ExecutionStatus.COMPLETED:
         reason_code = "REVIEWER_CANCELLED_EARLY"
+    elif reviewer.error_class == ErrorClass.LOW_CONFIDENCE:
+        reason_code = "REVIEWER_LOW_CONFIDENCE"
     elif reviewer.error_class != ErrorClass.NONE:
         reason_code = f"REVIEWER_ERROR:{reviewer.error_class.value}"
     elif reviewer.action != candidate_side:
@@ -850,9 +852,17 @@ class CouncilCoordinator:
                 reason_code = "REVIEWER_HOLD"
         else:
             verdict = LLMAction.HOLD
-            final_conf = 0.0
+            final_conf = (
+                outcome.confidence
+                if outcome.error_class == ErrorClass.LOW_CONFIDENCE
+                else 0.0
+            )
             final_scale = 0.0
-            reason_code = f"REVIEWER_ERROR:{outcome.error_class.value}"
+            reason_code = (
+                "REVIEWER_LOW_CONFIDENCE"
+                if outcome.error_class == ErrorClass.LOW_CONFIDENCE
+                else f"REVIEWER_ERROR:{outcome.error_class.value}"
+            )
 
         decision = CouncilDecision(
             run_id=snapshot.run_id,
@@ -1086,7 +1096,9 @@ class CouncilCoordinator:
                 rev_outcome = cancelled
 
         if first_is_reviewer:
-            if first_outcome.error_class != ErrorClass.NONE:
+            if first_outcome.error_class == ErrorClass.LOW_CONFIDENCE:
+                reason_code = "REVIEWER_LOW_CONFIDENCE"
+            elif first_outcome.error_class != ErrorClass.NONE:
                 reason_code = f"REVIEWER_ERROR:{first_outcome.error_class.value}"
             elif first_outcome.action in ("long", "short"):
                 reason_code = "REVIEWER_OPPOSITE_SIDE"

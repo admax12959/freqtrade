@@ -1420,7 +1420,7 @@ def test_forward_materializer_reconciler_and_zero_tradesv3_two_ledger(tmp_path):
         ml = out.machine_ledger[0]
         assert ml.n_signals == 2
         assert ml.missing_fwd_n == 1
-        assert ml.coverage_pct == 50.0
+        assert ml.coverage_pct == 100.0
         assert len(out.live_ledger) >= 1
         ll = next(r for r in out.live_ledger if r.prompt_version_id == "pr1")
         assert ll.n_trades == 1

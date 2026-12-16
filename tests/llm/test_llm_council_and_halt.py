@@ -10,6 +10,7 @@ import importlib.util
 import json
 import math
 import sqlite3
+import tempfile
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -71,6 +72,7 @@ from freqtrade.llm.store import LLMStore
 from freqtrade.llm.types import (
     AccountPnLSnapshot,
     AgentMode,
+    AttributionEventType,
     CouncilDecision,
     ErrorClass,
     EvalRunCreate,
@@ -2335,8 +2337,8 @@ def test_reconciler_orphans_monotonic_watermark_zero_tradesv3_two_ledger_and_dua
         assert any(r.missing_fwd_n >= 0 and r.coverage_pct >= 0.0 for r in attr_out.machine_ledger)
         assert len(attr_out.live_ledger) >= 1
         assert (
-            attr_out.live_ledger[0].n_trades == 2
-        )  # 1 closed + 1 open trade linked to run-fresh-ok
+            attr_out.live_ledger[0].n_trades == 1
+        )  # only closed linked trades count toward realized live_ledger n_trades
         assert attr_out.live_ledger[0].realized_pnl_abs == pytest.approx(42.5)
         assert attr_out.live_ledger[0].human_approved_n == 1
 
@@ -2474,5 +2476,645 @@ def test_webserver_dual_mode_runtime_required_active_strategy_none_and_5s_split_
             }
         finally:
             mgr.shutdown()
+    finally:
+        reset_llm_api_caches()
+
+
+# ---------------------------------------------------------------------------
+# Block 5: Live-QA Bug-to-Property-Test Regressions (AGENTS.md §7.3)
+# ---------------------------------------------------------------------------
+
+
+def _insert_audit_row(
+    store: LLMStore,
+    *,
+    trace_id: str,
+    run_id: str | None,
+    role: str = "reviewer",
+    prompt_version_id: str = "pv1",
+    error_class: str = "NONE",
+    execution_status: str = "completed",
+    veto: bool | None = None,
+    risk_multiplier: float | None = None,
+    ts_utc: str = "2026-12-16T10:00:00+00:00",
+) -> None:
+    store.insert_audit_log(
+        {
+            "trace_id": trace_id,
+            "ts_utc": ts_utc,
+            "pair": "BTC/USDT:USDT",
+            "timeframe": "5m",
+            "candle_ts": 1797464100,
+            "provider_id": "p1",
+            "prompt_version_id": prompt_version_id,
+            "prompt_hash": f"h-{prompt_version_id}",
+            "action": "long" if role == "reviewer" and error_class == "NONE" else "hold",
+            "confidence": 0.8 if error_class == "NONE" else 0.4,
+            "risk_scale": 0.5 if error_class == "NONE" else 0.0,
+            "error_class": error_class,
+            "candidate_side": "long",
+            "ref_price": 50000.0,
+            "run_id": run_id,
+            "role": role,
+            "provider_model_snapshot": "qwen4",
+            "execution_status": execution_status,
+            "veto": veto,
+            "risk_multiplier": risk_multiplier,
+        }
+    )
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    n_unfilled_sl=st.integers(min_value=1, max_value=6),
+    has_filled_exit=st.booleans(),
+)
+def test_pbt_reconciler_filters_unfilled_orders_and_avoids_duplicate_exit(
+    n_unfilled_sl: int,
+    has_filled_exit: bool,
+) -> None:
+    """Property: unfilled open/canceled orders are never recorded in order_attributions,
+    and an order already attributed as exit/force_exit never spawns a duplicate partial_exit."""
+    from types import SimpleNamespace
+
+    from freqtrade.freqtradebot import FreqtradeBot
+    from freqtrade.llm.attribution import OrderAttributionReconciler
+
+    with tempfile.TemporaryDirectory() as td:
+        store = _make_store(Path(td))
+        try:
+            bot_stub = SimpleNamespace(
+                strategy=SimpleNamespace(get_strategy_name=lambda: "StratOrd"),
+                _compute_trade_mfe_mae=lambda _t: (1.0, -0.5),
+            )
+            orders = [
+                SimpleNamespace(
+                    order_id="ord-entry-1",
+                    ft_order_side="buy",
+                    ft_order_tag="entry_tag",
+                    status="closed",
+                    filled=1.0,
+                    order_filled_utc=datetime(2026, 12, 16, 10, 0, tzinfo=UTC),
+                    order_date_utc=datetime(2026, 12, 16, 10, 0, tzinfo=UTC),
+                )
+            ]
+            for i in range(n_unfilled_sl):
+                orders.append(
+                    SimpleNamespace(
+                        order_id=f"ord-sl-unfilled-{i}",
+                        ft_order_side="stoploss",
+                        ft_order_tag="",
+                        status="canceled" if i % 2 else "open",
+                        filled=0.0,
+                        order_filled_utc=None,
+                        order_date_utc=datetime(2026, 12, 16, 10, 1 + i, tzinfo=UTC),
+                    )
+                )
+            if has_filled_exit:
+                orders.append(
+                    SimpleNamespace(
+                        order_id="ord-exit-1",
+                        ft_order_side="sell",
+                        ft_order_tag="roi",
+                        status="closed",
+                        filled=1.0,
+                        order_filled_utc=datetime(2026, 12, 16, 10, 20, tzinfo=UTC),
+                        order_date_utc=datetime(2026, 12, 16, 10, 19, tzinfo=UTC),
+                    )
+                )
+
+            trade_stub = SimpleNamespace(
+                id=77,
+                strategy="StratOrd",
+                is_open=not has_filled_exit,
+                is_short=False,
+                entry_side="buy",
+                enter_tag="entry_tag",
+                exit_reason="roi" if has_filled_exit else "",
+                close_profit_abs=12.0 if has_filled_exit else None,
+                close_profit=0.02 if has_filled_exit else None,
+                close_date_utc=datetime(2026, 12, 16, 10, 20, tzinfo=UTC)
+                if has_filled_exit
+                else None,
+                orders=orders,
+            )
+
+            # Simulate execute_trade_exit already writing an exit row before reconciliation
+            if has_filled_exit:
+                store.upsert_order_attribution(
+                    {
+                        "trade_id": 77,
+                        "order_id": "ord-exit-1",
+                        "event_type": "exit",
+                        "trigger_source": "strategy_ta",
+                        "run_id": None,
+                        "trace_id": None,
+                        "quant_enter_tag": "",
+                        "exit_reason": "roi",
+                        "ts_utc": "2026-12-16T10:19:00+00:00",
+                    }
+                )
+
+            rec = FreqtradeBot._build_trade_outcome_record(bot_stub, trade_stub, {})
+            # Unfilled stoploss orders MUST NOT appear in rec.orders
+            assert all("ord-sl-unfilled" not in o["order_id"] for o in rec.orders)
+            assert len(rec.orders) == (2 if has_filled_exit else 1)
+
+            # Even if reconciler sees an order typed as partial_exit for an existing exit order_id,
+            # it must not create a duplicate row for the same order_id.
+            if has_filled_exit:
+                rec_dup = TradeOutcomeRecord(
+                    trade_id=77,
+                    quant_strategy="StratOrd",
+                    is_open=True,
+                    is_short=False,
+                    orders=[
+                        {
+                            "order_id": "ord-exit-1",
+                            "event_type": "partial_exit",
+                            "exit_reason": "roi",
+                            "ts_utc": "2026-12-16T10:19:30+00:00",
+                        }
+                    ],
+                )
+                OrderAttributionReconciler(store).reconcile_batch(
+                    ReconciliationBatchDTO(open_trades=[rec_dup])
+                )
+            OrderAttributionReconciler(store).reconcile_batch(
+                ReconciliationBatchDTO(
+                    open_trades=[] if has_filled_exit else [rec],
+                    closed_trades=[rec] if has_filled_exit else [],
+                )
+            )
+            attrs = store.list_trade_attributions(77)
+            assert all(a.event_type != AttributionEventType.STOPLOSS for a in attrs)
+            exit_attrs = [a for a in attrs if a.order_id == "ord-exit-1"]
+            assert len(exit_attrs) == (1 if has_filled_exit else 0)
+        finally:
+            store.close()
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    rev_completed=st.integers(min_value=1, max_value=5),
+    rev_cancelled=st.integers(min_value=0, max_value=3),
+    cri_cancelled=st.integers(min_value=0, max_value=4),
+    pending_fwd=st.booleans(),
+)
+def test_pbt_machine_ledger_coverage_pct_consistent_across_roles(
+    rev_completed: int,
+    rev_cancelled: int,
+    cri_cancelled: int,
+    pending_fwd: bool,
+) -> None:
+    """Property: MachineLedgerRow.coverage_pct uses identical execution-completion formula
+    for BOTH reviewer and critic, independent of forward_status pending/materialized."""
+    from freqtrade.llm.attribution import compute_live_attribution
+
+    with tempfile.TemporaryDirectory() as td:
+        store = _make_store(Path(td))
+        try:
+            n_total = rev_completed + rev_cancelled
+            cri_c = min(cri_cancelled, n_total)
+            for idx in range(n_total):
+                run_id = f"run-cov-{idx}"
+                r_tid = f"tr-cov-r-{idx}"
+                c_tid = f"tr-cov-c-{idx}"
+                r_status = "completed" if idx < rev_completed else "cancelled_early"
+                c_status = "cancelled_early" if idx < cri_c else "completed"
+                _insert_audit_row(
+                    store,
+                    trace_id=r_tid,
+                    run_id=run_id,
+                    role="reviewer",
+                    prompt_version_id="pr-rev",
+                    execution_status=r_status,
+                )
+                _insert_audit_row(
+                    store,
+                    trace_id=c_tid,
+                    run_id=run_id,
+                    role="critic",
+                    prompt_version_id="pr-cri",
+                    execution_status=c_status,
+                    veto=False if c_status == "completed" else None,
+                    risk_multiplier=1.0 if c_status == "completed" else None,
+                )
+                store.insert_decision_run(
+                    {
+                        "run_id": run_id,
+                        "ts_utc": "2026-12-16T10:00:00+00:00",
+                        "quant_strategy": "StratCov",
+                        "pair": "BTC/USDT:USDT",
+                        "timeframe": "5m",
+                        "candle_ts": 1797464100 + idx * 300,
+                        "mature_at_ts": 1797467700 + idx * 300,
+                        "agent_mode": "multi",
+                        "binding_epoch": 1,
+                        "candidate_side": "long",
+                        "ref_price": 50000.0,
+                        "machine_verdict": "long",
+                        "final_confidence": 0.75,
+                        "final_risk_scale": 1.0,
+                        "reason_code": "OK",
+                        "reviewer_trace_id": r_tid,
+                        "critic_trace_id": c_tid,
+                        "forward_status": "pending" if pending_fwd else "materialized",
+                        "forward_ret_4": None if pending_fwd else 0.01,
+                    }
+                )
+
+            out = compute_live_attribution(store, {}, quant_strategy="StratCov")
+            by_role = {row.role: row for row in out.machine_ledger}
+            assert by_role["reviewer"].coverage_pct == pytest.approx(
+                round((rev_completed / n_total) * 100.0, 2)
+            )
+            assert by_role["critic"].coverage_pct == pytest.approx(
+                round(((n_total - cri_c) / n_total) * 100.0, 2)
+            )
+            expected_missing = n_total if pending_fwd else 0
+            assert by_role["reviewer"].missing_fwd_n == expected_missing
+            assert by_role["critic"].missing_fwd_n == expected_missing
+        finally:
+            store.close()
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    n_linked_closed=st.integers(min_value=0, max_value=4),
+    n_linked_open=st.integers(min_value=0, max_value=3),
+    n_unlinked_closed=st.integers(min_value=0, max_value=3),
+)
+def test_pbt_live_ledger_excludes_open_and_unlinked_trades(
+    n_linked_closed: int,
+    n_linked_open: int,
+    n_unlinked_closed: int,
+) -> None:
+    """Property: summary.linked_trades and LiveLedgerRow.n_trades count ONLY closed trades
+    linked to an LLM run/trace (never open trades or unlinked strategy_ta trades)."""
+    from freqtrade.llm.attribution import compute_live_attribution
+
+    with tempfile.TemporaryDirectory() as td:
+        store = _make_store(Path(td))
+        try:
+            _insert_audit_row(
+                store,
+                trace_id="tr-ll-1",
+                run_id="run-ll-1",
+                role="reviewer",
+                prompt_version_id="pr-ll",
+            )
+            store.insert_decision_run(
+                {
+                    "run_id": "run-ll-1",
+                    "ts_utc": "2026-12-16T10:00:00+00:00",
+                    "quant_strategy": "StratLL",
+                    "pair": "BTC/USDT:USDT",
+                    "timeframe": "5m",
+                    "candle_ts": 1797464100,
+                    "mature_at_ts": 1797467700,
+                    "agent_mode": "single",
+                    "binding_epoch": 1,
+                    "candidate_side": "long",
+                    "ref_price": 50000.0,
+                    "machine_verdict": "long",
+                    "final_confidence": 0.8,
+                    "final_risk_scale": 1.0,
+                    "reason_code": "OK",
+                    "reviewer_trace_id": "tr-ll-1",
+                }
+            )
+            tid_counter = 1
+            for _ in range(n_linked_closed):
+                store.upsert_trade_outcome(
+                    {
+                        "trade_id": tid_counter,
+                        "quant_strategy": "StratLL",
+                        "is_open": False,
+                        "is_short": False,
+                        "close_profit_abs": 10.0,
+                        "close_profit": 0.02,
+                        "closed_at_utc": "2026-12-16T11:00:00+00:00",
+                    }
+                )
+                store.upsert_order_attribution(
+                    {
+                        "trade_id": tid_counter,
+                        "order_id": f"ord-{tid_counter}",
+                        "event_type": "entry",
+                        "trigger_source": "llm_single",
+                        "run_id": "run-ll-1",
+                        "trace_id": "tr-ll-1",
+                        "ts_utc": "2026-12-16T10:00:00+00:00",
+                    }
+                )
+                tid_counter += 1
+            for _ in range(n_linked_open):
+                store.upsert_trade_outcome(
+                    {
+                        "trade_id": tid_counter,
+                        "quant_strategy": "StratLL",
+                        "is_open": True,
+                        "is_short": False,
+                        "close_profit_abs": None,
+                        "close_profit": None,
+                    }
+                )
+                store.upsert_order_attribution(
+                    {
+                        "trade_id": tid_counter,
+                        "order_id": f"ord-{tid_counter}",
+                        "event_type": "entry",
+                        "trigger_source": "llm_single",
+                        "run_id": "run-ll-1",
+                        "trace_id": "tr-ll-1",
+                        "ts_utc": "2026-12-16T10:05:00+00:00",
+                    }
+                )
+                tid_counter += 1
+            for _ in range(n_unlinked_closed):
+                store.upsert_trade_outcome(
+                    {
+                        "trade_id": tid_counter,
+                        "quant_strategy": "StratLL",
+                        "is_open": False,
+                        "is_short": False,
+                        "close_profit_abs": 5.0,
+                        "close_profit": 0.01,
+                        "closed_at_utc": "2026-12-16T11:05:00+00:00",
+                    }
+                )
+                store.upsert_order_attribution(
+                    {
+                        "trade_id": tid_counter,
+                        "order_id": f"ord-{tid_counter}",
+                        "event_type": "entry",
+                        "trigger_source": "strategy_ta",
+                        "run_id": None,
+                        "trace_id": None,
+                        "ts_utc": "2026-12-16T09:00:00+00:00",
+                    }
+                )
+                tid_counter += 1
+
+            out = compute_live_attribution(store, {}, quant_strategy="StratLL")
+            assert out.summary.linked_trades == n_linked_closed
+            ll_total = sum(row.n_trades for row in out.live_ledger)
+            assert ll_total == n_linked_closed
+            assert all(row.prompt_version_id != "unknown" for row in out.live_ledger)
+        finally:
+            store.close()
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    n_low_conf=st.integers(min_value=1, max_value=5),
+    n_real_err=st.integers(min_value=0, max_value=4),
+)
+def test_pbt_low_confidence_does_not_inflate_error_rate_or_degraded_count(
+    n_low_conf: int,
+    n_real_err: int,
+) -> None:
+    """Property: LOW_CONFIDENCE valid JSON responses never inflate error_rate_1h
+    or live-attribution degraded_count, while genuine errors do."""
+    from freqtrade.llm.attribution import compute_live_attribution
+    from freqtrade.llm.council import RoleExecutionOutcome, synthesize_multi_decision
+    from freqtrade.llm.prompts import PromptBundle
+
+    with tempfile.TemporaryDirectory() as td:
+        store = _make_store(Path(td))
+        try:
+            now_iso = datetime.now(UTC).isoformat()
+            total = n_low_conf + n_real_err
+            for i in range(n_low_conf):
+                _insert_audit_row(
+                    store,
+                    trace_id=f"tr-lc-{i}",
+                    run_id=f"run-lc-{i}",
+                    role="reviewer",
+                    error_class="LOW_CONFIDENCE",
+                    ts_utc=now_iso,
+                )
+                store.insert_decision_run(
+                    {
+                        "run_id": f"run-lc-{i}",
+                        "ts_utc": now_iso,
+                        "quant_strategy": "StratLC",
+                        "pair": "BTC/USDT:USDT",
+                        "timeframe": "5m",
+                        "candle_ts": 1797464100 + i * 300,
+                        "mature_at_ts": 1797467700 + i * 300,
+                        "agent_mode": "multi",
+                        "binding_epoch": 1,
+                        "candidate_side": "long",
+                        "ref_price": 50000.0,
+                        "machine_verdict": "hold",
+                        "reason_code": "REVIEWER_LOW_CONFIDENCE",
+                        "reviewer_trace_id": f"tr-lc-{i}",
+                    }
+                )
+            for i in range(n_real_err):
+                _insert_audit_row(
+                    store,
+                    trace_id=f"tr-err-{i}",
+                    run_id=f"run-err-{i}",
+                    role="reviewer",
+                    error_class="TIMEOUT",
+                    ts_utc=now_iso,
+                )
+                store.insert_decision_run(
+                    {
+                        "run_id": f"run-err-{i}",
+                        "ts_utc": now_iso,
+                        "quant_strategy": "StratLC",
+                        "pair": "BTC/USDT:USDT",
+                        "timeframe": "5m",
+                        "candle_ts": 1797470100 + i * 300,
+                        "mature_at_ts": 1797473700 + i * 300,
+                        "agent_mode": "multi",
+                        "binding_epoch": 1,
+                        "candidate_side": "long",
+                        "ref_price": 50000.0,
+                        "machine_verdict": "hold",
+                        "reason_code": "REVIEWER_ERROR:TIMEOUT",
+                        "reviewer_trace_id": f"tr-err-{i}",
+                    }
+                )
+
+            stats_1h = store.get_recent_1h_stats()
+            assert stats_1h["error_rate_1h"] == pytest.approx(round(n_real_err / total, 4))
+            assert "LOW_CONFIDENCE" not in stats_1h["error_counts_1h"]
+
+            attr = compute_live_attribution(store, {}, quant_strategy="StratLC")
+            assert attr.summary.degraded_count == n_real_err
+            assert attr.summary.blocked_count == n_low_conf
+
+            # Verify synthesize_multi_decision maps LOW_CONFIDENCE -> REVIEWER_LOW_CONFIDENCE
+            prov = store.create_provider(
+                ProviderCreate(
+                    name="P",
+                    base_url="http://127.0.0.1:8001/v1",
+                    api_key="k",
+                    model="m",
+                )
+            )
+            bundle = PromptBundle(
+                id="pb1",
+                profile="p",
+                version="1",
+                system_template="s",
+                user_template="{{pair}}",
+                required_vars=("pair",),
+                temperature=0.0,
+                max_tokens=256,
+                allow_thinking=False,
+                output_schema_version="v1",
+                prompt_hash="h",
+                role="reviewer",
+                hash_version=2,
+            )
+            rev_out = RoleExecutionOutcome(
+                role=LLMRole.REVIEWER,
+                trace_id="tr-x",
+                provider=prov,
+                prompt=bundle,
+                rendered_system="s",
+                rendered_user="u",
+                error_class=ErrorClass.LOW_CONFIDENCE,
+                error_detail="low conf",
+                action="hold",
+                confidence=0.4,
+                risk_scale=0.0,
+                veto=None,
+                risk_multiplier=None,
+                is_truncated=False,
+                execution_status=ExecutionStatus.COMPLETED,
+                http_status=200,
+                queue_wait_ms=0.0,
+                http_ms=100.0,
+                parse_ms=1.0,
+                prompt_tokens=10,
+                completion_tokens=10,
+                parsed_decision=None,
+                thinking_text="",
+                raw_output="{}",
+                timestamp_utc=datetime.now(UTC),
+            )
+            cri_out = RoleExecutionOutcome(
+                role=LLMRole.CRITIC,
+                trace_id="tr-y",
+                provider=prov,
+                prompt=bundle,
+                rendered_system="s",
+                rendered_user="u",
+                error_class=ErrorClass.NONE,
+                error_detail="",
+                action="hold",
+                confidence=0.9,
+                risk_scale=0.0,
+                veto=False,
+                risk_multiplier=1.0,
+                is_truncated=False,
+                execution_status=ExecutionStatus.COMPLETED,
+                http_status=200,
+                queue_wait_ms=0.0,
+                http_ms=100.0,
+                parse_ms=1.0,
+                prompt_tokens=10,
+                completion_tokens=10,
+                parsed_decision=None,
+                thinking_text="",
+                raw_output="{}",
+                timestamp_utc=datetime.now(UTC),
+            )
+            dec = synthesize_multi_decision(
+                run_id="r",
+                binding_epoch=1,
+                candidate_side="long",
+                ref_price=100.0,
+                reviewer=rev_out,
+                critic=cri_out,
+            )
+            assert dec.reason_code == "REVIEWER_LOW_CONFIDENCE"
+        finally:
+            store.close()
+
+
+def test_delete_provider_lists_all_bound_roles_and_logs_validates_enums(tmp_path: Path) -> None:
+    """DELETE /llm/providers/{id} 409 lists all bound roles; GET /llm/logs validates enums."""
+    reset_llm_api_caches()
+    cfg = _api_config(
+        tmp_path,
+        runmode=RunMode.WEBSERVER,
+        dry_run=True,
+        strategy=None,
+        db_name="del_and_logs.sqlite",
+    )
+    client = _build_api_client(cfg, rpc=None)
+    try:
+        headers = _auth_headers(client)
+
+        p = client.post(
+            "/api/v1/llm/providers",
+            headers=headers,
+            json={
+                "name": "MultiRoleProv",
+                "base_url": "http://127.0.0.1:8001/v1",
+                "api_key": "k",
+                "model": "qwen-35b",
+            },
+        ).json()
+        pr_r = client.post(
+            "/api/v1/llm/prompts",
+            headers=headers,
+            json={
+                "profile": "r_p",
+                "version": "1",
+                "role": "reviewer",
+                "system_template": "Return JSON",
+                "user_template": "{{pair}}",
+                "required_vars": ["pair"],
+                "output_schema_version": "v1",
+            },
+        ).json()
+        pr_c = client.post(
+            "/api/v1/llm/prompts",
+            headers=headers,
+            json={
+                "profile": "c_p",
+                "version": "1",
+                "role": "critic",
+                "system_template": "Return Critic JSON",
+                "user_template": "{{pair}}",
+                "required_vars": ["pair"],
+                "output_schema_version": "critic_v1",
+            },
+        ).json()
+        assert (
+            client.put(
+                "/api/v1/llm/bindings/StratBoth/reviewer",
+                headers=headers,
+                json={"prompt_version_id": pr_r["id"], "provider_id": p["id"], "enabled": True},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                "/api/v1/llm/bindings/StratBoth/critic",
+                headers=headers,
+                json={"prompt_version_id": pr_c["id"], "provider_id": p["id"], "enabled": True},
+            ).status_code
+            == 200
+        )
+
+        del_resp = client.delete(f"/api/v1/llm/providers/{p['id']}", headers=headers)
+        assert del_resp.status_code == 409
+        msg = del_resp.json()["detail"]["message"]
+        assert "StratBoth/critic" in msg and "StratBoth/reviewer" in msg
+
+        bad_role = client.get("/api/v1/llm/logs?role=bogus", headers=headers)
+        assert bad_role.status_code == 422
+        bad_hd = client.get("/api/v1/llm/logs?human_decision=bogus", headers=headers)
+        assert bad_hd.status_code == 422
     finally:
         reset_llm_api_caches()

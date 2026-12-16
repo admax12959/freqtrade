@@ -1253,16 +1253,19 @@ class LLMStore:
             ).fetchone()
             if not row:
                 return False, "未找到指定的 Provider。"
-            bound = conn.execute(
+            bound_rows = conn.execute(
                 "SELECT quant_strategy, role FROM llm_strategy_bindings "
-                "WHERE provider_id = ? AND enabled = 1 LIMIT 1",
+                "WHERE provider_id = ? AND enabled = 1 "
+                "ORDER BY quant_strategy ASC, role ASC",
                 (provider_id,),
-            ).fetchone()
-            if bound:
-                strat_role = f"{bound['quant_strategy']}/{bound['role']}"
+            ).fetchall()
+            if bound_rows:
+                strat_roles = ", ".join(
+                    f"{b['quant_strategy']}/{b['role']}" for b in bound_rows
+                )
                 return (
                     False,
-                    f"该 Provider 正在被启用的策略绑定（{strat_role}）引用，不可删除。",
+                    f"该 Provider 正在被启用的策略绑定（{strat_roles}）引用，不可删除。",
                 )
             if row["is_active"]:
                 return False, "当前激活的 Provider 不可删除，请先切换激活其他 Provider。"
@@ -1790,7 +1793,7 @@ class LLMStore:
         err_total = 0
         for r in rows:
             ec = str(r["error_class"])
-            if ec != "NONE":
+            if ec not in ("NONE", "LOW_CONFIDENCE"):
                 err_total += 1
                 error_counts[ec] = error_counts.get(ec, 0) + 1
 

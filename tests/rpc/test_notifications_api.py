@@ -996,10 +996,10 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
                     "mode": "bot_app",
                     "application_id": "",
                     "bot_token_enc": "",
-                    "guild_id": "1581893105001693369",
-                    "channel_id": "1581893375949537400",
+                    "guild_id": "100000000000000001",
+                    "channel_id": "100000000000000002",
                     "alert_channel_id": "",
-                    "owner_id": "955100667528216627",
+                    "owner_id": "100000000000000003",
                     "webhook_url_enc": "",
                     "alert_webhook_url_enc": "",
                     "timeout": 10,
@@ -1176,7 +1176,7 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
             "enabled": True,
             "mode": "bot_app",
             "bot_token": "TEST_STYLE_TOKEN_123456",
-            "channel_id": "1581893375949537400",
+            "channel_id": "100000000000000002",
             "brief_style": "decision",
         },
         headers=_auth_headers(),
@@ -1223,7 +1223,7 @@ def test_partial_put_preserves_omitted_fields_telegram_validation_and_env_auth_u
             json={
                 "enabled": True,
                 "mode": "bot_app",
-                "channel_id": "1581893375949537400",
+                "channel_id": "100000000000000002",
                 "authorized_user_ids": ["111222333444555666"],
                 "brief_style": "pentagon",
                 "events": {
@@ -1244,7 +1244,7 @@ def test_partial_put_preserves_omitted_fields_telegram_validation_and_env_auth_u
         json={
             "enabled": True,
             "mode": "bot_app",
-            "channel_id": "1581893375949537400",
+            "channel_id": "100000000000000002",
         },
         headers=_auth_headers(),
     )
@@ -1261,7 +1261,7 @@ def test_partial_put_preserves_omitted_fields_telegram_validation_and_env_auth_u
         json={
             "enabled": True,
             "mode": "bot_app",
-            "channel_id": "1581893375949537400",
+            "channel_id": "100000000000000002",
             "events": {"protection_trigger": False},
         },
         headers=_auth_headers(),
@@ -1279,8 +1279,8 @@ def test_partial_put_preserves_omitted_fields_telegram_validation_and_env_auth_u
             f"{BASE_URI}/telegram",
             json={
                 "enabled": False,
-                "chat_id": "1314876364",
-                "authorized_users": ["1314876364"],
+                "chat_id": "100000001",
+                "authorized_users": ["100000001"],
                 "notification_settings": {
                     "status": "silent",
                     "strategy_msg": "off",
@@ -1295,14 +1295,14 @@ def test_partial_put_preserves_omitted_fields_telegram_validation_and_env_auth_u
         f"{BASE_URI}/telegram",
         json={
             "enabled": False,
-            "chat_id": "1314876364",
+            "chat_id": "100000001",
             "notification_settings": {"warning": "silent"},
         },
         headers=_auth_headers(),
     )
     assert r_t_partial.status_code == 200
     t_part = r_t_partial.json()["telegram"]
-    assert t_part["authorized_users"] == ["1314876364"]
+    assert t_part["authorized_users"] == ["100000001"]
     assert t_part["notification_settings"]["warning"] == "silent"
     assert t_part["notification_settings"]["status"] == "silent"
     assert t_part["notification_settings"]["strategy_msg"] == "off"
@@ -1320,15 +1320,15 @@ def test_partial_put_preserves_omitted_fields_telegram_validation_and_env_auth_u
 
     # 4. Startup env defaults fill authorized_users & authorized_user_ids for unstored channels
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:ENV_TOK")
-    monkeypatch.setenv("TELEGRAM_CHAT_ID", "1314876364")
-    monkeypatch.setenv("TELEGRAM_AUTHORIZED_USERS", "1314876364, 999888")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "100000001")
+    monkeypatch.setenv("TELEGRAM_AUTHORIZED_USERS", "100000001, 999888")
     monkeypatch.setenv("DISCORD_AUTHORIZED_USER_IDS", "111222333444555666")
     startup_conf = default_conf.copy()
     startup_conf["user_data_dir"] = tmp_path / "env_auth"
     startup_conf["telegram"] = {"enabled": True, "token": "", "chat_id": ""}
     startup_conf["discord"] = {"enabled": True}
     apply_stored_notifications_to_config(startup_conf)
-    assert startup_conf["telegram"]["authorized_users"] == ["1314876364", "999888"]
+    assert startup_conf["telegram"]["authorized_users"] == ["100000001", "999888"]
     assert startup_conf["discord"]["authorized_user_ids"] == ["111222333444555666"]
 
 
@@ -1347,7 +1347,7 @@ def test_discord_renders_five_newly_exposed_events_in_default_and_decision_style
         "enabled": True,
         "mode": "bot_app",
         "bot_token": "TEST_TOKEN_123456",
-        "channel_id": "1581893375949537400",
+        "channel_id": "100000000000000002",
         "entry": True,
         "entry_cancel": True,
         "exit": True,

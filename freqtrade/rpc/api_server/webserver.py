@@ -173,6 +173,9 @@ class ApiServer(RPCHandler):
         del ApiServer._rpc
         ApiBG.exchanges = {}
         ApiBG.jobs = {}
+        from freqtrade.rpc.api_server.api_llm import reset_llm_api_caches
+
+        reset_llm_api_caches()
         if self._server and not self._standalone:
             logger.info("Stopping API Server")
             # self._server.force_exit, self._server.should_exit = True, True
@@ -203,6 +206,7 @@ class ApiServer(RPCHandler):
         from freqtrade.rpc.api_server.api_background_tasks import router as api_bg_tasks
         from freqtrade.rpc.api_server.api_backtest import router as api_backtest
         from freqtrade.rpc.api_server.api_download_data import router as api_download_data
+        from freqtrade.rpc.api_server.api_llm import router as api_llm
         from freqtrade.rpc.api_server.api_pair_history import router as api_pair_history
         from freqtrade.rpc.api_server.api_pairlists import router as api_pairlists
         from freqtrade.rpc.api_server.api_trading import router as api_trading
@@ -211,6 +215,7 @@ class ApiServer(RPCHandler):
         from freqtrade.rpc.api_server.api_webserver import router as api_webserver
         from freqtrade.rpc.api_server.api_ws import router as ws_router
         from freqtrade.rpc.api_server.deps import is_trading_mode, is_webserver_mode
+        from freqtrade.rpc.api_server.llm_ui import router_llm_ui
         from freqtrade.rpc.api_server.web_ui import router_ui
 
         app.include_router(api_v1_public, prefix="/api/v1")
@@ -218,6 +223,11 @@ class ApiServer(RPCHandler):
         app.include_router(router_login, prefix="/api/v1", tags=["Auth"])
         app.include_router(
             api_v1,
+            prefix="/api/v1",
+            dependencies=[Depends(http_basic_or_jwt_token)],
+        )
+        app.include_router(
+            api_llm,
             prefix="/api/v1",
             dependencies=[Depends(http_basic_or_jwt_token)],
         )
@@ -275,6 +285,7 @@ class ApiServer(RPCHandler):
             dependencies=[Depends(http_basic_or_jwt_token), Depends(is_webserver_mode)],
         )
         app.include_router(ws_router, prefix="/api/v1")
+        app.include_router(router_llm_ui, prefix="/llm-ui")
         # UI Router MUST be last!
         app.include_router(router_ui, prefix="")
 

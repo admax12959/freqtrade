@@ -17,6 +17,7 @@ from freqtrade.constants import BuySell, Config, EntryExecuteMode, ExchangeConfi
 from freqtrade.data.converter import count_total_order_book
 from freqtrade.data.dataprovider import DataProvider
 from freqtrade.enums import (
+    TRADE_MODES,
     ExitCheckTuple,
     ExitType,
     MarginMode,
@@ -42,6 +43,7 @@ from freqtrade.exchange import (
 )
 from freqtrade.exchange.exchange_types import CcxtOrder
 from freqtrade.leverage.liquidation_price import update_liquidation_prices
+from freqtrade.llm.manager import LLMManager
 from freqtrade.misc import safe_value_fallback, safe_value_fallback2
 from freqtrade.mixins import LoggingMixin
 from freqtrade.persistence import Order, PairLocks, Trade, init_db
@@ -128,6 +130,9 @@ class FreqtradeBot(LoggingMixin):
             self.margin_mode: MarginMode = self.config.get("margin_mode", MarginMode.NONE)
             self.last_process: datetime | None = None
 
+            # Pre-initialize optional subsystems before RPCManager starts API/Telegram threads
+            self.llm: LLMManager | None = None
+
             # RPC runs in separate threads, can start handling external commands just after
             # initialization, even before Freqtradebot has a chance to start its throttling,
             # so anything in the Freqtradebot instance should be ready (initialized), including
@@ -151,6 +156,13 @@ class FreqtradeBot(LoggingMixin):
                 if self.config.get("external_message_consumer", {}).get("enabled", False)
                 else None
             )
+
+            # Init native LLMManager only in live/dry-run trading modes when enabled
+            if (
+                self.config.get("llm", {}).get("enabled", False)
+                and self.config.get("runmode") in TRADE_MODES
+            ):
+                self.llm = LLMManager(self.config, self.dataprovider, rpc=self.rpc)
 
             logger.info("Starting initial pairlist refresh")
             with MeasureTime(
@@ -217,6 +229,10 @@ class FreqtradeBot(LoggingMixin):
             self.cleanup()
             raise e from e
 
+    def _link_llm_trade(self, pair: str, trade: Trade, pos_adjust: bool) -> None:
+        if self.llm is not None and not pos_adjust and trade.id is not None:
+            self.llm.link_trade(pair, trade.id)
+
     def notify_status(self, msg: str, msg_type=RPCMessageType.STATUS) -> None:
         """
         Public method for users of this class (worker, etc.) to send notifications
@@ -250,6 +266,8 @@ class FreqtradeBot(LoggingMixin):
             self.rpc.cleanup()
         if hasattr(self, "emc") and self.emc:
             self.emc.shutdown()
+        if (llm := getattr(self, "llm", None)) is not None:
+            llm.shutdown()
         if getattr(self, "dataprovider", None):
             self.dataprovider.close()
         if getattr(self, "exchange", None):
@@ -338,6 +356,13 @@ class FreqtradeBot(LoggingMixin):
 
         with self._measure_execution:
             self.strategy.analyze(self.active_pair_whitelist)
+
+        if self.llm is not None:
+            self.llm.enqueue_pairs(
+                self.active_pair_whitelist,
+                self.strategy.timeframe,
+                open_trades=trades,
+            )
 
         with self._exit_lock:
             # Check for exchange cancellations, timeouts and user requested replace
@@ -1236,6 +1261,8 @@ class FreqtradeBot(LoggingMixin):
         trade.recalc_trade_from_orders()
         Trade.session.add(trade)
         Trade.commit()
+
+        self._link_llm_trade(pair, trade, pos_adjust)
 
         # Updating wallets
         self.wallets.update()

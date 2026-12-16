@@ -1832,3 +1832,28 @@ class RPC:
 
     def _get_market_direction(self) -> MarketDirection:
         return self._freqtrade.strategy.market_direction
+
+    def _rpc_llm_status(self) -> dict[str, Any]:
+        llm = getattr(self._freqtrade, "llm", None)
+        if llm is None:
+            raise RPCException("LLM 模块未启用或正在初始化中。")
+        return llm.get_status().model_dump()
+
+    def _rpc_llm_health(self) -> dict[str, Any]:
+        llm = getattr(self._freqtrade, "llm", None)
+        if llm is None:
+            raise RPCException("LLM 模块未启用或正在初始化中。")
+        return llm.probe_active_provider_sync()
+
+    def _rpc_llm_reload(self) -> dict[str, Any]:
+        llm = getattr(self._freqtrade, "llm", None)
+        if llm is None:
+            raise RPCException("LLM 模块未启用或正在初始化中。")
+        prov, prompt = llm.reload_active_state()
+        return {
+            "status": "ok",
+            "active_provider": prov.name if prov else None,
+            "active_model": prov.model if prov else None,
+            "active_prompt": f"{prompt.profile}@{prompt.version}" if prompt else None,
+            "prompt_hash": prompt.prompt_hash if prompt else None,
+        }

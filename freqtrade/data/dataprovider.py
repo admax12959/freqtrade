@@ -7,6 +7,7 @@ Common Interface for bot and strategy to access data.
 
 import logging
 from collections import deque
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from freqtrade.enums import CandleType, MarginMode, RPCMessageType, RunMode, Tra
 from freqtrade.exceptions import ExchangeError, OperationalException
 from freqtrade.exchange import Exchange, timeframe_to_prev_date, timeframe_to_seconds
 from freqtrade.exchange.exchange_types import FundingRate, OrderBook
+from freqtrade.llm.types import ErrorClass, LLMDecision
 from freqtrade.misc import append_candles_to_dataframe
 from freqtrade.rpc import RPCManager
 from freqtrade.rpc.rpc_types import RPCAnalyzedDFMsg
@@ -78,6 +80,12 @@ class DataProvider:
 
         self.producers = self._config.get("external_message_consumer", {}).get("producers", [])
         self.external_data_enabled = len(self.producers) > 0
+        # Lock-free copy-on-write snapshot store (pickle-safe for Hyperopt/Backtesting).
+        self.__llm_decisions: dict[str, LLMDecision] = {}
+        self.__llm_ttl_secs: float = float(
+            self._config.get("llm", {}).get("decision_ttl_secs", 300.0)
+        )
+        self.__llm_gate_recorder: Callable[..., None] | None = None
 
     def _set_dataframe_max_index(self, pair: str, limit_index: int):
         """
@@ -835,3 +843,83 @@ class DataProvider:
         :param exchange_name: Informative exchange name - None for the trading exchange.
         """
         return self._get_exchange(exchange_name).get_option("funding_fee_timeframe")
+
+    # --- Native LLM Snapshot Seam (O(1) lock-free CoW, pickle-safe) ---
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Strip non-picklable live LLM callback when DataProvider is serialized."""
+        state = self.__dict__.copy()
+        state["_DataProvider__llm_gate_recorder"] = None
+        return state
+
+    def _set_llm_ttl(self, ttl_secs: float) -> None:
+        self.__llm_ttl_secs = max(1.0, float(ttl_secs))
+
+    def _set_llm_gate_recorder(self, recorder: Callable[..., None] | None) -> None:
+        self.__llm_gate_recorder = recorder
+
+    def _set_llm_decision(self, pair: str, decision: LLMDecision) -> None:
+        """Atomically replace snapshot map so readers and picklers never need a Lock."""
+        self.__llm_decisions = {**self.__llm_decisions, pair: decision}
+
+    def _get_all_llm_decisions(self) -> dict[str, LLMDecision]:
+        return self.__llm_decisions
+
+    def get_llm_decision(
+        self,
+        pair: str,
+        max_age_secs: float | None = None,
+    ) -> LLMDecision:
+        """Return latest typed LLMDecision for `pair` in O(1) without network I/O.
+
+        Always degrades safely to action='hold', is_actionable=False when missing, stale,
+        or outside LIVE/DRY_RUN modes (zero lookahead leakage in Backtesting/Hyperopt).
+        """
+        if self.runmode not in (RunMode.LIVE, RunMode.DRY_RUN):
+            return LLMDecision.degraded(
+                pair=pair,
+                error_class=ErrorClass.UNAVAILABLE,
+                reason="非实盘/Dry-Run 模式, 已禁用在线 LLM 调用。",
+            )
+
+        dec = self.__llm_decisions.get(pair)
+        if dec is None:
+            return LLMDecision.degraded(
+                pair=pair,
+                error_class=ErrorClass.UNAVAILABLE,
+                reason="尚未收到该交易对的 LLM 决策缓存。",
+            )
+
+        ttl = self.__llm_ttl_secs if max_age_secs is None else max_age_secs
+        if not dec.is_fresh(ttl):
+            return LLMDecision.degraded(
+                pair=pair,
+                error_class=ErrorClass.STALE_TTL,
+                reason=f"LLM 决策已过期 ({dec.age_secs():.1f}s > TTL {ttl:.1f}s)。",
+                trace_id=dec.trace_id,
+                candle_ts=dec.candle_ts,
+                prompt_version=dec.prompt_version,
+                prompt_hash=dec.prompt_hash,
+                provider_id=dec.provider_id,
+            )
+        return dec
+
+    def record_llm_gate_outcome(
+        self,
+        trace_id: str,
+        *,
+        gate_outcome: str,
+        was_entry_candidate: bool = True,
+        candidate_side: str = "",
+        ref_price: float | None = None,
+    ) -> None:
+        """Non-blocking callback recording entry gate outcomes into llm_audit_logs."""
+        recorder = self.__llm_gate_recorder
+        if recorder is not None and trace_id:
+            recorder(
+                trace_id,
+                gate_outcome=gate_outcome,
+                was_entry_candidate=was_entry_candidate,
+                candidate_side=candidate_side,
+                ref_price=ref_price,
+            )

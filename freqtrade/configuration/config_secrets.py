@@ -24,6 +24,7 @@ _SENSITIVE_KEYS = [
     "api_server.ws_token",
     "webhook.url",
     "coingecko.api_key",
+    "llm.api_key",
     # ccxt credentials (requiredCredentials) - ccxt also accepts snake_case variants
     *[
         f"exchange.{ccxt_section}.{key}"

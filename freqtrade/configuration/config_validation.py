@@ -16,7 +16,7 @@ from freqtrade.config_schema.config_schema import (
 )
 from freqtrade.configuration.deprecated_settings import process_deprecated_setting
 from freqtrade.constants import UNLIMITED_STAKE_AMOUNT
-from freqtrade.enums import RunMode, TradingMode
+from freqtrade.enums import TRADE_MODES, RunMode, TradingMode
 from freqtrade.exceptions import ConfigurationError
 
 
@@ -90,6 +90,7 @@ def validate_config_consistency(conf: dict[str, Any], *, preliminary: bool = Fal
     _validate_freqai_backtest(conf)
     _validate_freqai_include_timeframes(conf, preliminary=preliminary)
     _validate_consumers(conf)
+    _validate_llm(conf, preliminary=preliminary)
     validate_migrated_strategy_settings(conf)
     _validate_orderflow(conf)
     _validate_demo_trading(conf)
@@ -409,6 +410,37 @@ def _validate_orderflow(conf: dict[str, Any]) -> None:
 def _validate_demo_trading(conf: dict[str, Any]) -> None:
     if conf.get("exchange", {}).get("demo_trading", False) and conf.get("dry_run", False):
         raise ConfigurationError("Demo trading cannot be used together with dry_run.")
+
+
+def _validate_llm(conf: dict[str, Any], *, preliminary: bool = False) -> None:
+    llm_conf = conf.get("llm", {})
+    if not llm_conf.get("enabled", False):
+        return
+
+    connect_t = float(llm_conf.get("timeout_connect_s", 3.0))
+    read_t = float(llm_conf.get("timeout_read_s", 15.0))
+    if connect_t >= read_t:
+        raise ConfigurationError("llm.timeout_connect_s 必须严格小于 llm.timeout_read_s。")
+
+    if llm_conf.get("consume_in_dataframe", False) and conf.get("process_only_new_candles", True):
+        logger.warning(
+            "检测到 llm.consume_in_dataframe=True 且 process_only_new_candles=True: "
+            "异步 LLM 响应在 populate_entry_trend 中会滞后一根 K 线, 建议在 tick 回调"
+            "(confirm_trade_entry/custom_exit) 中读取决策或设置 process_only_new_candles=False。"
+        )
+
+    if preliminary or conf.get("runmode") not in TRADE_MODES:
+        return
+
+    base_url = llm_conf.get("base_url")
+    if base_url:
+        from freqtrade.llm.manager import build_ssrf_policy
+        from freqtrade.llm.ssrf import SSRFBlockedError, validate_url_static
+
+        try:
+            validate_url_static(str(base_url), build_ssrf_policy(conf))
+        except SSRFBlockedError as exc:
+            raise ConfigurationError(f"llm.base_url 校验未通过: {exc}") from exc
 
 
 def _strategy_settings(conf: dict[str, Any]) -> None:

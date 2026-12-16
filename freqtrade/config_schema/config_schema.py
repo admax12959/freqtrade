@@ -589,6 +589,16 @@ CONF_SCHEMA = {
             "description": "Configuration for external message consumer.",
             "$ref": "#/definitions/external_message_consumer",
         },
+        "locale": {
+            "description": "User interface and CLI/Telegram locale.",
+            "type": "string",
+            "enum": ["en", "zh-CN"],
+            "default": "en",
+        },
+        "llm": {
+            "description": "Configuration for native LLM / Qwen decision subsystem.",
+            "$ref": "#/definitions/llm",
+        },
         "experimental": {
             "description": "Experimental configuration.",
             "type": "object",
@@ -1246,6 +1256,197 @@ CONF_SCHEMA = {
                 },
             },
             "required": ["producers"],
+        },
+        "llm": {
+            "description": "Configuration for native LLM / Qwen trading decision subsystem.",
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "description": "Whether the native LLM subsystem is enabled.",
+                    "type": "boolean",
+                    "default": False,
+                },
+                "provider_name": {
+                    "description": "Display name of the default seeded LLM Provider.",
+                    "type": "string",
+                },
+                "base_url": {
+                    "description": "Default OpenAI-compatible base URL (e.g. http://127.0.0.1:8001/v1).",
+                    "type": "string",
+                },
+                "api_key": {
+                    "description": (
+                        "Optional API key for default seeded Provider "
+                        "(empty for keyless local servers)."
+                    ),
+                    "type": "string",
+                },
+                "model": {
+                    "description": "Default model identifier.",
+                    "type": "string",
+                },
+                "role_slot": {
+                    "description": "Provider role slot (fast, reasoning, eval).",
+                    "type": "string",
+                    "enum": ["fast", "reasoning", "eval"],
+                    "default": "fast",
+                },
+                "prompt_dir": {
+                    "description": "Directory containing versioned Prompt bundles.",
+                    "type": "string",
+                },
+                "active_prompt": {
+                    "description": "Default active Prompt profile directory name.",
+                    "type": "string",
+                    "default": "binance_perps_v1",
+                },
+                "audit_db_path": {
+                    "description": "Path to dedicated WAL SQLite store for LLM logs/configs/evals.",
+                    "type": "string",
+                },
+                "master_key_path": {
+                    "description": (
+                        "Path to local 0600 Fernet keyfile (fallback when env var is unset)."
+                    ),
+                    "type": "string",
+                },
+                "master_key_env": {
+                    "description": "Environment variable name providing LLM encryption master key.",
+                    "type": "string",
+                    "default": "FREQTRADE_LLM_MASTER_KEY",
+                },
+                "decision_ttl_secs": {
+                    "description": "Maximum decision age in seconds before degrading to STALE_TTL.",
+                    "type": "number",
+                    "minimum": 5,
+                    "default": 300,
+                },
+                "min_refresh_secs": {
+                    "description": "Optional minimum intra-candle refresh interval in seconds.",
+                    "type": ["number", "null"],
+                    "minimum": 5,
+                },
+                "min_confidence": {
+                    "description": "Minimum decision confidence required to remain actionable.",
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "default": 0.55,
+                },
+                "response_format_mode": {
+                    "description": "OpenAI-compatible structured output mode.",
+                    "type": "string",
+                    "enum": ["json_schema", "json_object", "none"],
+                    "default": "json_schema",
+                },
+                "send_chat_template_kwargs": {
+                    "description": "Whether to send Qwen chat_template_kwargs.enable_thinking.",
+                    "type": "boolean",
+                    "default": True,
+                },
+                "timeout_connect_s": {
+                    "description": "HTTP connect timeout in seconds.",
+                    "type": "number",
+                    "minimum": 0.2,
+                    "maximum": 30.0,
+                    "default": 3.0,
+                },
+                "timeout_read_s": {
+                    "description": "HTTP read timeout in seconds.",
+                    "type": "number",
+                    "minimum": 0.5,
+                    "maximum": 120.0,
+                    "default": 15.0,
+                },
+                "max_tokens": {
+                    "description": "Maximum completion tokens.",
+                    "type": "integer",
+                    "minimum": 32,
+                    "maximum": 8192,
+                    "default": 512,
+                },
+                "max_concurrency": {
+                    "description": "Maximum concurrent live LLM inference requests.",
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4,
+                    "default": 2,
+                },
+                "rpm_limit": {
+                    "description": "Sliding-window requests per minute limit.",
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 60,
+                },
+                "daily_token_limit": {
+                    "description": "UTC-day total token budget.",
+                    "type": "integer",
+                    "minimum": 1000,
+                    "default": 2000000,
+                },
+                "circuit_failure_threshold": {
+                    "description": "Consecutive failures before tripping the circuit breaker OPEN.",
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 3,
+                },
+                "circuit_cooldown_secs": {
+                    "description": "Seconds before an OPEN circuit transitions to HALF_OPEN.",
+                    "type": "number",
+                    "minimum": 5,
+                    "default": 60,
+                },
+                "alert_cooldown_secs": {
+                    "description": "Cooldown seconds between identical LLM RPC WARNING alerts.",
+                    "type": "number",
+                    "minimum": 10,
+                    "default": 900,
+                },
+                "allowed_url_patterns": {
+                    "description": (
+                        "Config-only allowlist of fnmatch URL patterns for SSRF protection."
+                    ),
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "allow_private_urls": {
+                    "description": "Whether private RFC1918/ULA IPs are allowed when allowlisted.",
+                    "type": "boolean",
+                    "default": False,
+                },
+                "allow_shared_live_provider": {
+                    "description": (
+                        "Allow offline EvalRunner to share the active live Provider URL."
+                    ),
+                    "type": "boolean",
+                    "default": False,
+                },
+                "eval_min_delay_secs": {
+                    "description": "Minimum delay between offline EvalRunner requests in seconds.",
+                    "type": "number",
+                    "minimum": 0.0,
+                    "default": 2.0,
+                },
+                "consume_in_dataframe": {
+                    "description": (
+                        "Set true if strategy consumes LLM decisions inside populate_entry_trend."
+                    ),
+                    "type": "boolean",
+                    "default": False,
+                },
+                "max_audit_rows": {
+                    "description": "Maximum rows retained in llm_audit_logs.",
+                    "type": "integer",
+                    "minimum": 1000,
+                    "default": 50000,
+                },
+                "audit_retention_days": {
+                    "description": "Maximum retention days for llm_audit_logs.",
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 90,
+                },
+            },
         },
         "freqai": {
             "type": "object",

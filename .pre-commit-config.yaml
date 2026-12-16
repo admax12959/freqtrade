@@ -19,7 +19,7 @@ repos:
     hooks:
       - id: mypy
         language: python
-        exclude: build_helpers
+        exclude: ^(build_helpers|freqtrade/ui)/
         additional_dependencies:
           - types-cachetools==7.0.0.20260713
           - types-filelock==3.2.7
@@ -44,16 +44,19 @@ repos:
         exclude: |
             (?x)^(
                 tests/.*|
+                freqtrade/ui/dist/.*|
                 .*\.svg|
                 .*\.yml|
                 .*\.json
             )$
       - id: mixed-line-ending
+        exclude: ^freqtrade/ui/dist/.*$
       - id: debug-statements
       - id: check-ast
       - id: trailing-whitespace
         exclude: |
           (?x)^(
+                freqtrade/ui/dist/.*|
                 .*\.md
             )$
 

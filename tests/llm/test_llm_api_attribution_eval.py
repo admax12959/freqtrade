@@ -20,7 +20,7 @@ from freqtrade.llm.types import EvalRunCreate, PromptCreate, ProviderCreate
 from freqtrade.rpc.api_server.api_auth import http_basic_or_jwt_token, router_login
 from freqtrade.rpc.api_server.api_llm import reset_llm_api_caches
 from freqtrade.rpc.api_server.api_llm import router as api_llm
-from freqtrade.rpc.api_server.llm_ui import router_llm_ui
+from freqtrade.rpc.api_server.web_ui import router_ui
 from freqtrade.rpc.api_server.webserver import ApiServer
 
 
@@ -34,7 +34,7 @@ def _build_test_app(config: dict) -> TestClient:
         prefix="/api/v1",
         dependencies=[Depends(http_basic_or_jwt_token)],
     )
-    app.include_router(router_llm_ui, prefix="/llm-ui")
+    app.include_router(router_ui, prefix="")
     return TestClient(app)
 
 
@@ -172,11 +172,16 @@ def test_api_llm_full_contract_auth_and_ui_traversal_guard(tmp_path):
         assert logs.status_code == 200
         assert logs.json() == {"total": 0, "items": []}
 
-        # /llm-ui serves page and blocks traversal
+        # /llm-ui redirects to /llm/logs and blocks traversal
+        ui_redirect = client.get("/llm-ui", follow_redirects=False)
+        assert ui_redirect.status_code == 307
+        assert ui_redirect.headers["location"] == "/llm/logs"
         ui_root = client.get("/llm-ui")
         assert ui_root.status_code == 200
-        assert client.get("/llm-ui/../../etc/passwd").status_code == 404
+        assert "text/html" in ui_root.headers.get("content-type", "")
+        assert client.get("/llm-ui/%2e%2e/%2e%2e/etc/passwd").status_code == 404
         assert client.get("/llm-ui/.env").status_code == 404
+        assert "root:" not in client.get("/llm-ui/../../etc/passwd").text
     finally:
         reset_llm_api_caches()
 

@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from typing import get_args
-from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock
 from zipfile import ZipFile
 
 import pandas as pd
@@ -170,35 +170,52 @@ def test_api_not_found(botclient):
     assert rc.json() == {"detail": "Not Found"}
 
 
-def test_api_ui_fallback(botclient, mocker):
+def test_api_ui_fallback(botclient):
     _ftbot, client = botclient
 
     rc = client_get(client, "/favicon.ico")
     assert rc.status_code == 200
 
+    # Removed legacy fallback file and missing static assets return 404
     rc = client_get(client, "/fallback_file.html")
-    assert rc.status_code == 200
-    assert "`freqtrade install-ui`" in rc.text
-
-    # Forwarded to fallback_html or index.html (depending if it's installed or not)
-    rc = client_get(client, "/something")
-    assert rc.status_code == 200
+    assert rc.status_code == 404
 
     rc = client_get(client, "/something.js")
-    assert rc.status_code == 200
+    assert rc.status_code == 404
 
-    # Test directory traversal without mock
-    rc = client_get(client, "%2F%2F%2Fetc/passwd")
-    assert rc.status_code == 200
-    # Allow both fallback or real UI
-    assert "`freqtrade install-ui`" in rc.text or "<!DOCTYPE html>" in rc.text
+    # SPA routes return index.html (or unbuilt HTML fallback) with no-store
+    for spa_route in ("/", "/something", "/trade", "/charts", "/backtest", "/llm/logs"):
+        rc = client_get(client, spa_route)
+        assert rc.status_code == 200
+        assert "text/html" in rc.headers.get("content-type", "")
+        assert rc.headers.get("cache-control") == "no-store"
 
-    for test_string in ["%2F%2F%2Fetc/passwd", "assets%2F..%2F..%2F..%2Fdeps.py"]:
-        with patch.object(Path, "is_file", MagicMock(side_effect=[True, False])):
-            rc = client_get(client, test_string)
-            assert rc.status_code == 200
+    # Legacy /llm-ui bookmark redirects cleanly to /llm/logs
+    redir = client.get("/llm-ui", follow_redirects=False)
+    assert redir.status_code == 307
+    assert redir.headers["location"] == "/llm/logs"
 
-            assert "`freqtrade install-ui`" in rc.text
+    redir_prompts = client.get("/llm-ui/prompts", follow_redirects=False)
+    assert redir_prompts.status_code == 307
+    assert redir_prompts.headers["location"] == "/llm/prompts"
+
+    # Directory traversal & hidden files are blocked with 404 and never leak host files
+    for payload in (
+        "/%2F%2F%2Fetc/passwd",
+        "/assets/%2e%2e/%2e%2e/deps.py",
+        "/%2e%2e/%2e%2e/pyproject.toml",
+        "/llm-ui/%2e%2e/%2e%2e/etc/passwd",
+        "/llm-ui/.env",
+        "/.env",
+    ):
+        rc = client.get(payload, follow_redirects=False)
+        assert rc.status_code == 404
+        assert "root:" not in rc.text
+        assert "[project]" not in rc.text
+
+    # Client-normalized traversal never leaks host files
+    rc_norm = client.get("/llm-ui/../../etc/passwd")
+    assert "root:" not in rc_norm.text
 
 
 def test_api_ui_version(botclient, mocker):

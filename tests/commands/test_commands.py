@@ -763,34 +763,30 @@ def test_start_new_strategy_no_arg():
         start_new_strategy(get_args(args))
 
 
-def test_start_install_ui(mocker):
+def test_start_install_ui(mocker, caplog):
     clean_mock = mocker.patch("freqtrade.commands.deploy_ui.clean_ui_subdir")
-    get_url_mock = mocker.patch(
-        "freqtrade.commands.deploy_ui.get_ui_download_url",
-        return_value=("https://example.com/whatever", "0.0.1"),
-    )
+    get_url_mock = mocker.patch("freqtrade.commands.deploy_ui.get_ui_download_url")
     download_mock = mocker.patch("freqtrade.commands.deploy_ui.download_and_install_ui")
-    mocker.patch("freqtrade.commands.deploy_ui.read_ui_version", return_value=None)
-    args = [
-        "install-ui",
-    ]
-    start_install_ui(get_args(args))
-    assert clean_mock.call_count == 1
-    assert get_url_mock.call_count == 1
-    assert download_mock.call_count == 1
+    mocker.patch("freqtrade.commands.deploy_ui.read_ui_version", return_value="2026.1")
 
-    clean_mock.reset_mock()
-    get_url_mock.reset_mock()
-    download_mock.reset_mock()
-
-    args = [
-        "install-ui",
-        "--erase",
-    ]
-    start_install_ui(get_args(args))
-    assert clean_mock.call_count == 1
-    assert get_url_mock.call_count == 1
+    start_install_ui(get_args(["install-ui"]))
+    assert clean_mock.call_count == 0
+    assert get_url_mock.call_count == 0
     assert download_mock.call_count == 0
+    assert log_has_re(r"Unified Freqtrade UI is already bundled", caplog)
+
+    caplog.clear()
+    start_install_ui(get_args(["install-ui", "--erase"]))
+    assert clean_mock.call_count == 0
+    assert get_url_mock.call_count == 0
+    assert download_mock.call_count == 0
+    assert log_has_re(r"Unified Freqtrade UI is bundled.*is not erased by `install-ui`", caplog)
+
+    caplog.clear()
+    mocker.patch("freqtrade.commands.deploy_ui.read_ui_version", return_value=None)
+    mocker.patch("freqtrade.commands.deploy_commands.Path.is_file", return_value=False)
+    start_install_ui(get_args(["install-ui"]))
+    assert log_has_re(r"Unified Freqtrade UI assets were not found", caplog)
 
 
 def test_clean_ui_subdir(mocker, tmp_path, caplog):

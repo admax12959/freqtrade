@@ -105,27 +105,27 @@ def start_new_strategy(args: dict[str, Any]) -> None:
 
 
 def start_install_ui(args: dict[str, Any]) -> None:
-    from freqtrade.commands.deploy_ui import (
-        clean_ui_subdir,
-        download_and_install_ui,
-        get_ui_download_url,
-        read_ui_version,
-    )
+    from freqtrade import __version__
+    from freqtrade.commands.deploy_ui import read_ui_version
 
-    dest_folder = Path(__file__).parents[1] / "rpc/api_server/ui/installed/"
-    # First make sure the assets are removed.
-    dl_url, latest_version = get_ui_download_url(
-        args.get("ui_version"), args.get("ui_prerelease", False)
-    )
+    dest_folder = Path(__file__).parents[1] / "ui" / "dist"
+    index_file = dest_folder / "index.html"
+    curr_version = read_ui_version(dest_folder) or (__version__ if index_file.is_file() else None)
 
-    curr_version = read_ui_version(dest_folder)
-    if curr_version == latest_version and not args.get("erase_ui_only"):
-        logger.info(f"UI already up-to-date, FreqUI Version {curr_version}.")
+    if args.get("erase_ui_only"):
+        logger.info(
+            "Unified Freqtrade UI is bundled at `freqtrade/ui/dist/` and is not erased by "
+            "`install-ui`. Rebuild it with `cd freqtrade/ui && npm ci && npm run build`."
+        )
         return
 
-    clean_ui_subdir(dest_folder)
-    if args.get("erase_ui_only"):
-        logger.info("Erased UI directory content. Not downloading new version.")
+    if curr_version:
+        logger.info(
+            f"Unified Freqtrade UI is already bundled (version {curr_version}) at `{dest_folder}`. "
+            "No external FreqUI download is required."
+        )
     else:
-        # Download a new version
-        download_and_install_ui(dest_folder, dl_url, latest_version)
+        logger.warning(
+            f"Unified Freqtrade UI assets were not found at `{dest_folder}`. "
+            "Build them with `cd freqtrade/ui && npm ci && npm run build`."
+        )

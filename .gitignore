@@ -14,7 +14,7 @@ user_data/models/*
 user_data/notebooks/*
 freqtrade-plot.html
 freqtrade-profit-plot.html
-freqtrade/rpc/api_server/ui/*
+freqtrade/ui/node_modules/
 
 # Macos related
 .DS_Store
@@ -137,9 +137,9 @@ user_data/logs/
 user_data/data/
 user_data/config*.json
 
-# Track LLM UI dist and default Binance Perps prompt/strategy/example config
-!freqtrade/llm/ui/dist/
-!freqtrade/llm/ui/dist/**
+# Track unified UI dist and default Binance Perps prompt/strategy/example config
+!freqtrade/ui/dist/
+!freqtrade/ui/dist/**
 !user_data/llm_prompts/
 !user_data/llm_prompts/binance_perps_v1/
 !user_data/llm_prompts/binance_perps_v1/**

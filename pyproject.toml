@@ -155,8 +155,11 @@ zip-safe = false
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["freqtrade*"]
-exclude = ["tests", "tests.*", "user_data", "user_data*"]
+exclude = ["tests", "tests.*", "user_data", "user_data*", "freqtrade.ui", "freqtrade.ui.*"]
 namespaces = true
+
+[tool.setuptools.package-data]
+freqtrade = ["ui/dist/**/*"]
 
 [tool.setuptools.dynamic]
 version = {attr = "freqtrade.__version__"}
@@ -182,6 +185,7 @@ warn_unused_ignores = true
 exclude = [
     '^build_helpers\.py$',
     '^ft_client/build/.*$',
+    '^freqtrade/ui/.*$',
 ]
 
 [[tool.mypy.overrides]]
@@ -203,6 +207,7 @@ exclude = [
   "build_helpers/*.py",
   "ft_client/build/*",
   "build/*",
+  "freqtrade/ui",
 ]
 ignore = ["freqtrade/vendor/**"]
 pythonPlatform = "All"
@@ -238,7 +243,7 @@ ccxt = false
 [tool.ruff]
 line-length = 100
 # TODO: markdown files should be linted.
-extend-exclude = [".env", ".venv", "*.md"]
+extend-exclude = [".env", ".venv", "*.md", "freqtrade/ui"]
 
 [tool.ruff.lint]
 extend-select = [
@@ -337,8 +342,9 @@ exclude = [
     "user_data",
     ".venv",
     ".env",
+    "freqtrade/ui",
 ]
 
 [tool.codespell]
 ignore-words-list = "coo,fo,strat,zar,selectin,dependant"
-skip="*.svg,./user_data,freqtrade/rpc/api_server/ui/installed,freqtrade/exchange/*.json"
+skip="*.svg,./user_data,./freqtrade/ui/dist,freqtrade/ui/dist,./freqtrade/ui/node_modules,freqtrade/ui/node_modules,./freqtrade/ui/package-lock.json,freqtrade/ui/package-lock.json,freqtrade/exchange/*.json"

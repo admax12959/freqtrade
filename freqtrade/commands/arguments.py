@@ -1,6 +1,6 @@
 """This module contains the argument manager class"""
 
-from argparse import ArgumentParser, Namespace, _ArgumentGroup
+from argparse import SUPPRESS, ArgumentParser, Namespace, _ArgumentGroup
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
@@ -8,6 +8,7 @@ from typing import Any
 
 from freqtrade.commands.cli_options import AVAILABLE_CLI_OPTIONS
 from freqtrade.constants import DEFAULT_CONFIG
+from freqtrade.i18n import resolve_locale, t
 
 
 ARGS_COMMON = [
@@ -351,12 +352,15 @@ class Arguments:
         return parsed_arg
 
     def _build_args(self, optionlist: list[str], parser: ArgumentParser | _ArgumentGroup) -> None:
+        locale = resolve_locale()
         for val in optionlist:
             opt = AVAILABLE_CLI_OPTIONS[val]
             options = deepcopy(opt.kwargs)
             help_text = options.pop("help", None)
             if opt.fthelp and isinstance(opt.fthelp, dict) and hasattr(parser, "prog"):
                 help_text = opt.fthelp.get(parser.prog, help_text)
+            if help_text is not None and help_text is not SUPPRESS and locale == "zh-CN":
+                help_text = t(f"cli.opt.{val}", locale=locale, default=help_text)
             parser.add_argument(*opt.cli, dest=val, help=help_text, **options)
 
     def _build_subcommands(self) -> None:
@@ -364,18 +368,32 @@ class Arguments:
         Builds and attaches all subcommands.
         :return: None
         """
+        locale = resolve_locale()
+
+        def sub_help(name: str, default: str) -> str:
+            return t(f"cli.subcmd.{name}", locale=locale, default=default)
+
         # Build shared arguments (as group Common Options)
         _common_parser = ArgumentParser(add_help=False)
-        group = _common_parser.add_argument_group("Common arguments")
+        group = _common_parser.add_argument_group(
+            t("cli.group.common", locale=locale, default="Common arguments")
+        )
         self._build_args(optionlist=ARGS_COMMON, parser=group)
 
         _strategy_parser = ArgumentParser(add_help=False)
-        strategy_group = _strategy_parser.add_argument_group("Strategy arguments")
+        strategy_group = _strategy_parser.add_argument_group(
+            t("cli.group.strategy", locale=locale, default="Strategy arguments")
+        )
         self._build_args(optionlist=ARGS_STRATEGY, parser=strategy_group)
 
         # Build main command
         self.parser = ArgumentParser(
-            prog="freqtrade", description="Free, open source crypto trading bot"
+            prog="freqtrade",
+            description=t(
+                "cli.description",
+                locale=locale,
+                default="Free, open source crypto trading bot",
+            ),
         )
         self._build_args(optionlist=ARGS_MAIN, parser=self.parser)
 
@@ -423,7 +441,9 @@ class Arguments:
 
         # Add trade subcommand
         trade_cmd = subparsers.add_parser(
-            "trade", help="Trade module.", parents=[_common_parser, _strategy_parser]
+            "trade",
+            help=sub_help("trade", "Trade module."),
+            parents=[_common_parser, _strategy_parser],
         )
         trade_cmd.set_defaults(func=start_trading)
         self._build_args(optionlist=ARGS_TRADE, parser=trade_cmd)
@@ -431,7 +451,7 @@ class Arguments:
         # add create-userdir subcommand
         create_userdir_cmd = subparsers.add_parser(
             "create-userdir",
-            help="Create user-data directory.",
+            help=sub_help("create-userdir", "Create user-data directory."),
         )
         create_userdir_cmd.set_defaults(func=start_create_userdir)
         self._build_args(optionlist=ARGS_CREATE_USERDIR, parser=create_userdir_cmd)
@@ -439,7 +459,7 @@ class Arguments:
         # add new-config subcommand
         build_config_cmd = subparsers.add_parser(
             "new-config",
-            help="Create new config",
+            help=sub_help("new-config", "Create new config"),
         )
         build_config_cmd.set_defaults(func=start_new_config)
         self._build_args(optionlist=ARGS_BUILD_CONFIG, parser=build_config_cmd)
@@ -447,7 +467,7 @@ class Arguments:
         # add show-config subcommand
         show_config_cmd = subparsers.add_parser(
             "show-config",
-            help="Show resolved config",
+            help=sub_help("show-config", "Show resolved config"),
         )
         show_config_cmd.set_defaults(func=start_show_config)
         self._build_args(optionlist=ARGS_SHOW_CONFIG, parser=show_config_cmd)
@@ -455,7 +475,7 @@ class Arguments:
         # add new-strategy subcommand
         build_strategy_cmd = subparsers.add_parser(
             "new-strategy",
-            help="Create new strategy",
+            help=sub_help("new-strategy", "Create new strategy"),
         )
         build_strategy_cmd.set_defaults(func=start_new_strategy)
         self._build_args(optionlist=ARGS_BUILD_STRATEGY, parser=build_strategy_cmd)
@@ -463,7 +483,7 @@ class Arguments:
         # Add download-data subcommand
         download_data_cmd = subparsers.add_parser(
             "download-data",
-            help="Download backtesting data.",
+            help=sub_help("download-data", "Download backtesting data."),
             parents=[_common_parser],
         )
         download_data_cmd.set_defaults(func=start_download_data)
@@ -472,7 +492,9 @@ class Arguments:
         # Add convert-data subcommand
         convert_data_cmd = subparsers.add_parser(
             "convert-data",
-            help="Convert candle (OHLCV) data from one format to another.",
+            help=sub_help(
+                "convert-data", "Convert candle (OHLCV) data from one format to another."
+            ),
             parents=[_common_parser],
         )
         convert_data_cmd.set_defaults(func=partial(start_convert_data, ohlcv=True))
@@ -481,7 +503,7 @@ class Arguments:
         # Add convert-trade-data subcommand
         convert_trade_data_cmd = subparsers.add_parser(
             "convert-trade-data",
-            help="Convert trade data from one format to another.",
+            help=sub_help("convert-trade-data", "Convert trade data from one format to another."),
             parents=[_common_parser],
         )
         convert_trade_data_cmd.set_defaults(func=partial(start_convert_data, ohlcv=False))
@@ -490,7 +512,7 @@ class Arguments:
         # Add trades-to-ohlcv subcommand
         convert_trade_data_cmd = subparsers.add_parser(
             "trades-to-ohlcv",
-            help="Convert trade data to OHLCV data.",
+            help=sub_help("trades-to-ohlcv", "Convert trade data to OHLCV data."),
             parents=[_common_parser],
         )
         convert_trade_data_cmd.set_defaults(func=start_convert_trades)
@@ -499,7 +521,7 @@ class Arguments:
         # Add list-data subcommand
         list_data_cmd = subparsers.add_parser(
             "list-data",
-            help="List downloaded data.",
+            help=sub_help("list-data", "List downloaded data."),
             parents=[_common_parser],
         )
         list_data_cmd.set_defaults(func=start_list_data)
@@ -507,7 +529,9 @@ class Arguments:
 
         # Add backtesting subcommand
         backtesting_cmd = subparsers.add_parser(
-            "backtesting", help="Backtesting module.", parents=[_common_parser, _strategy_parser]
+            "backtesting",
+            help=sub_help("backtesting", "Backtesting module."),
+            parents=[_common_parser, _strategy_parser],
         )
         backtesting_cmd.set_defaults(func=start_backtesting)
         self._build_args(optionlist=ARGS_BACKTEST, parser=backtesting_cmd)
@@ -515,7 +539,7 @@ class Arguments:
         # Add backtesting-show subcommand
         backtesting_show_cmd = subparsers.add_parser(
             "backtesting-show",
-            help="Show past Backtest results",
+            help=sub_help("backtesting-show", "Show past Backtest results"),
             parents=[_common_parser],
         )
         backtesting_show_cmd.set_defaults(func=start_backtesting_show)
@@ -523,7 +547,9 @@ class Arguments:
 
         # Add backtesting analysis subcommand
         analysis_cmd = subparsers.add_parser(
-            "backtesting-analysis", help="Backtest Analysis module.", parents=[_common_parser]
+            "backtesting-analysis",
+            help=sub_help("backtesting-analysis", "Backtest Analysis module."),
+            parents=[_common_parser],
         )
         analysis_cmd.set_defaults(func=start_analysis_entries_exits)
         self._build_args(optionlist=ARGS_ANALYZE_ENTRIES_EXITS, parser=analysis_cmd)
@@ -540,7 +566,7 @@ class Arguments:
         # Add hyperopt subcommand
         hyperopt_cmd = subparsers.add_parser(
             "hyperopt",
-            help="Hyperopt module.",
+            help=sub_help("hyperopt", "Hyperopt module."),
             parents=[_common_parser, _strategy_parser],
         )
         hyperopt_cmd.set_defaults(func=start_hyperopt)
@@ -549,7 +575,7 @@ class Arguments:
         # Add hyperopt-list subcommand
         hyperopt_list_cmd = subparsers.add_parser(
             "hyperopt-list",
-            help="List Hyperopt results",
+            help=sub_help("hyperopt-list", "List Hyperopt results"),
             parents=[_common_parser],
         )
         hyperopt_list_cmd.set_defaults(func=start_hyperopt_list)
@@ -558,7 +584,7 @@ class Arguments:
         # Add hyperopt-show subcommand
         hyperopt_show_cmd = subparsers.add_parser(
             "hyperopt-show",
-            help="Show details of Hyperopt results",
+            help=sub_help("hyperopt-show", "Show details of Hyperopt results"),
             parents=[_common_parser],
         )
         hyperopt_show_cmd.set_defaults(func=start_hyperopt_show)
@@ -567,7 +593,7 @@ class Arguments:
         # Add list-exchanges subcommand
         list_exchanges_cmd = subparsers.add_parser(
             "list-exchanges",
-            help="Print available exchanges.",
+            help=sub_help("list-exchanges", "Print available exchanges."),
             parents=[_common_parser],
         )
         list_exchanges_cmd.set_defaults(func=start_list_exchanges)
@@ -576,7 +602,7 @@ class Arguments:
         # Add list-markets subcommand
         list_markets_cmd = subparsers.add_parser(
             "list-markets",
-            help="Print markets on exchange.",
+            help=sub_help("list-markets", "Print markets on exchange."),
             parents=[_common_parser],
         )
         list_markets_cmd.set_defaults(func=partial(start_list_markets, pairs_only=False))
@@ -585,7 +611,7 @@ class Arguments:
         # Add list-pairs subcommand
         list_pairs_cmd = subparsers.add_parser(
             "list-pairs",
-            help="Print pairs on exchange.",
+            help=sub_help("list-pairs", "Print pairs on exchange."),
             parents=[_common_parser],
         )
         list_pairs_cmd.set_defaults(func=partial(start_list_markets, pairs_only=True))
@@ -594,7 +620,7 @@ class Arguments:
         # Add list-strategies subcommand
         list_strategies_cmd = subparsers.add_parser(
             "list-strategies",
-            help="Print available strategies.",
+            help=sub_help("list-strategies", "Print available strategies."),
             parents=[_common_parser],
         )
         list_strategies_cmd.set_defaults(func=start_list_strategies)
@@ -603,7 +629,7 @@ class Arguments:
         # Add list-Hyperopt loss subcommand
         list_hyperopt_loss_cmd = subparsers.add_parser(
             "list-hyperoptloss",
-            help="Print available hyperopt loss functions.",
+            help=sub_help("list-hyperoptloss", "Print available hyperopt loss functions."),
             parents=[_common_parser],
         )
         list_hyperopt_loss_cmd.set_defaults(func=start_list_hyperopt_loss_functions)
@@ -612,7 +638,7 @@ class Arguments:
         # Add list-freqAI Models subcommand
         list_freqaimodels_cmd = subparsers.add_parser(
             "list-freqaimodels",
-            help="Print available freqAI models.",
+            help=sub_help("list-freqaimodels", "Print available freqAI models."),
             parents=[_common_parser],
         )
         list_freqaimodels_cmd.set_defaults(func=start_list_freqAI_models)
@@ -621,7 +647,7 @@ class Arguments:
         # Add list-timeframes subcommand
         list_timeframes_cmd = subparsers.add_parser(
             "list-timeframes",
-            help="Print available timeframes for the exchange.",
+            help=sub_help("list-timeframes", "Print available timeframes for the exchange."),
             parents=[_common_parser],
         )
         list_timeframes_cmd.set_defaults(func=start_list_timeframes)
@@ -630,7 +656,7 @@ class Arguments:
         # Add show-trades subcommand
         show_trades = subparsers.add_parser(
             "show-trades",
-            help="Show trades.",
+            help=sub_help("show-trades", "Show trades."),
             parents=[_common_parser],
         )
         show_trades.set_defaults(func=start_show_trades)
@@ -639,7 +665,7 @@ class Arguments:
         # Add test-pairlist subcommand
         test_pairlist_cmd = subparsers.add_parser(
             "test-pairlist",
-            help="Test your pairlist configuration.",
+            help=sub_help("test-pairlist", "Test your pairlist configuration."),
         )
         test_pairlist_cmd.set_defaults(func=start_test_pairlist)
         self._build_args(optionlist=ARGS_TEST_PAIRLIST, parser=test_pairlist_cmd)
@@ -647,7 +673,7 @@ class Arguments:
         # Add db-convert subcommand
         convert_db = subparsers.add_parser(
             "convert-db",
-            help="Migrate database to different system",
+            help=sub_help("convert-db", "Migrate database to different system"),
         )
         convert_db.set_defaults(func=start_convert_db)
         self._build_args(optionlist=ARGS_CONVERT_DB, parser=convert_db)
@@ -655,7 +681,7 @@ class Arguments:
         # Add install-ui subcommand
         install_ui_cmd = subparsers.add_parser(
             "install-ui",
-            help="Install FreqUI",
+            help=sub_help("install-ui", "Install FreqUI"),
         )
         install_ui_cmd.set_defaults(func=start_install_ui)
         self._build_args(optionlist=ARGS_INSTALL_UI, parser=install_ui_cmd)
@@ -663,7 +689,7 @@ class Arguments:
         # Add Plotting subcommand
         plot_dataframe_cmd = subparsers.add_parser(
             "plot-dataframe",
-            help="Plot candles with indicators.",
+            help=sub_help("plot-dataframe", "Plot candles with indicators."),
             parents=[_common_parser, _strategy_parser],
         )
         plot_dataframe_cmd.set_defaults(func=start_plot_dataframe)
@@ -672,7 +698,7 @@ class Arguments:
         # Plot profit
         plot_profit_cmd = subparsers.add_parser(
             "plot-profit",
-            help="Generate plot showing profits.",
+            help=sub_help("plot-profit", "Generate plot showing profits."),
             parents=[_common_parser, _strategy_parser],
         )
         plot_profit_cmd.set_defaults(func=start_plot_profit)
@@ -680,7 +706,9 @@ class Arguments:
 
         # Add webserver subcommand
         webserver_cmd = subparsers.add_parser(
-            "webserver", help="Webserver module.", parents=[_common_parser]
+            "webserver",
+            help=sub_help("webserver", "Webserver module."),
+            parents=[_common_parser],
         )
         webserver_cmd.set_defaults(func=start_webserver)
         self._build_args(optionlist=ARGS_WEBSERVER, parser=webserver_cmd)
@@ -688,7 +716,9 @@ class Arguments:
         # Add strategy_updater subcommand
         strategy_updater_cmd = subparsers.add_parser(
             "strategy-updater",
-            help="updates outdated strategy files to the current version",
+            help=sub_help(
+                "strategy-updater", "updates outdated strategy files to the current version"
+            ),
             parents=[_common_parser],
         )
         strategy_updater_cmd.set_defaults(func=start_strategy_update)
@@ -697,7 +727,7 @@ class Arguments:
         # Add lookahead_analysis subcommand
         lookahead_analayis_cmd = subparsers.add_parser(
             "lookahead-analysis",
-            help="Check for potential look ahead bias.",
+            help=sub_help("lookahead-analysis", "Check for potential look ahead bias."),
             parents=[_common_parser, _strategy_parser],
         )
         lookahead_analayis_cmd.set_defaults(func=start_lookahead_analysis)
@@ -707,7 +737,7 @@ class Arguments:
         # Add recursive_analysis subcommand
         recursive_analayis_cmd = subparsers.add_parser(
             "recursive-analysis",
-            help="Check for potential recursive formula issue.",
+            help=sub_help("recursive-analysis", "Check for potential recursive formula issue."),
             parents=[_common_parser, _strategy_parser],
         )
         recursive_analayis_cmd.set_defaults(func=start_recursive_analysis)

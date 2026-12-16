@@ -330,20 +330,50 @@ class ApiServer(RPCHandler):
                 "e.g 127.0.0.1 in config.json"
             )
 
-        if not self._config["api_server"].get("password"):
+        api_cfg = self._config["api_server"]
+        api_user = str(api_cfg.get("username") or "")
+        api_pass = str(api_cfg.get("password") or "")
+        if not api_pass:
             logger.warning(
                 "SECURITY WARNING - No password for local REST Server defined. "
                 "Please make sure that this is intentional!"
             )
+        elif (
+            api_pass == api_user
+            or api_pass.lower()
+            in {
+                "admin",
+                "password",
+                "123456",
+                "freqtrader",
+                "supersecret1!",
+                "supersecretpassword",
+                "change-me-password",
+            }
+            or len(api_pass) < 8
+        ):
+            logger.warning(
+                "SECURITY WARNING - `api_server.password` appears weak or default. "
+                "Please replace it with a strong random password."
+            )
 
-        if self._config["api_server"].get("jwt_secret_key", "super-secret") in (
+        jwt_key = str(api_cfg.get("jwt_secret_key", "super-secret") or "")
+        if jwt_key in (
             "super-secret",
             "somethingrandom",
             "somethingRandomSomethingRandom123",
-        ):
+        ) or jwt_key.lower().startswith("change-me"):
             logger.warning(
                 "SECURITY WARNING - `jwt_secret_key` seems to be default."
                 "Others may be able to log into your bot."
+            )
+
+        raw_ws_token = api_cfg.get("ws_token")
+        ws_tokens = raw_ws_token if isinstance(raw_ws_token, list) else [raw_ws_token]
+        if any(str(tok or "").lower().startswith("change-me") for tok in ws_tokens):
+            logger.warning(
+                "SECURITY WARNING - `api_server.ws_token` seems to be a placeholder. "
+                "Please replace it with a strong random token."
             )
 
         logger.info("Starting Local Rest Server.")

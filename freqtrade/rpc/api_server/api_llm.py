@@ -16,7 +16,7 @@ from freqtrade.constants import Config
 from freqtrade.llm.attribution import compute_live_attribution
 from freqtrade.llm.client import OpenAICompatClient
 from freqtrade.llm.eval_runner import EvalRunner
-from freqtrade.llm.manager import build_ssrf_policy, create_llm_store
+from freqtrade.llm.manager import build_ssrf_policy, create_llm_store, resolve_llm_paths
 from freqtrade.llm.prompts import (
     default_sample_context,
     diff_prompts,
@@ -72,8 +72,8 @@ def _get_store(config: Config) -> LLMStore:
     mgr = _get_live_manager()
     if mgr is not None:
         return mgr.store
-    llm_db = config.get("llm", {}).get("audit_db_path")
-    key = str(llm_db or config.get("user_data_dir") or "default")
+    _, db_path, _ = resolve_llm_paths(config)
+    key = str(db_path.resolve())
     if key not in _standalone_stores:
         _standalone_stores[key] = create_llm_store(config)
     return _standalone_stores[key]

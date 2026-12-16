@@ -878,11 +878,13 @@ class DataProvider:
         self,
         pair: str,
         max_age_secs: float | None = None,
+        expected_candle_ts: int | None = None,
     ) -> LLMDecision:
         """Return latest typed LLMDecision for `pair` in O(1) without network I/O.
 
         Always degrades safely to action='hold', is_actionable=False when missing, stale,
-        or outside LIVE/DRY_RUN modes (zero lookahead leakage in Backtesting/Hyperopt).
+        mismatched against the latest closed candle, or outside LIVE/DRY_RUN modes
+        (zero lookahead leakage in Backtesting/Hyperopt).
         """
         if self.runmode not in (RunMode.LIVE, RunMode.DRY_RUN):
             return LLMDecision.degraded(
@@ -893,18 +895,67 @@ class DataProvider:
 
         dec = self.__llm_decisions.get(pair)
         if dec is None:
+            logger.debug("LLM decision cache miss: pair=%s", pair)
             return LLMDecision.degraded(
                 pair=pair,
                 error_class=ErrorClass.UNAVAILABLE,
                 reason="尚未收到该交易对的 LLM 决策缓存。",
             )
 
-        ttl = self.__llm_ttl_secs if max_age_secs is None else max_age_secs
-        if not dec.is_fresh(ttl):
+        resolved_expected_ts = expected_candle_ts
+        if resolved_expected_ts is None:
+            pair_key = (pair, self._default_timeframe, self._default_candle_type)
+            cached_entry = self.__cached_pairs.get(pair_key)
+            if cached_entry is not None:
+                df, _ = cached_entry
+                if df is not None and not df.empty and "date" in df.columns:
+                    raw_date = df.iloc[-1].get("date")
+                    if raw_date is not None and hasattr(raw_date, "timestamp"):
+                        try:
+                            resolved_expected_ts = int(raw_date.timestamp())
+                        except (TypeError, ValueError, OSError):
+                            resolved_expected_ts = None
+
+        if resolved_expected_ts is not None and dec.candle_ts != resolved_expected_ts:
+            logger.debug(
+                "LLM decision candle mismatch: pair=%s decision_candle_ts=%s "
+                "expected_candle_ts=%s cached_trace_id=%s age_secs=%.1f",
+                pair,
+                dec.candle_ts,
+                resolved_expected_ts,
+                dec.trace_id,
+                dec.age_secs(),
+            )
             return LLMDecision.degraded(
                 pair=pair,
                 error_class=ErrorClass.STALE_TTL,
-                reason=f"LLM 决策已过期 ({dec.age_secs():.1f}s > TTL {ttl:.1f}s)。",
+                reason=(
+                    f"LLM 决策K线不匹配 (decision candle_ts={dec.candle_ts} "
+                    f"!= expected={resolved_expected_ts})。"
+                ),
+                trace_id="",
+                candle_ts=dec.candle_ts,
+                prompt_version=dec.prompt_version,
+                prompt_hash=dec.prompt_hash,
+                provider_id=dec.provider_id,
+            )
+
+        ttl = self.__llm_ttl_secs if max_age_secs is None else max_age_secs
+        age_secs = dec.age_secs()
+        if age_secs > ttl:
+            logger.debug(
+                "LLM decision expired (TTL): pair=%s candle_ts=%s age_secs=%.1f "
+                "ttl_secs=%.1f trace_id=%s",
+                pair,
+                dec.candle_ts,
+                age_secs,
+                ttl,
+                dec.trace_id,
+            )
+            return LLMDecision.degraded(
+                pair=pair,
+                error_class=ErrorClass.STALE_TTL,
+                reason=f"LLM 决策已过期 ({age_secs:.1f}s > TTL {ttl:.1f}s)。",
                 trace_id=dec.trace_id,
                 candle_ts=dec.candle_ts,
                 prompt_version=dec.prompt_version,

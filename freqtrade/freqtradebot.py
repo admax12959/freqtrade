@@ -4,7 +4,7 @@ import logging
 import traceback
 from copy import deepcopy
 from datetime import UTC, datetime, time, timedelta
-from math import isclose
+from math import floor, isclose
 from threading import Lock
 from time import sleep
 from typing import Any, NamedTuple
@@ -255,6 +255,29 @@ class FreqtradeBot(LoggingMixin):
 
     def _link_llm_trade(self, pair: str, trade: Trade, pos_adjust: bool) -> None:
         if self.llm is not None and not pos_adjust and trade.id is not None:
+            enter_tag = str(getattr(trade, "enter_tag", None) or "")
+            if enter_tag.startswith("approved:"):
+                mgr = getattr(self, "approval_manager", None)
+                get_tid = getattr(mgr, "get_trace_id_for_token", None)
+                trace_id = get_tid(enter_tag) if callable(get_tid) else ""
+                if not trace_id:
+                    logger.warning(
+                        "LLM link_trade skipped for approved entry (no signal trace_id): "
+                        "pair=%s trade_id=%s enter_tag=%s",
+                        pair,
+                        trade.id,
+                        enter_tag,
+                    )
+                    return
+                self.llm.link_trade(pair, trade.id, trace_id=trace_id)
+                self.llm.record_gate_outcome(
+                    trace_id,
+                    gate_outcome="approved",
+                    was_entry_candidate=True,
+                    candidate_side="short" if getattr(trade, "is_short", False) else "long",
+                    ref_price=getattr(trade, "open_rate", None),
+                )
+                return
             self.llm.link_trade(pair, trade.id)
 
     def notify_status(self, msg: str, msg_type=RPCMessageType.STATUS) -> None:
@@ -1398,6 +1421,18 @@ class FreqtradeBot(LoggingMixin):
                 )
             # Cap leverage between 1.0 and max_leverage.
             leverage = min(max(leverage, 1.0), max_leverage)
+            if self.exchange.get_option("floor_leverage", False) is True:
+                floored = max(1.0, float(floor(round(leverage, 6))))
+                if floored != leverage:
+                    logger.info(
+                        "Exchange %s requires integer leverage (floor_leverage=True); "
+                        "adjusting %s leverage %.4fx -> %.1fx before sizing/order creation.",
+                        self.exchange.name,
+                        pair,
+                        leverage,
+                        floored,
+                    )
+                leverage = floored
         else:
             # Changing leverage currently not possible
             leverage = trade.leverage if trade else 1.0

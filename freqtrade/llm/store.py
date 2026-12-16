@@ -439,6 +439,34 @@ class LLMStore:
                     logger.info(f"已加载默认 Prompt 模板: {bundle.profile}@{bundle.version}")
                 except Exception as exc:
                     logger.warning(f"加载默认 Prompt 模板失败（{target_dir}）：{exc}")
+        else:
+            prompt_dir = Path(llm_config.get("prompt_dir") or (user_data_dir / "llm_prompts"))
+            active_profile = str(llm_config.get("active_prompt") or "binance_perps_v1")
+            target_dir = prompt_dir / active_profile
+            active = self.get_active_prompt_bundle()
+            if target_dir.is_dir() and active is not None and active.profile == active_profile:
+                try:
+                    bundle = load_prompt_bundle_from_dir(target_dir)
+                    if (
+                        bundle.prompt_hash != active.prompt_hash
+                        or bundle.required_vars != active.required_vars
+                    ):
+                        logger.warning(
+                            "Existing LLM audit DB retains active prompt %s@%s (hash=%s, "
+                            "required_vars=%d) which differs from disk bundle (hash=%s, "
+                            "required_vars=%d); create/activate a new prompt version or rotate "
+                            "the DB to apply disk updates.",
+                            active.profile,
+                            active.version,
+                            active.prompt_hash[:8],
+                            len(active.required_vars),
+                            bundle.prompt_hash[:8],
+                            len(bundle.required_vars),
+                        )
+                except Exception:
+                    logger.debug(
+                        "Skipped disk prompt drift check for %s", target_dir, exc_info=True
+                    )
 
     # --- Providers ---
 
@@ -703,10 +731,11 @@ class LLMStore:
         )
 
     def create_prompt(self, data: PromptCreate, *, activate: bool = False) -> PromptVersionOut:
-        validated_vars = validate_prompt_templates(
+        explicit_required = list(dict.fromkeys(str(v) for v in data.required_vars))
+        validate_prompt_templates(
             system_template=data.system_template,
             user_template=data.user_template,
-            required_vars=data.required_vars,
+            required_vars=explicit_required,
         )
         with self._write_lock:
             conn = self._open_writer()
@@ -761,7 +790,7 @@ class LLMStore:
                     prompt_hash,
                     data.system_template,
                     data.user_template,
-                    orjson.dumps(validated_vars).decode("utf-8"),
+                    orjson.dumps(explicit_required).decode("utf-8"),
                     data.temperature,
                     data.max_tokens,
                     int(data.allow_thinking),
@@ -863,16 +892,23 @@ class LLMStore:
             return
         with self._write_lock:
             conn = self._open_writer()
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE llm_audit_logs
-                SET was_entry_candidate = ?, gate_outcome = ?,
+                SET was_entry_candidate = MAX(was_entry_candidate, ?),
+                    gate_outcome = CASE
+                        WHEN ? = 'degraded'
+                             AND gate_outcome IN ('approved', 'pending_approval', 'blocked')
+                        THEN gate_outcome
+                        ELSE ?
+                    END,
                     candidate_side = CASE WHEN ? != '' THEN ? ELSE candidate_side END,
                     ref_price = COALESCE(?, ref_price)
                 WHERE trace_id = ?
                 """,
                 (
                     int(was_entry_candidate),
+                    gate_outcome,
                     gate_outcome,
                     candidate_side,
                     candidate_side,
@@ -881,17 +917,65 @@ class LLMStore:
                 ),
             )
             conn.commit()
+            if cur.rowcount == 0:
+                logger.warning(
+                    "LLM audit gate_outcome update matched 0 rows: trace_id=%s gate_outcome=%s",
+                    trace_id,
+                    gate_outcome,
+                )
 
     def link_audit_trade(self, trace_id: str, trade_id: int) -> None:
         if not trace_id:
             return
         with self._write_lock:
             conn = self._open_writer()
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE llm_audit_logs SET linked_trade_id = ? WHERE trace_id = ?",
                 (trade_id, trace_id),
             )
             conn.commit()
+            if cur.rowcount == 0:
+                logger.warning(
+                    "LLM audit link_trade matched 0 rows: trace_id=%s trade_id=%s",
+                    trace_id,
+                    trade_id,
+                )
+
+    def get_latest_audit_by_pair(
+        self,
+        *,
+        prompt_hash: str,
+        since_utc: str,
+    ) -> list[dict[str, Any]]:
+        """Return latest non-error audit row per pair matching prompt_hash since since_utc."""
+        conn = self._open_readonly()
+        try:
+            rows = conn.execute(
+                """
+                SELECT trace_id, ts_utc, pair, timeframe, candle_ts, provider_id,
+                       prompt_version_id, prompt_hash, input_snapshot_json,
+                       parsed_decision_json, action, confidence, risk_scale,
+                       error_class, error_detail
+                FROM llm_audit_logs
+                WHERE prompt_hash = ?
+                  AND ts_utc >= ?
+                  AND error_class IN ('NONE', 'LOW_CONFIDENCE')
+                ORDER BY candle_ts DESC, ts_utc DESC
+                """,
+                (prompt_hash, since_utc),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        latest: list[dict[str, Any]] = []
+        seen_pairs: set[str] = set()
+        for row in rows:
+            pair = str(row["pair"])
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            latest.append(dict(row))
+        return latest
 
     def prune_audit_logs(self) -> int:
         cutoff = (datetime.now(UTC) - timedelta(days=self._retention_days)).isoformat()

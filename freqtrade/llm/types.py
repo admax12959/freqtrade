@@ -58,7 +58,7 @@ class LLMDecisionPayload(BaseModel):
 
     action: Literal["hold", "long", "short", "exit"]
     confidence: float = Field(ge=0.0, le=1.0)
-    risk_scale: float = Field(default=1.0, ge=0.0, le=1.0)
+    risk_scale: float = Field(ge=0.0, le=1.0)
     reason: str = Field(default="", max_length=280)
 
 

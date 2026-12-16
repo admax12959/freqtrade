@@ -429,6 +429,24 @@ def _validate_llm(conf: dict[str, Any], *, preliminary: bool = False) -> None:
             "(confirm_trade_entry/custom_exit) 中读取决策或设置 process_only_new_candles=False。"
         )
 
+    tf = conf.get("timeframe")
+    if tf and llm_conf.get("decision_ttl_secs") is not None:
+        from freqtrade.exchange import timeframe_to_seconds
+
+        try:
+            tf_secs = timeframe_to_seconds(str(tf))
+            ttl_secs = float(llm_conf["decision_ttl_secs"])
+            if ttl_secs >= tf_secs:
+                logger.warning(
+                    "检测到 llm.decision_ttl_secs (%.0fs) >= timeframe %s (%ds): "
+                    "建议收紧至小于单根 K 线周期以避免决策跨 K 线残留。",
+                    ttl_secs,
+                    tf,
+                    tf_secs,
+                )
+        except Exception:
+            logger.debug("Skipped LLM TTL vs timeframe comparison for timeframe=%s", tf)
+
     if preliminary or conf.get("runmode") not in TRADE_MODES:
         return
 

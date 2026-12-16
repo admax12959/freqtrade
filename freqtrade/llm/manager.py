@@ -9,16 +9,17 @@ import math
 import threading
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import orjson
 from cachetools import TTLCache
 
 from freqtrade.constants import Config
 from freqtrade.data.dataprovider import DataProvider
-from freqtrade.enums import RPCMessageType
+from freqtrade.enums import RPCMessageType, RunMode
 from freqtrade.llm.circuit_breaker import CircuitBreaker, UsageBudgetGuard
 from freqtrade.llm.client import OpenAICompatClient, ProviderRuntimeConfig
 from freqtrade.llm.crypto import SecretBox
@@ -54,7 +55,26 @@ def build_ssrf_policy(config: Config) -> SSRFPolicy:
 def resolve_llm_paths(config: Config) -> tuple[Path, Path, Path]:
     user_data_dir = Path(config.get("user_data_dir") or "user_data")
     llm_cfg = config.get("llm", {})
-    db_path = Path(llm_cfg.get("audit_db_path") or (user_data_dir / "llm_audit.sqlite"))
+    explicit_db = llm_cfg.get("audit_db_path")
+    if explicit_db:
+        db_path = Path(explicit_db)
+    else:
+        raw_runmode = config.get("runmode")
+        runmode_val = (
+            raw_runmode.value if isinstance(raw_runmode, RunMode) else str(raw_runmode or "")
+        )
+        dry_run = config.get("dry_run")
+        if runmode_val == RunMode.DRY_RUN.value or (
+            runmode_val in ("", RunMode.WEBSERVER.value) and dry_run is True
+        ):
+            default_db_name = "llm_audit.dryrun.sqlite"
+        elif runmode_val == RunMode.LIVE.value or (
+            runmode_val in ("", RunMode.WEBSERVER.value) and dry_run is False
+        ):
+            default_db_name = "llm_audit.live.sqlite"
+        else:
+            default_db_name = "llm_audit.sqlite"
+        db_path = user_data_dir / default_db_name
     key_path = Path(llm_cfg.get("master_key_path") or (user_data_dir / ".llm_master.key"))
     return user_data_dir, db_path, key_path
 
@@ -112,7 +132,10 @@ def _extract_pair_snapshot(
     raw_date = last.get("date")
     candle_ts: int | None = None
     if raw_date is not None and hasattr(raw_date, "timestamp"):
-        candle_ts = int(raw_date.timestamp())
+        try:
+            candle_ts = int(raw_date.timestamp())
+        except (TypeError, ValueError, OSError):
+            candle_ts = None
 
     close_val = _safe_float(last.get("close"))
     open_val = _safe_float(last.get("open"))
@@ -241,10 +264,137 @@ class LLMManager:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._thread: threading.Thread | None = None
 
-        self.reload_active_state()
+        prov, prompt = self.reload_active_state()
         self._dp._set_llm_ttl(self._ttl_secs)
         self._dp._set_llm_gate_recorder(self.record_gate_outcome)
+        self._hydrate_recent_decisions()
+        raw_rm = config.get("runmode")
+        rm_str = raw_rm.value if isinstance(raw_rm, RunMode) else str(raw_rm or "unknown")
+        logger.info(
+            "LLMManager initialized: runmode=%s audit_db=%s provider=%s model=%s "
+            "prompt=%s@%s hash=%s ttl_secs=%.1f max_concurrency=%d min_confidence=%.2f",
+            rm_str,
+            self.store.db_path,
+            prov.name if prov else "none",
+            prov.model if prov else "none",
+            prompt.profile if prompt else "none",
+            prompt.version if prompt else "none",
+            prompt.prompt_hash[:8] if prompt else "none",
+            self._ttl_secs,
+            self._max_concurrency,
+            self._min_confidence,
+        )
         self._start()
+
+    @staticmethod
+    def _decision_from_audit_row(
+        row: dict[str, Any],
+        prompt: PromptBundle,
+        now_utc: datetime,
+        ttl_secs: float,
+    ) -> tuple[LLMDecision, str] | None:
+        try:
+            ts_dt = datetime.fromisoformat(str(row["ts_utc"]))
+            if ts_dt.tzinfo is None:
+                ts_dt = ts_dt.replace(tzinfo=UTC)
+            age = (now_utc - ts_dt).total_seconds()
+            if age < 0 or age > ttl_secs:
+                return None
+            err_cls = ErrorClass(str(row["error_class"]))
+        except ValueError:
+            return None
+
+        pos_sig = "flat"
+        try:
+            snap = orjson.loads(row.get("input_snapshot_json") or "{}")
+            if isinstance(snap, dict):
+                pos_sig = str(snap.get("position_side", "flat"))
+        except Exception:
+            logger.debug(
+                "Could not decode input_snapshot_json for trace_id=%s", row.get("trace_id")
+            )
+
+        reason = str(row.get("error_detail") or "")
+        if row.get("parsed_decision_json") and err_cls == ErrorClass.NONE:
+            try:
+                parsed = orjson.loads(row["parsed_decision_json"])
+                if isinstance(parsed, dict):
+                    reason = str(parsed.get("reason") or reason)
+            except Exception:
+                logger.debug(
+                    "Could not decode parsed_decision_json for trace_id=%s", row.get("trace_id")
+                )
+
+        action = str(row.get("action") or "hold")
+        candle_ts = int(row["candle_ts"]) if row.get("candle_ts") is not None else None
+        dec = LLMDecision(
+            pair=str(row["pair"]),
+            action=action,
+            confidence=float(row.get("confidence") or 0.0),
+            risk_scale=0.0 if action == "hold" else float(row.get("risk_scale") or 0.0),
+            reason=reason,
+            trace_id=str(row["trace_id"]),
+            timestamp_utc=ts_dt,
+            candle_ts=candle_ts,
+            prompt_version=prompt.version,
+            prompt_hash=prompt.prompt_hash,
+            provider_id=str(row.get("provider_id") or ""),
+            error_class=err_cls,
+            is_actionable=err_cls == ErrorClass.NONE,
+        )
+        return dec, pos_sig
+
+    def _hydrate_recent_decisions(self) -> None:
+        """Warm DataProvider cache and restart dedup map from fresh audit rows."""
+        with self._state_lock:
+            prompt = self._active_prompt
+        if prompt is None:
+            return
+        now_utc = datetime.now(UTC)
+        cutoff = (now_utc - timedelta(seconds=self._ttl_secs)).isoformat()
+        try:
+            rows = self.store.get_latest_audit_by_pair(
+                prompt_hash=prompt.prompt_hash,
+                since_utc=cutoff,
+            )
+        except Exception:
+            logger.warning("Failed to hydrate recent LLM decisions from audit store", exc_info=True)
+            return
+
+        now_mono = time.monotonic()
+        hydrated_pairs: list[str] = []
+        for row in rows:
+            parsed_row = self._decision_from_audit_row(row, prompt, now_utc, self._ttl_secs)
+            if parsed_row is None:
+                continue
+            dec, pos_sig = parsed_row
+            age_secs = max(0.0, (now_utc - dec.timestamp_utc).total_seconds())
+            self._dp._set_llm_decision(dec.pair, dec)
+            with self._state_lock:
+                self._last_enqueued_key[dec.pair] = (
+                    dec.candle_ts,
+                    prompt.prompt_hash,
+                    pos_sig,
+                    now_mono - age_secs,
+                )
+            hydrated_pairs.append(f"{dec.pair}@{dec.candle_ts}({dec.action})")
+        if hydrated_pairs:
+            logger.info(
+                "Hydrated %d fresh LLM decision(s) from audit store: %s",
+                len(hydrated_pairs),
+                ", ".join(hydrated_pairs),
+            )
+
+    def _latest_analyzed_candle_ts(self, pair: str, timeframe: str) -> int | None:
+        try:
+            df, _ = self._dp.get_analyzed_dataframe(pair, timeframe)
+            if df is not None and not df.empty and "date" in df.columns:
+                raw_date = df.iloc[-1].get("date")
+                if raw_date is not None and hasattr(raw_date, "timestamp"):
+                    return int(raw_date.timestamp())
+        except Exception:
+            logger.debug("Could not read latest analyzed candle_ts for %s", pair, exc_info=True)
+        return None
 
     # --- Thread & Event Loop Lifecycle (mirrors ExchangeWS._start_forever) ---
 
@@ -300,6 +450,7 @@ class LLMManager:
         self.store.close()
         self._thread = None
         self._loop = None
+        logger.info("LLMManager shut down cleanly.")
 
     # --- Hot Reload & Live Status ---
 
@@ -308,12 +459,14 @@ class LLMManager:
         prov = self.store.get_provider_runtime()
         prompt = self.store.get_active_prompt_bundle()
         with self._state_lock:
+            prev_prompt_hash = self._active_prompt.prompt_hash if self._active_prompt else None
             changed_provider = (
                 self._active_provider is None
                 or prov is None
                 or self._active_provider.id != prov.id
                 or self._active_provider.base_url != prov.base_url
             )
+            changed_prompt = (prompt.prompt_hash if prompt else None) != prev_prompt_hash
             self._active_provider = prov
             self._active_prompt = prompt
             if prov is not None:
@@ -323,6 +476,18 @@ class LLMManager:
                 )
             if changed_provider:
                 self._breaker.reset()
+        if prev_prompt_hash is not None and (changed_provider or changed_prompt):
+            logger.info(
+                "LLM active state reloaded: provider=%s model=%s prompt=%s@%s hash=%s "
+                "provider_changed=%s prompt_changed=%s",
+                prov.name if prov else "none",
+                prov.model if prov else "none",
+                prompt.profile if prompt else "none",
+                prompt.version if prompt else "none",
+                prompt.prompt_hash[:8] if prompt else "none",
+                changed_provider,
+                changed_prompt,
+            )
         return prov, prompt
 
     def is_live_busy(self) -> bool:
@@ -366,10 +531,14 @@ class LLMManager:
                 self._dp, pair, timeframe, open_trade=open_trade
             )
             if not snapshot:
+                logger.debug(
+                    "LLM enqueue skipped %s (%s): empty analyzed dataframe.", pair, timeframe
+                )
                 continue
 
             pos_sig = str(snapshot.get("position_side", "flat"))
-            prev = self._last_enqueued_key.get(pair)
+            with self._state_lock:
+                prev = self._last_enqueued_key.get(pair)
             if prev is not None:
                 prev_ts, prev_hash, prev_pos, prev_mono = prev
                 same_candle = (
@@ -379,6 +548,13 @@ class LLMManager:
                     self._min_refresh_secs is None
                     or (now_mono - prev_mono) < self._min_refresh_secs
                 ):
+                    logger.debug(
+                        "LLM enqueue deduplicated: pair=%s candle_ts=%s pos=%s hash=%s",
+                        pair,
+                        candle_ts,
+                        pos_sig,
+                        prompt_hash[:8],
+                    )
                     continue
 
             job = _InferenceJob(
@@ -394,6 +570,28 @@ class LLMManager:
                 self._last_enqueued_key[pair] = (candle_ts, prompt_hash, pos_sig, now_mono)
                 # Latest-wins single-slot per pair coalescing
                 self._pending_jobs[pair] = job
+                queue_size = len(self._pending_jobs)
+            if (
+                str(self._config.get("trading_mode", "")).lower() == "futures"
+                and snapshot.get("funding_rate") is None
+            ):
+                logger.warning(
+                    "LLM snapshot missing funding_rate in futures mode: pair=%s candle_ts=%s",
+                    pair,
+                    candle_ts,
+                )
+            logger.info(
+                "LLM job enqueued: pair=%s tf=%s candle_ts=%s candidate=%s pos=%s "
+                "funding_rate=%s oi_chg_pct=%s queue_size=%d",
+                pair,
+                timeframe,
+                candle_ts,
+                cand_side or "none",
+                pos_sig,
+                snapshot.get("funding_rate"),
+                snapshot.get("open_interest_change_pct"),
+                queue_size,
+            )
             enqueued += 1
 
         if enqueued > 0 and self._loop and not self._loop.is_closed() and self._wakeup_event:
@@ -412,6 +610,13 @@ class LLMManager:
         """Non-blocking background WAL update for entry gate decisions (never blocks process())."""
         if not trace_id:
             return
+        logger.debug(
+            "LLM gate outcome scheduled: trace_id=%s outcome=%s candidate=%s ref_price=%s",
+            trace_id,
+            gate_outcome,
+            candidate_side or "none",
+            ref_price,
+        )
         self._dispatch_bg_sync(
             self.store.update_audit_gate_outcome,
             trace_id,
@@ -425,10 +630,18 @@ class LLMManager:
         """Non-blocking background WAL writeback linking a Freqtrade Trade ID to trace_id."""
         tid = trace_id
         if not tid:
-            dec = self._dp.get_llm_decision(pair)
-            tid = dec.trace_id if dec else ""
+            cached = self._dp._get_all_llm_decisions().get(pair)
+            tid = cached.trace_id if cached else ""
         if not tid:
+            logger.warning(
+                "LLM link_trade skipped (no cached trace_id): pair=%s trade_id=%s",
+                pair,
+                trade_id,
+            )
             return
+        logger.info(
+            "LLM link_trade scheduled: pair=%s trade_id=%s trace_id=%s", pair, trade_id, tid
+        )
         self._dispatch_bg_sync(self.store.link_audit_trade, tid, trade_id)
 
     def _dispatch_bg_sync(self, fn: Any, *args: Any, **kwargs: Any) -> None:
@@ -447,7 +660,15 @@ class LLMManager:
             return
         task = loop.create_task(asyncio.to_thread(fn, *args, **kwargs))
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(self._on_bg_task_done)
+
+    def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("LLM background store task failed", exc_info=exc)
 
     # --- Async Inference Worker ---
 
@@ -460,10 +681,11 @@ class LLMManager:
             await wakeup.wait()
             wakeup.clear()
             while True:
+                await sem.acquire()
                 job = self._pop_next_job()
                 if job is None:
+                    sem.release()
                     break
-                await sem.acquire()
                 task = asyncio.create_task(self._run_job_and_release(job, sem))
                 self._bg_tasks.add(task)
                 task.add_done_callback(self._bg_tasks.discard)
@@ -472,6 +694,10 @@ class LLMManager:
         with self._state_lock:
             if not self._pending_jobs:
                 return None
+            # Prioritize pairs with an active TA entry candidate (critical for 1-slot servers)
+            for pair, job in self._pending_jobs.items():
+                if job.candidate_side:
+                    return self._pending_jobs.pop(pair)
             first_pair = next(iter(self._pending_jobs))
             return self._pending_jobs.pop(first_pair)
 
@@ -501,6 +727,15 @@ class LLMManager:
 
         allowed, cb_state = self._breaker.allow_request()
         if not allowed:
+            logger.warning(
+                "LLM job skipped (CIRCUIT_OPEN): pair=%s candle_ts=%s trace_id=%s "
+                "cb_state=%s queue_wait_ms=%.1f",
+                job.pair,
+                job.candle_ts,
+                trace_id,
+                cb_state.value,
+                queue_wait_ms,
+            )
             dec = LLMDecision.degraded(
                 pair=job.pair,
                 error_class=ErrorClass.CIRCUIT_OPEN,
@@ -530,11 +765,20 @@ class LLMManager:
                 prompt_tokens=0,
                 completion_tokens=0,
             )
-            self._dp._set_llm_decision(job.pair, dec)
+            self._publish_decision(job, dec, trace_id)
             return
 
         budget_ok, budget_msg = self._budget.check_and_consume_request()
         if not budget_ok:
+            logger.warning(
+                "LLM job skipped (RATE_LIMITED): pair=%s candle_ts=%s trace_id=%s "
+                "queue_wait_ms=%.1f detail=%s",
+                job.pair,
+                job.candle_ts,
+                trace_id,
+                queue_wait_ms,
+                budget_msg,
+            )
             dec = LLMDecision.degraded(
                 pair=job.pair,
                 error_class=ErrorClass.RATE_LIMITED,
@@ -564,7 +808,7 @@ class LLMManager:
                 prompt_tokens=0,
                 completion_tokens=0,
             )
-            self._dp._set_llm_decision(job.pair, dec)
+            self._publish_decision(job, dec, trace_id)
             return
 
         rendered_sys, rendered_usr, missing = render_prompt_pair(
@@ -575,6 +819,16 @@ class LLMManager:
         )
         if missing:
             err_msg = f"渲染 Prompt 缺少必需变量：{', '.join(missing)}"
+            logger.warning(
+                "LLM job rejected (missing required prompt vars): pair=%s candle_ts=%s "
+                "trace_id=%s missing=%s prompt=%s@%s",
+                job.pair,
+                job.candle_ts,
+                trace_id,
+                ",".join(missing),
+                prompt.profile,
+                prompt.version,
+            )
             dec = LLMDecision.degraded(
                 pair=job.pair,
                 error_class=ErrorClass.SCHEMA_VALIDATION_ERROR,
@@ -604,7 +858,7 @@ class LLMManager:
                 prompt_tokens=0,
                 completion_tokens=0,
             )
-            self._dp._set_llm_decision(job.pair, dec)
+            self._publish_decision(job, dec, trace_id)
             return
 
         outcome = await self._client.complete_decision(
@@ -645,6 +899,69 @@ class LLMManager:
             prompt_tokens=outcome.prompt_tokens,
             completion_tokens=outcome.completion_tokens,
         )
+        self._publish_decision(job, decision, trace_id)
+
+        log_fn = (
+            logger.info
+            if decision.error_class in (ErrorClass.NONE, ErrorClass.LOW_CONFIDENCE)
+            else logger.warning
+        )
+        log_fn(
+            "LLM decision completed: pair=%s candle_ts=%s trace_id=%s candidate=%s "
+            "action=%s conf=%.2f risk_scale=%.2f actionable=%s error=%s http=%s "
+            "wait_ms=%.1f http_ms=%.1f parse_ms=%.1f total_ms=%.1f tok=%d/%d provider=%s%s",
+            job.pair,
+            job.candle_ts,
+            trace_id,
+            job.candidate_side or "none",
+            decision.action,
+            decision.confidence,
+            decision.risk_scale,
+            decision.is_actionable,
+            decision.error_class.value,
+            outcome.http_status,
+            queue_wait_ms,
+            outcome.http_ms,
+            outcome.parse_ms,
+            queue_wait_ms + outcome.http_ms + outcome.parse_ms,
+            outcome.prompt_tokens,
+            outcome.completion_tokens,
+            provider.name,
+            f" detail={outcome.error_detail}" if outcome.error_detail else "",
+        )
+
+    def _publish_decision(self, job: _InferenceJob, decision: LLMDecision, trace_id: str) -> None:
+        """Publish `decision` to DataProvider without letting an older candle overwrite a newer."""
+        existing = self._dp._get_all_llm_decisions().get(job.pair)
+        if (
+            existing is not None
+            and existing.candle_ts is not None
+            and job.candle_ts is not None
+            and job.candle_ts < existing.candle_ts
+        ):
+            logger.warning(
+                "LLM late decision discarded (superseded in cache): pair=%s trace_id=%s "
+                "job_candle_ts=%s cached_candle_ts=%s action=%s error=%s",
+                job.pair,
+                trace_id,
+                job.candle_ts,
+                existing.candle_ts,
+                decision.action,
+                decision.error_class.value,
+            )
+            return
+        latest_ts = self._latest_analyzed_candle_ts(job.pair, job.timeframe)
+        if latest_ts is not None and job.candle_ts is not None and job.candle_ts < latest_ts:
+            logger.warning(
+                "LLM decision arrived after candle rollover: pair=%s trace_id=%s "
+                "job_candle_ts=%s latest_candle_ts=%s action=%s "
+                "(persisted; gated by candle_ts)",
+                job.pair,
+                trace_id,
+                job.candle_ts,
+                latest_ts,
+                decision.action,
+            )
         self._dp._set_llm_decision(job.pair, decision)
 
     def _handle_outcome(
@@ -669,7 +986,7 @@ class LLMManager:
                 pair=job.pair,
                 action="hold" if is_low else payload.action,
                 confidence=payload.confidence,
-                risk_scale=0.0 if is_low else payload.risk_scale,
+                risk_scale=0.0 if (is_low or payload.action == "hold") else payload.risk_scale,
                 reason=outcome.error_detail if is_low else payload.reason,
                 trace_id=trace_id,
                 timestamp_utc=datetime.now(UTC),
@@ -787,10 +1104,13 @@ class LLMManager:
             )
 
         now = datetime.now(UTC)
+        default_tf = str(self._config.get("timeframe") or "5m")
         pair_freshness: list[PairFreshnessOut] = []
         for pair, dec in sorted(self._dp._get_all_llm_decisions().items()):
             age = round(dec.age_secs(now), 2)
-            stale = age > self._ttl_secs
+            latest_ts = self._latest_analyzed_candle_ts(pair, default_tf)
+            candle_mismatch = latest_ts is not None and dec.candle_ts != latest_ts
+            stale = age > self._ttl_secs or candle_mismatch
             pair_freshness.append(
                 PairFreshnessOut(
                     pair=pair,

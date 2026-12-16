@@ -9,6 +9,7 @@ import math
 import re
 import tomllib
 from dataclasses import dataclass
+from numbers import Real
 from pathlib import Path
 from typing import Any
 
@@ -167,6 +168,15 @@ def sanitize_context(raw_context: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_missing_required_value(value: Any) -> bool:
+    """Return True if a raw value for an explicitly required prompt variable is absent/invalid."""
+    if value is None:
+        return True
+    if isinstance(value, Real) and not isinstance(value, (bool, int)):
+        return not math.isfinite(float(value))
+    return isinstance(value, str) and not _CONTROL_CHARS_RE.sub(" ", value).strip()
+
+
 def render_prompt_pair(
     *,
     system_template: str,
@@ -176,6 +186,10 @@ def render_prompt_pair(
 ) -> tuple[str, str, list[str]]:
     """Render system & user prompt safely.
 
+    Optional template variables with None/non-finite values render as ``"N/A"``.
+    Variables explicitly listed in ``required_vars`` must be present AND non-null,
+    finite, and non-blank; otherwise they are returned in ``missing_vars``.
+
     Returns (rendered_system, rendered_user, missing_vars).
     """
     expected = validate_prompt_templates(
@@ -183,8 +197,13 @@ def render_prompt_pair(
         user_template=user_template,
         required_vars=required_vars,
     )
+    req_set = set(required_vars or [])
     sanitized = sanitize_context(context)
-    missing = [v for v in expected if v not in sanitized]
+    missing = [
+        v
+        for v in expected
+        if v not in sanitized or (v in req_set and _is_missing_required_value(context.get(v)))
+    ]
     if missing:
         return system_template, "", missing
 
@@ -249,8 +268,8 @@ def load_prompt_bundle_from_dir(profile_dir: Path) -> PromptBundle:
 
     system_template = system_file.read_text(encoding="utf-8")
     user_template = user_file.read_text(encoding="utf-8")
-    required_vars = [str(v) for v in data.get("required_vars", [])]
-    validated_vars = validate_prompt_templates(
+    required_vars = list(dict.fromkeys(str(v) for v in data.get("required_vars", [])))
+    validate_prompt_templates(
         system_template=system_template,
         user_template=user_template,
         required_vars=required_vars,
@@ -270,7 +289,7 @@ def load_prompt_bundle_from_dir(profile_dir: Path) -> PromptBundle:
         prompt_hash=prompt_hash,
         system_template=system_template,
         user_template=user_template,
-        required_vars=tuple(validated_vars),
+        required_vars=tuple(required_vars),
         temperature=float(data.get("temperature", 0.0)),
         max_tokens=int(data.get("max_tokens", 512)),
         allow_thinking=bool(data.get("allow_thinking", False)),

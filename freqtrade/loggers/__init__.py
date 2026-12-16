@@ -10,6 +10,7 @@ from freqtrade.constants import Config
 from freqtrade.exceptions import OperationalException
 from freqtrade.loggers.buffering_handler import FTBufferingHandler
 from freqtrade.loggers.ft_rich_handler import FtRichHandler
+from freqtrade.loggers.redaction import SensitiveDataFilter
 from freqtrade.loggers.rich_console import get_rich_console
 
 
@@ -19,9 +20,12 @@ from freqtrade.loggers.rich_console import get_rich_console
 logger = logging.getLogger(__name__)
 LOGFORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 
+_SENSITIVE_FILTER = SensitiveDataFilter()
+
 # Initialize bufferhandler - will be used for /log endpoints
 bufferHandler = FTBufferingHandler(1000)
 bufferHandler.setFormatter(Formatter(LOGFORMAT))
+bufferHandler.addFilter(_SENSITIVE_FILTER)
 
 
 error_console = get_rich_console(stderr=True, color_system=None)
@@ -42,6 +46,7 @@ def setup_logging_pre() -> None:
     """
     rh = FtRichHandler(console=error_console)
     rh.setFormatter(Formatter("%(message)s"))
+    rh.addFilter(_SENSITIVE_FILTER)
     logging.basicConfig(
         level=logging.INFO,
         format=LOGFORMAT,
@@ -63,10 +68,16 @@ FT_LOGGING_CONFIG = {
             "format": LOGFORMAT,
         },
     },
+    "filters": {
+        "redact_secrets": {
+            "()": "freqtrade.loggers.redaction.SensitiveDataFilter",
+        },
+    },
     "handlers": {
         "console": {
             "class": "freqtrade.loggers.ft_rich_handler.FtRichHandler",
             "formatter": "basic",
+            "filters": ["redact_secrets"],
         },
     },
     "root": {
@@ -178,8 +189,17 @@ def _create_log_config(config: Config) -> dict[str, Any]:
                 }
             _add_root_handler(log_config, "file")
 
+    log_config.setdefault("filters", {})
+    log_config["filters"].setdefault(
+        "redact_secrets",
+        {"()": "freqtrade.loggers.redaction.SensitiveDataFilter"},
+    )
+
     # Dynamically update some handlers
     for handler_config in log_config.get("handlers", {}).values():
+        filters = handler_config.setdefault("filters", [])
+        if "redact_secrets" not in filters:
+            filters.append("redact_secrets")
         if handler_config.get("class") == "freqtrade.loggers.ft_rich_handler.FtRichHandler":
             handler_config["console"] = error_console
         elif handler_config.get("class") == "logging.handlers.RotatingFileHandler":
@@ -210,9 +230,12 @@ def setup_logging(config: Config) -> None:
 
         logging.config.dictConfig(log_config)
 
-    # Add buffer handler to root logger
+    # Add buffer handler to root logger and ensure all root handlers scrub secrets
     if bufferHandler not in logging.root.handlers:
         logging.root.addHandler(bufferHandler)
+    for handler in logging.root.handlers:
+        if not any(isinstance(f, SensitiveDataFilter) for f in handler.filters):
+            handler.addFilter(_SENSITIVE_FILTER)
 
     # Set color system for console output
     if config.get("print_colorized", True):

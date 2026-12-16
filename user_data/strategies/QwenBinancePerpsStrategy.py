@@ -18,9 +18,12 @@ import math
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pandas as pd
 import talib.abstract as ta
 from pandas import DataFrame
 
+from freqtrade.enums import CandleType, RunMode
+from freqtrade.exchange import timeframe_to_seconds
 from freqtrade.persistence import Trade
 from freqtrade.rpc.brief_protocol import BriefMetric, RetreatPlan, build_default_retreat_plan
 from freqtrade.strategy import IStrategy
@@ -36,6 +39,11 @@ _HARD_SAFETY_EXIT_REASONS: frozenset[str] = frozenset(
         "emergency_exit",
         "liquidation",
     }
+)
+
+
+_BINANCE_OI_TIMEFRAMES: frozenset[str] = frozenset(
+    {"5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"}
 )
 
 
@@ -64,6 +72,278 @@ class QwenBinancePerpsStrategy(IStrategy):
     max_leverage_cap = 3.0
     min_llm_confidence = 0.55
 
+    def _log_once(self, key: tuple[Any, ...], level: int, msg: str, *args: Any) -> None:
+        """Emit a log entry once per unique key (bounded FIFO dict) to prevent 5s tick log spam."""
+        seen: dict[tuple[Any, ...], None] | None = getattr(self, "_logged_keys", None)
+        if seen is None:
+            seen = {}
+            self._logged_keys = seen
+        if key in seen:
+            return
+        if len(seen) >= 256:
+            seen.pop(next(iter(seen)))
+        seen[key] = None
+        logger.log(level, msg, *args)
+
+    def _record_gate_once(
+        self,
+        trace_id: str,
+        *,
+        gate_outcome: str,
+        was_entry_candidate: bool = True,
+        candidate_side: str = "",
+        ref_price: float | None = None,
+    ) -> None:
+        """Record an audit gate outcome once per `(trace_id, gate_outcome, candidate_side)`."""
+        if not trace_id or not self.dp:
+            return
+        seen: dict[tuple[str, str, str], None] | None = getattr(self, "_recorded_gate_keys", None)
+        if seen is None:
+            seen = {}
+            self._recorded_gate_keys = seen
+        key = (trace_id, gate_outcome, candidate_side)
+        if key in seen:
+            return
+        if len(seen) >= 256:
+            seen.pop(next(iter(seen)))
+        seen[key] = None
+        self.dp.record_llm_gate_outcome(
+            trace_id,
+            gate_outcome=gate_outcome,
+            was_entry_candidate=was_entry_candidate,
+            candidate_side=candidate_side,
+            ref_price=ref_price,
+        )
+
+    def _oi_timeframe(self) -> str:
+        """Return an open-interest timeframe supported by Binance `openInterestHist`."""
+        return self.timeframe if self.timeframe in _BINANCE_OI_TIMEFRAMES else "5m"
+
+    def informative_pairs(self) -> list[tuple[str, str, str]]:
+        """Subscribe to funding rate & open interest informative feeds on live/dry-run futures."""
+        if not self.dp or str(self.config.get("trading_mode", "")).lower() != "futures":
+            return []
+        if self.dp.runmode not in (RunMode.LIVE, RunMode.DRY_RUN):
+            return []
+        try:
+            pairs = self.dp.current_whitelist()
+        except Exception:
+            return []
+        if not pairs:
+            return []
+        exchange = getattr(self.dp, "_exchange", None)
+        check_support = getattr(exchange, "check_candle_type_support", None)
+        supports_fr = (
+            check_support(CandleType.FUNDING_RATE) is True if callable(check_support) else False
+        )
+        supports_oi = (
+            check_support(CandleType.OPEN_INTEREST) is True if callable(check_support) else False
+        )
+        fr_tf = "1h"
+        if supports_fr:
+            try:
+                fr_tf = str(self.dp.get_funding_rate_timeframe() or "1h")
+            except Exception:
+                fr_tf = "1h"
+        oi_tf = self._oi_timeframe()
+        info_pairs: list[tuple[str, str, str]] = []
+        for pair in pairs:
+            if supports_fr:
+                info_pairs.append((pair, fr_tf, CandleType.FUNDING_RATE.value))
+            if supports_oi:
+                info_pairs.append((pair, oi_tf, CandleType.OPEN_INTEREST.value))
+        return info_pairs
+
+    @staticmethod
+    def _merge_asof_column(
+        dataframe: DataFrame,
+        informative: DataFrame,
+        value_col: str,
+        target_col: str,
+        *,
+        tolerance: pd.Timedelta | None = None,
+    ) -> None:
+        """Backward-align `value_col` from `informative` onto `dataframe` by UTC `date`."""
+        if (
+            dataframe.empty
+            or informative.empty
+            or "date" not in dataframe.columns
+            or "date" not in informative.columns
+            or value_col not in informative.columns
+        ):
+            return
+        left_dates = pd.to_datetime(dataframe["date"], utc=True, errors="coerce").dt.as_unit("ns")
+        right_dates = pd.to_datetime(informative["date"], utc=True, errors="coerce").dt.as_unit(
+            "ns"
+        )
+        right = (
+            pd.DataFrame(
+                {
+                    "_date_ns": right_dates.to_numpy(),
+                    target_col: pd.to_numeric(informative[value_col], errors="coerce").to_numpy(),
+                }
+            )
+            .dropna(subset=["_date_ns", target_col])
+            .sort_values("_date_ns", kind="mergesort")
+            .drop_duplicates(subset=["_date_ns"], keep="last")
+        )
+        if right.empty:
+            return
+        left_all = pd.DataFrame(
+            {"_orig_pos": range(len(dataframe)), "_date_ns": left_dates.to_numpy()}
+        )
+        left_valid = left_all.dropna(subset=["_date_ns"]).sort_values("_date_ns", kind="mergesort")
+        if left_valid.empty:
+            return
+        merge_kwargs: dict[str, Any] = {"on": "_date_ns", "direction": "backward"}
+        if tolerance is not None:
+            merge_kwargs["tolerance"] = tolerance
+        merged = pd.merge_asof(left_valid, right, **merge_kwargs)
+        result = pd.Series(float("nan"), index=range(len(dataframe)), dtype="float64")
+        result.iloc[merged["_orig_pos"].to_numpy()] = merged[target_col].to_numpy()
+        dataframe[target_col] = result.to_numpy()
+
+    def _load_funding_rate_feature(
+        self, dataframe: DataFrame, pair: str, candle_ts: int | None
+    ) -> None:
+        try:
+            fr_tf = "1h"
+            get_fr_tf = getattr(self.dp, "get_funding_rate_timeframe", None)
+            if callable(get_fr_tf):
+                raw_tf = get_fr_tf()
+                if isinstance(raw_tf, str) and raw_tf:
+                    fr_tf = raw_tf
+            fr_df = self.dp.get_pair_dataframe(pair, fr_tf, CandleType.FUNDING_RATE)
+            if isinstance(fr_df, DataFrame) and not fr_df.empty:
+                src_col = "funding_rate" if "funding_rate" in fr_df.columns else "open"
+                self._merge_asof_column(dataframe, fr_df, src_col, "funding_rate")
+        except Exception as exc:
+            self._log_once(
+                ("perps_fr_hist_err", pair, candle_ts),
+                logging.WARNING,
+                "Failed loading funding_rate informative df: pair=%s candle_ts=%s err=%s",
+                pair,
+                candle_ts,
+                exc,
+            )
+
+        try:
+            fr_info = self.dp.funding_rate(pair)
+            if not isinstance(fr_info, dict):
+                return
+            raw_fr = fr_info.get("fundingRate")
+            if not isinstance(raw_fr, bool) and _is_num(raw_fr):
+                dataframe.loc[dataframe.index[-1], "funding_rate"] = float(raw_fr)
+            raw_mp = fr_info.get("markPrice")
+            if not isinstance(raw_mp, bool) and _is_num(raw_mp) and float(raw_mp) > 0:
+                dataframe.loc[dataframe.index[-1], "mark_price"] = float(raw_mp)
+        except Exception as exc:
+            self._log_once(
+                ("perps_fr_live_err", pair, candle_ts),
+                logging.WARNING,
+                "Failed fetching live funding_rate: pair=%s candle_ts=%s err=%s",
+                pair,
+                candle_ts,
+                exc,
+            )
+
+    def _load_open_interest_feature(
+        self, dataframe: DataFrame, pair: str, candle_ts: int | None
+    ) -> None:
+        try:
+            oi_tf = self._oi_timeframe()
+            oi_df = self.dp.get_pair_dataframe(pair, oi_tf, CandleType.OPEN_INTEREST)
+            if not isinstance(oi_df, DataFrame) or oi_df.empty or "date" not in oi_df.columns:
+                return
+            oi_work = oi_df.copy()
+            oi_col = "open_interest_amount"
+            if (
+                oi_col not in oi_work.columns
+                or pd.to_numeric(oi_work[oi_col], errors="coerce").dropna().empty
+            ):
+                oi_col = "open_interest_value"
+            if oi_col not in oi_work.columns:
+                return
+            oi_work["date"] = pd.to_datetime(oi_work["date"], utc=True, errors="coerce").dt.as_unit(
+                "ns"
+            )
+            oi_work = (
+                oi_work.dropna(subset=["date"])
+                .sort_values("date", kind="mergesort")
+                .drop_duplicates(subset=["date"], keep="last")
+                .reset_index(drop=True)
+            )
+            if len(oi_work) < 2:
+                return
+            oi_tf_secs = timeframe_to_seconds(oi_tf)
+            oi_series = pd.to_numeric(oi_work[oi_col], errors="coerce").replace(0, float("nan"))
+            chg = oi_series.pct_change(fill_method=None) * 100.0
+            # Mask multi-bar gaps so an N-bar jump is not reported as a single-bar OI change.
+            gap_secs = oi_work["date"].diff().dt.total_seconds()
+            chg = chg.where(gap_secs <= oi_tf_secs * 1.5)
+            oi_work["_oi_chg_pct"] = chg
+            self._merge_asof_column(
+                dataframe,
+                oi_work,
+                "_oi_chg_pct",
+                "open_interest_change_pct",
+                tolerance=pd.Timedelta(seconds=max(oi_tf_secs * 3, 900)),
+            )
+        except Exception as exc:
+            self._log_once(
+                ("perps_oi_err", pair, candle_ts),
+                logging.WARNING,
+                "Failed loading open_interest informative df: pair=%s candle_ts=%s err=%s",
+                pair,
+                candle_ts,
+                exc,
+            )
+
+    def _populate_perps_features(self, dataframe: DataFrame, pair: str) -> None:
+        """Populate funding_rate, mark_price, and open_interest_change_pct for futures candles."""
+        for col in ("funding_rate", "open_interest_change_pct", "mark_price"):
+            if col not in dataframe.columns:
+                dataframe[col] = float("nan")
+
+        if (
+            dataframe.empty
+            or not pair
+            or not self.dp
+            or str(self.config.get("trading_mode", "")).lower() != "futures"
+            or self.dp.runmode not in (RunMode.LIVE, RunMode.DRY_RUN)
+        ):
+            return
+
+        candle_ts = _df_last_candle_ts(dataframe)
+        self._load_funding_rate_feature(dataframe, pair, candle_ts)
+        self._load_open_interest_feature(dataframe, pair, candle_ts)
+
+        last_fr = dataframe.iloc[-1].get("funding_rate")
+        last_oi = dataframe.iloc[-1].get("open_interest_change_pct")
+        last_mp = dataframe.iloc[-1].get("mark_price")
+        if not _is_num(last_fr):
+            self._log_once(
+                ("perps_fr_missing", pair, candle_ts),
+                logging.WARNING,
+                "Perps feature funding_rate unavailable after refresh: pair=%s candle_ts=%s "
+                "oi_chg_pct=%s",
+                pair,
+                candle_ts,
+                round(float(last_oi), 4) if _is_num(last_oi) else None,
+            )
+        else:
+            self._log_once(
+                ("perps_ok", pair, candle_ts),
+                logging.INFO,
+                "Perps features populated: pair=%s candle_ts=%s funding_rate=%.6f "
+                "oi_chg_pct=%s mark_price=%s",
+                pair,
+                candle_ts,
+                float(last_fr),
+                f"{float(last_oi):.4f}%" if _is_num(last_oi) else "N/A",
+                f"{float(last_mp):.4f}" if _is_num(last_mp) else "N/A",
+            )
+
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         dataframe["rsi"] = ta.RSI(dataframe, timeperiod=14)
         dataframe["ema_fast"] = ta.EMA(dataframe, timeperiod=9)
@@ -74,6 +354,7 @@ class QwenBinancePerpsStrategy(IStrategy):
         dataframe["bb_width"] = (bbands["upperband"] - bbands["lowerband"]) / bbands[
             "middleband"
         ].replace(0, float("nan"))
+        self._populate_perps_features(dataframe, str((metadata or {}).get("pair") or ""))
         return dataframe
 
     def populate_entry_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
@@ -112,6 +393,80 @@ class QwenBinancePerpsStrategy(IStrategy):
         return dataframe
 
     # --- Strategy-Agnostic Pentagon Protocol Reference Integration ---
+
+    def _latest_candle_ts(self, pair: str) -> int | None:
+        if not self.dp:
+            return None
+        try:
+            df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+        except Exception:
+            return None
+        return _df_last_candle_ts(df)
+
+    def _get_llm_decision(self, pair: str) -> tuple[Any, int | None]:
+        candle_ts = self._latest_candle_ts(pair)
+        if candle_ts is not None:
+            dec = self.dp.get_llm_decision(pair, expected_candle_ts=candle_ts)
+        else:
+            dec = self.dp.get_llm_decision(pair)
+        return dec, candle_ts
+
+    def _exchange_floors_leverage(self) -> bool:
+        exchange = getattr(self.dp, "_exchange", None) if self.dp else None
+        ft_has = getattr(exchange, "_ft_has", None)
+        if isinstance(ft_has, dict) and "floor_leverage" in ft_has:
+            return ft_has.get("floor_leverage") is True
+        ex_name = str(self.config.get("exchange", {}).get("name", "")).lower()
+        trading_mode = str(self.config.get("trading_mode", "")).lower()
+        return ex_name == "binance" and trading_mode == "futures"
+
+    def _get_pair_base_leverage_cap(self, pair: str, max_leverage: float | None = None) -> float:
+        cap = float(self.max_leverage_cap)
+        if max_leverage is not None and _is_num(max_leverage) and float(max_leverage) >= 1.0:
+            cap = min(cap, float(max_leverage))
+        else:
+            exchange = getattr(self.dp, "_exchange", None) if self.dp else None
+            get_max_lev = getattr(exchange, "get_max_leverage", None)
+            if callable(get_max_lev):
+                try:
+                    ex_cap = get_max_lev(pair, None)
+                    if not isinstance(ex_cap, bool) and _is_num(ex_cap) and float(ex_cap) >= 1.0:
+                        cap = min(cap, float(ex_cap))
+                except Exception:
+                    logger.debug("Could not query max leverage for %s", pair, exc_info=True)
+        return max(1.0, cap)
+
+    def _resolve_effective_leverage(
+        self,
+        *,
+        pair: str,
+        base_cap: float,
+        dec: Any | None,
+        candle_ts: int | None = None,
+    ) -> float:
+        """Compute exchange-aligned leverage (single source of truth for orders and briefs)."""
+        if dec is not None and dec.is_actionable and dec.risk_scale > 0:
+            scale = min(1.0, max(0.0, float(dec.risk_scale)))
+            raw = max(1.0, float(base_cap) * scale)
+        else:
+            raw = 1.0
+        if self._exchange_floors_leverage():
+            eff = max(1.0, float(math.floor(round(raw, 6))))
+            if not math.isclose(eff, raw, rel_tol=0.0, abs_tol=1e-6):
+                self._log_once(
+                    ("lev_floor", pair, candle_ts, round(raw, 4), eff),
+                    logging.INFO,
+                    "Leverage floored for integer-only exchange: pair=%s candle_ts=%s "
+                    "base_cap=%.1fx risk_scale=%s raw=%.4fx -> effective=%.1fx",
+                    pair,
+                    candle_ts,
+                    base_cap,
+                    getattr(dec, "risk_scale", None),
+                    raw,
+                    eff,
+                )
+            return eff
+        return max(1.0, round(raw, 1))
 
     def _get_free_margin(self) -> float:
         stake_currency = str(self.config.get("stake_currency", "USDT"))
@@ -163,6 +518,16 @@ class QwenBinancePerpsStrategy(IStrategy):
                 atr = row.get("atr")
                 if _is_num(atr):
                     metrics.append(BriefMetric("ATR", f"{float(atr):.2f}", group="indicator"))
+                fr = row.get("funding_rate")
+                if _is_num(fr):
+                    metrics.append(
+                        BriefMetric("资金费率", f"{float(fr) * 100:+.4f}%", group="market")
+                    )
+                oi_chg = row.get("open_interest_change_pct")
+                if _is_num(oi_chg):
+                    metrics.append(
+                        BriefMetric("持仓量变化", f"{float(oi_chg):+.2f}%", group="market")
+                    )
 
         stake_currency = str(self.config.get("stake_currency", "USDT"))
         free_margin = self._get_free_margin()
@@ -278,6 +643,13 @@ class QwenBinancePerpsStrategy(IStrategy):
         mgr = self.dp.get_approval_manager() if self.dp else None
         if tag_str.startswith("approved:"):
             if mgr is not None and mgr.consume_token(tag_str, pair=pair, side=side):
+                logger.info(
+                    "Approved manual entry token consumed: pair=%s side=%s token=%s rate=%s",
+                    pair,
+                    side,
+                    tag_str,
+                    rate,
+                )
                 return True
             logger.warning(
                 "Denied entry for %s (%s): invalid, expired, or consumed token %s.",
@@ -289,16 +661,32 @@ class QwenBinancePerpsStrategy(IStrategy):
 
         # Only RPC._rpc_force_entry can issue a single-use force-entry permit; bare tag never passes
         if mgr is not None and mgr.consume_force_entry(pair, side):
+            logger.info(
+                "RPC force-entry permit consumed: pair=%s side=%s rate=%s", pair, side, rate
+            )
             return True
 
         if not self.dp:
             return False
 
         dec: Any | None = None
+        candle_ts = self._latest_candle_ts(pair)
         if self.config.get("llm", {}).get("enabled", False):
-            dec = self.dp.get_llm_decision(pair)
+            dec, candle_ts = self._get_llm_decision(pair)
             if not dec.is_actionable:
-                self.dp.record_llm_gate_outcome(
+                self._log_once(
+                    ("entry_degraded", pair, side, candle_ts, dec.candle_ts, dec.error_class.value),
+                    logging.INFO,
+                    "Entry gate deferred/degraded: pair=%s side=%s candle_ts=%s "
+                    "dec_candle_ts=%s error=%s reason=%s",
+                    pair,
+                    side,
+                    candle_ts,
+                    dec.candle_ts,
+                    dec.error_class.value,
+                    dec.reason,
+                )
+                self._record_gate_once(
                     dec.trace_id,
                     gate_outcome="degraded",
                     was_entry_candidate=True,
@@ -308,7 +696,20 @@ class QwenBinancePerpsStrategy(IStrategy):
                 return False
             expected_action = "long" if side == "long" else "short"
             if dec.action != expected_action or dec.confidence < self.min_llm_confidence:
-                self.dp.record_llm_gate_outcome(
+                self._log_once(
+                    ("entry_blocked", pair, side, candle_ts, dec.trace_id),
+                    logging.INFO,
+                    "Entry gate blocked by LLM: pair=%s side=%s candle_ts=%s trace_id=%s "
+                    "dec_action=%s conf=%.2f min_conf=%.2f",
+                    pair,
+                    side,
+                    candle_ts,
+                    dec.trace_id,
+                    dec.action,
+                    dec.confidence,
+                    self.min_llm_confidence,
+                )
+                self._record_gate_once(
                     dec.trace_id,
                     gate_outcome="blocked",
                     was_entry_candidate=True,
@@ -317,21 +718,32 @@ class QwenBinancePerpsStrategy(IStrategy):
                 )
                 return False
 
-        self._submit_manual_entry_brief(
+        sig, created = self._submit_manual_entry_brief(
             pair=pair,
             amount=amount,
             rate=rate,
             tag_str=tag_str,
             side=side,
             dec=dec,
+            candle_ts=candle_ts,
         )
-        if dec is not None and dec.trace_id:
-            self.dp.record_llm_gate_outcome(
+        if created and dec is not None and dec.trace_id:
+            self._record_gate_once(
                 dec.trace_id,
                 gate_outcome="pending_approval",
                 was_entry_candidate=True,
                 candidate_side=side,
                 ref_price=rate,
+            )
+            logger.info(
+                "Entry gate queued for manual approval: pair=%s side=%s candle_ts=%s "
+                "signal_id=%s trace_id=%s lev=%.1fx",
+                pair,
+                side,
+                candle_ts,
+                getattr(sig, "id", "-"),
+                dec.trace_id,
+                getattr(sig, "leverage", 1.0),
             )
         return False
 
@@ -344,15 +756,16 @@ class QwenBinancePerpsStrategy(IStrategy):
         tag_str: str,
         side: str,
         dec: Any | None,
-    ) -> None:
+        candle_ts: int | None = None,
+    ) -> tuple[Any | None, bool]:
         mgr = self.dp.get_approval_manager() if self.dp else None
         if mgr is None:
-            return
+            return None, False
         notional = round(float(amount) * float(rate), 4) if amount > 0 and rate > 0 else 0.0
-        if dec is not None and dec.is_actionable and dec.risk_scale > 0:
-            est_lev = max(1.0, round(self.max_leverage_cap * min(1.0, dec.risk_scale), 1))
-        else:
-            est_lev = 1.0
+        base_cap = self._get_pair_base_leverage_cap(pair)
+        est_lev = self._resolve_effective_leverage(
+            pair=pair, base_cap=base_cap, dec=dec, candle_ts=candle_ts
+        )
         est_stake = round(notional / est_lev, 4) if est_lev > 0 else notional
         sl_price, tp_price = self._compute_sl_tp(rate, side, est_lev)
         est_expires = datetime.now(UTC) + timedelta(seconds=mgr.ttl_secs)
@@ -372,11 +785,11 @@ class QwenBinancePerpsStrategy(IStrategy):
             else "TA 确定性动量信号触发。"
         ]
         risk_warnings = [
-            f"最大杠杆上限 {self.max_leverage_cap:.1f}x",
+            f"最大杠杆上限 {base_cap:.1f}x",
             f"硬止损 {self.stoploss:.1%} (交易所 STOP_MARKET)",
         ]
         try:
-            mgr.submit_signal(
+            return mgr.submit_signal(
                 kind="entry",
                 pair=pair,
                 side=side,
@@ -401,6 +814,7 @@ class QwenBinancePerpsStrategy(IStrategy):
             )
         except Exception:
             logger.exception("Failed to submit entry signal for manual approval")
+            return None, False
 
     def confirm_trade_entry(
         self,
@@ -431,9 +845,21 @@ class QwenBinancePerpsStrategy(IStrategy):
         if not self.dp or not self.config.get("llm", {}).get("enabled", False):
             return True
 
-        dec = self.dp.get_llm_decision(pair)
+        dec, candle_ts = self._get_llm_decision(pair)
         if not dec.is_actionable:
-            self.dp.record_llm_gate_outcome(
+            self._log_once(
+                ("auto_degraded", pair, side, candle_ts, dec.candle_ts, dec.error_class.value),
+                logging.INFO,
+                "Auto entry gate degraded: pair=%s side=%s candle_ts=%s dec_candle_ts=%s "
+                "error=%s reason=%s",
+                pair,
+                side,
+                candle_ts,
+                dec.candle_ts,
+                dec.error_class.value,
+                dec.reason,
+            )
+            self._record_gate_once(
                 dec.trace_id,
                 gate_outcome="degraded",
                 was_entry_candidate=True,
@@ -444,7 +870,21 @@ class QwenBinancePerpsStrategy(IStrategy):
 
         expected_action = "long" if side == "long" else "short"
         approved = dec.action == expected_action and dec.confidence >= self.min_llm_confidence
-        self.dp.record_llm_gate_outcome(
+        self._log_once(
+            ("auto_gate", pair, side, candle_ts, dec.trace_id, approved),
+            logging.INFO,
+            "Auto entry gate %s: pair=%s side=%s candle_ts=%s trace_id=%s "
+            "dec_action=%s conf=%.2f min_conf=%.2f",
+            "approved" if approved else "blocked",
+            pair,
+            side,
+            candle_ts,
+            dec.trace_id,
+            dec.action,
+            dec.confidence,
+            self.min_llm_confidence,
+        )
+        self._record_gate_once(
             dec.trace_id,
             gate_outcome="approved" if approved else "blocked",
             was_entry_candidate=True,
@@ -501,7 +941,7 @@ class QwenBinancePerpsStrategy(IStrategy):
                 else round(stake_amount * lev, 4)
             )
             llm_on = bool(self.dp and self.config.get("llm", {}).get("enabled", False))
-            dec = self.dp.get_llm_decision(pair) if llm_on else None
+            dec = self._get_llm_decision(pair)[0] if llm_on else None
             assess_points = [
                 dec.reason
                 if dec is not None and dec.is_actionable and dec.reason
@@ -523,7 +963,7 @@ class QwenBinancePerpsStrategy(IStrategy):
                 expires_at=est_expires,
             )
             try:
-                mgr.submit_signal(
+                sig, created = mgr.submit_signal(
                     kind="exit",
                     pair=pair,
                     side=side,
@@ -545,6 +985,17 @@ class QwenBinancePerpsStrategy(IStrategy):
                     risk_warnings=risk_warnings,
                     retreat_plan=exit_retreat,
                 )
+                if created:
+                    logger.info(
+                        "Auto exit intercepted for manual approval: pair=%s trade_id=%s "
+                        "side=%s reason=%s rate=%s signal_id=%s",
+                        pair,
+                        trade_id,
+                        side,
+                        reason_str or "auto_exit",
+                        rate,
+                        getattr(sig, "id", "-"),
+                    )
             except Exception:
                 logger.exception("Failed to submit exit signal for manual approval")
 
@@ -573,11 +1024,31 @@ class QwenBinancePerpsStrategy(IStrategy):
                 return proposed_stake
             if mgr.has_force_entry_permit(pair, side):
                 return proposed_stake
-        dec = self.dp.get_llm_decision(pair)
+        dec, _ = self._get_llm_decision(pair)
         if dec.is_actionable and dec.risk_scale > 0:
-            scaled = proposed_stake * min(1.0, max(0.25, dec.risk_scale))
+            # Apply risk_scale linearly to total notional exposure (stake * leverage) rather
+            # than squaring it across both leverage() and custom_stake_amount().
+            target_scale = min(1.0, max(0.25, float(dec.risk_scale)))
+            base_cap = self._get_pair_base_leverage_cap(pair)
+            eff_lev = max(1.0, float(leverage or 1.0))
+            stake_factor = min(1.0, max(0.25, (target_scale * base_cap) / eff_lev))
+            scaled = proposed_stake * stake_factor
             floor_stake = min_stake or 0.0
-            return max(floor_stake, min(max_stake, scaled))
+            final_stake = max(floor_stake, min(max_stake, scaled))
+            logger.debug(
+                "Stake sizing: pair=%s proposed=%.4f target_scale=%.2f base_cap=%.1f "
+                "eff_lev=%.1f stake_factor=%.3f final=%.4f min=%s max=%.4f",
+                pair,
+                proposed_stake,
+                target_scale,
+                base_cap,
+                eff_lev,
+                stake_factor,
+                final_stake,
+                min_stake,
+                max_stake,
+            )
+            return final_stake
         return proposed_stake
 
     def leverage(
@@ -591,13 +1062,17 @@ class QwenBinancePerpsStrategy(IStrategy):
         side: str,
         **kwargs,
     ) -> float:
-        base_cap = min(self.max_leverage_cap, max_leverage)
+        base_cap = self._get_pair_base_leverage_cap(pair, max_leverage=max_leverage)
         if not self.dp or self.dp.runmode.value not in ("live", "dry_run"):
-            return base_cap
-        dec = self.dp.get_llm_decision(pair)
-        if dec.is_actionable and dec.risk_scale > 0:
-            return max(1.0, round(base_cap * min(1.0, dec.risk_scale), 1))
-        return 1.0
+            return (
+                max(1.0, float(math.floor(round(base_cap, 6))))
+                if self._exchange_floors_leverage()
+                else base_cap
+            )
+        dec, candle_ts = self._get_llm_decision(pair)
+        return self._resolve_effective_leverage(
+            pair=pair, base_cap=base_cap, dec=dec, candle_ts=candle_ts
+        )
 
     def custom_exit(
         self,
@@ -610,7 +1085,7 @@ class QwenBinancePerpsStrategy(IStrategy):
     ) -> str | bool | None:
         if not self.dp or self.dp.runmode.value not in ("live", "dry_run"):
             return None
-        dec = self.dp.get_llm_decision(pair)
+        dec, _ = self._get_llm_decision(pair)
         if dec.is_actionable and dec.action == "exit" and dec.confidence >= 0.7:
             return "llm_risk_exit"
         return None
@@ -625,6 +1100,20 @@ def _round_price_local(value: float) -> float:
     if av >= 0.01:
         return round(value, 6)
     return round(value, 8)
+
+
+def _df_last_candle_ts(df: DataFrame | None) -> int | None:
+    if df is None or df.empty or "date" not in df.columns:
+        return None
+    raw_date = df.iloc[-1].get("date")
+    if raw_date is not None and hasattr(raw_date, "timestamp"):
+        try:
+            if type(raw_date) is datetime and raw_date.tzinfo is None:
+                return int(raw_date.replace(tzinfo=UTC).timestamp())
+            return int(raw_date.timestamp())
+        except (TypeError, ValueError, OSError):
+            return None
+    return None
 
 
 def _is_num(value: Any) -> bool:

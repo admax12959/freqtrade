@@ -26,6 +26,7 @@ from freqtrade.rpc.brief_protocol import (
     BriefMetric,
     DecisionBriefPayload,
     RetreatPlan,
+    _calc_stop_margin_loss_ratio,
     build_decision_brief,
     build_default_retreat_plan,
     build_discord_brief_components,
@@ -354,6 +355,64 @@ class SignalApprovalManager:
         with self._lock:
             self._rpc_manager = rpc_manager
 
+    def _exchange_floors_leverage(self, rpc: Any | None = None) -> bool:
+        target_rpc = rpc if rpc is not None else self._rpc_manager
+        inner_rpc = getattr(target_rpc, "_rpc", None)
+        ft = getattr(target_rpc, "_freqtrade", None) or getattr(inner_rpc, "_freqtrade", None)
+        exchange = getattr(ft, "exchange", None)
+        ft_has = getattr(exchange, "_ft_has", None)
+        if isinstance(ft_has, dict) and "floor_leverage" in ft_has:
+            return ft_has.get("floor_leverage") is True
+        ex_name = str(self._config.get("exchange", {}).get("name", "")).lower()
+        trading_mode = str(self._config.get("trading_mode", "")).lower()
+        return ex_name == "binance" and trading_mode == "futures"
+
+    @staticmethod
+    def _rebuild_retreat_for_leverage(
+        retreat_plan: RetreatPlan | dict[str, Any],
+        *,
+        kind: Literal["entry", "exit"],
+        side: str,
+        ref_price: float,
+        stoploss_price: float | None,
+        take_profit_price: float | None,
+        leverage: float,
+        timeframe: str,
+        expires_at: datetime,
+    ) -> RetreatPlan:
+        base = (
+            retreat_plan
+            if isinstance(retreat_plan, RetreatPlan)
+            else RetreatPlan.from_dict(retreat_plan)
+        )
+        return build_default_retreat_plan(
+            kind=kind,
+            side=side,
+            ref_price=ref_price,
+            stoploss_price=stoploss_price,
+            take_profit_price=take_profit_price,
+            leverage=leverage,
+            timeframe=timeframe,
+            expires_at=expires_at,
+            invalidation_exit=base.invalidation_exit,
+            profit_protection=base.profit_protection,
+            time_and_fallback=base.time_and_fallback,
+        )
+
+    def _normalize_leverage(self, leverage: float, rpc: Any | None = None) -> float:
+        raw = float(leverage) if leverage and math.isfinite(leverage) and leverage > 0 else 1.0
+        raw = max(raw, 1.0)
+        if self._exchange_floors_leverage(rpc):
+            floored = max(1.0, float(math.floor(round(raw, 6))))
+            if floored != raw:
+                logger.info(
+                    "Approval leverage normalized for integer-only exchange: %.4fx -> %.1fx",
+                    raw,
+                    floored,
+                )
+            return floored
+        return raw
+
     def _generate_signal_id_locked(self) -> str:
         existing = (
             set(self._pending.keys())
@@ -377,6 +436,14 @@ class SignalApprovalManager:
                 sig.decision_note = sig.decision_note or "TTL 超时自动作废"
                 self._recent.append(sig)
                 expired.append(sig)
+                logger.info(
+                    "Approval signal expired: id=%s kind=%s pair=%s side=%s trace_id=%s",
+                    sig.id,
+                    sig.kind,
+                    sig.pair,
+                    sig.side,
+                    sig.trace_id or "-",
+                )
 
         for tok in list(self._authorized_tokens.keys()):
             auth = self._authorized_tokens[tok]
@@ -559,23 +626,73 @@ class SignalApprovalManager:
 
             for existing in self._pending.values():
                 if (existing.kind, existing.pair, existing.side) == dedup_key:
+                    logger.debug(
+                        "Approval submit deduplicated (pending): existing=%s kind=%s pair=%s "
+                        "side=%s ttl_rem=%ds",
+                        existing.id,
+                        kind,
+                        pair,
+                        norm_side,
+                        existing.ttl_remaining_secs(ref),
+                    )
                     return existing, False
 
             for inflight in self._executing.values():
                 if (inflight.kind, inflight.pair, inflight.side) == dedup_key:
+                    logger.debug(
+                        "Approval submit deduplicated (executing): existing=%s kind=%s pair=%s "
+                        "side=%s",
+                        inflight.id,
+                        kind,
+                        pair,
+                        norm_side,
+                    )
                     return inflight, False
 
             cooldown_until = self._cooldowns.get(dedup_key)
             if cooldown_until is not None and ref < cooldown_until:
+                rem = max(0, int((cooldown_until - ref).total_seconds()))
+                logger.debug(
+                    "Approval submit suppressed (cooldown): kind=%s pair=%s side=%s "
+                    "cooldown_rem=%ds",
+                    kind,
+                    pair,
+                    norm_side,
+                    rem,
+                )
                 return None, False
 
             sig_id = self._generate_signal_id_locked()
             ttl = self.ttl_secs
             expires_at = ref + timedelta(seconds=ttl)
-            eff_leverage = float(leverage) if leverage and leverage > 0 else 1.0
+            raw_leverage = (
+                max(1.0, float(leverage))
+                if leverage and math.isfinite(leverage) and leverage > 0
+                else 1.0
+            )
+            eff_leverage = self._normalize_leverage(raw_leverage)
+            lev_changed = not math.isclose(eff_leverage, raw_leverage, rel_tol=0.0, abs_tol=1e-9)
             eff_stake = float(stake_amount) if stake_amount and stake_amount > 0 else 0.0
             eff_notional = (
-                float(notional) if notional is not None else round(eff_stake * eff_leverage, 4)
+                round(eff_stake * eff_leverage, 4)
+                if (notional is None or (kind == "entry" and lev_changed and eff_stake > 0))
+                else float(notional)
+            )
+            resolved_tf = timeframe or str(self._config.get("timeframe", ""))
+            eff_retreat_plan = (
+                self._rebuild_retreat_for_leverage(
+                    retreat_plan,
+                    kind=kind,
+                    side=norm_side,
+                    ref_price=float(ref_price),
+                    stoploss_price=stoploss_price,
+                    take_profit_price=take_profit_price,
+                    leverage=eff_leverage,
+                    timeframe=resolved_tf or "-",
+                    expires_at=expires_at,
+                )
+                if (lev_changed and retreat_plan is not None)
+                else retreat_plan
             )
             eff_avail = (
                 float(available_margin)
@@ -590,7 +707,7 @@ class SignalApprovalManager:
                 kind=kind,
                 pair=pair,
                 side=norm_side,
-                timeframe=timeframe or str(self._config.get("timeframe", "")),
+                timeframe=resolved_tf,
                 ref_price=float(ref_price),
                 leverage=eff_leverage,
                 stake_amount=eff_stake,
@@ -612,7 +729,7 @@ class SignalApprovalManager:
                 situation_metrics=situation_metrics,
                 assessment_points=assessment_points,
                 risk_warnings=risk_warnings,
-                retreat_plan=retreat_plan,
+                retreat_plan=eff_retreat_plan,
             )
             syn = brief_payload.synthesize_legacy_summaries()
 
@@ -669,6 +786,27 @@ class SignalApprovalManager:
                 "approval_signal": sig_dict,
             }
 
+        logger.info(
+            "Approval signal created: id=%s kind=%s pair=%s side=%s ref_price=%s "
+            "stake=%.4f lev=%.1fx notional=%.4f sl=%s tp=%s avail_margin=%.2f "
+            "min_notional=%.2f conf=%s risk_scale=%s ttl=%ds trace_id=%s",
+            signal.id,
+            signal.kind,
+            signal.pair,
+            signal.side,
+            signal.ref_price,
+            signal.stake_amount,
+            signal.leverage,
+            signal.notional,
+            signal.stoploss_price,
+            signal.take_profit_price,
+            signal.available_margin,
+            signal.min_notional,
+            signal.confidence,
+            signal.risk_scale,
+            ttl,
+            signal.trace_id or "-",
+        )
         self._broadcast(payload)
         return signal, True
 
@@ -867,6 +1005,24 @@ class SignalApprovalManager:
                     break
             return consumed
 
+    def get_trace_id_for_token(self, token: str | None) -> str:
+        """Resolve the LLM ``trace_id`` bound to an ``approved:<SIG-ID>`` execution token."""
+        if not token or ":" not in token:
+            return ""
+        prefix, sig_id = token.split(":", 1)
+        if prefix not in ("approved", "approved_exit"):
+            return ""
+        sig_key = sig_id.strip().upper()
+        if not sig_key:
+            return ""
+        with self._lock:
+            sig = (
+                self._executing.get(sig_key)
+                or self._pending.get(sig_key)
+                or self._find_recent_locked(sig_key)
+            )
+            return str(sig.trace_id or "") if sig is not None else ""
+
     def revoke_token(self, token: str | None) -> None:
         if not token:
             return
@@ -911,10 +1067,29 @@ class SignalApprovalManager:
                     signal.available_margin = raw_avail
                 min_cost = self._resolve_min_notional(rpc, signal.pair, signal.min_notional)
                 signal.min_notional = min_cost
+                prev_lev = signal.leverage
+                signal.leverage = self._normalize_leverage(signal.leverage, rpc=rpc)
+                if not math.isclose(signal.leverage, prev_lev, rel_tol=0.0, abs_tol=1e-9):
+                    if signal.stake_amount > 0:
+                        signal.notional = round(signal.stake_amount * signal.leverage, 4)
+                    if signal.retreat_plan is not None:
+                        signal.retreat_plan = self._rebuild_retreat_for_leverage(
+                            signal.retreat_plan,
+                            kind=signal.kind,
+                            side=signal.side,
+                            ref_price=signal.ref_price,
+                            stoploss_price=signal.stoploss_price,
+                            take_profit_price=signal.take_profit_price,
+                            leverage=signal.leverage,
+                            timeframe=signal.timeframe or "-",
+                            expires_at=signal.expires_at,
+                        )
                 sl_ratio = (
                     signal.retreat_plan.max_margin_loss_pct
                     if signal.retreat_plan is not None
-                    else None
+                    else _calc_stop_margin_loss_ratio(
+                        signal.ref_price, signal.stoploss_price, signal.leverage, signal.side
+                    )
                 )
                 signal.sizing_options = compute_sizing_options(
                     signal.available_margin,
@@ -975,7 +1150,8 @@ class SignalApprovalManager:
                     )
                 return None, None, None, 1.0, f"未找到待审批信号 {sig_key}。"
 
-            eff_lev = leverage if leverage is not None else (signal.leverage or 1.0)
+            raw_lev = leverage if leverage is not None else (signal.leverage or 1.0)
+            eff_lev = self._normalize_leverage(raw_lev, rpc=rpc)
             eff_stake: float | None = stake_amount
             if signal.kind == "entry":
                 eff_stake, size_err = self._resolve_and_check_entry_stake(
@@ -1079,7 +1255,29 @@ class SignalApprovalManager:
             ref=ref,
         )
         if claim_err or signal is None or token is None:
+            logger.warning(
+                "Approval claim rejected: id=%s fraction=%s stake=%s lev=%s reason=%s",
+                sig_key,
+                position_fraction,
+                stake_amount,
+                leverage,
+                claim_err,
+            )
             return False, signal, claim_err
+
+        logger.info(
+            "Approval signal executing: id=%s kind=%s pair=%s side=%s fraction=%s "
+            "stake=%s lev=%.1fx trace_id=%s note=%s",
+            signal.id,
+            signal.kind,
+            signal.pair,
+            signal.side,
+            position_fraction,
+            eff_stake,
+            eff_lev,
+            signal.trace_id or "-",
+            clean_note or "-",
+        )
 
         executed_trade_id: int | None = None
         try:
@@ -1102,6 +1300,14 @@ class SignalApprovalManager:
                 )
                 self._recent.append(signal)
             self._broadcast_failure_report(signal, err_detail)
+            logger.error(
+                "Approval signal execution failed: id=%s kind=%s pair=%s side=%s error=%s",
+                signal.id,
+                signal.kind,
+                signal.pair,
+                signal.side,
+                err_detail,
+            )
             return False, signal, f"信号 {signal.id} 执行失败: {err_detail}"
         finally:
             self.revoke_token(token)
@@ -1120,6 +1326,19 @@ class SignalApprovalManager:
             self._recent.append(signal)
 
         trade_ref = f"持仓 #{executed_trade_id}" if executed_trade_id is not None else "已提交"
+        logger.info(
+            "Approval signal executed: id=%s kind=%s pair=%s side=%s trade_id=%s "
+            "actual_stake=%.4f actual_lev=%.1fx notional=%.4f trace_id=%s",
+            signal.id,
+            signal.kind,
+            signal.pair,
+            signal.side,
+            executed_trade_id,
+            signal.stake_amount,
+            signal.leverage,
+            signal.notional,
+            signal.trace_id or "-",
+        )
         self._broadcast_success_report(signal, trade_ref)
         return True, signal, f"信号 {signal.id} 已批准并提交执行 ({trade_ref})。"
 
@@ -1247,6 +1466,15 @@ class SignalApprovalManager:
             signal.decision_note = clean_note or "人工驳回"
             self._recent.append(signal)
 
+        logger.info(
+            "Approval signal rejected: id=%s kind=%s pair=%s side=%s note=%s trace_id=%s",
+            signal.id,
+            signal.kind,
+            signal.pair,
+            signal.side,
+            signal.decision_note,
+            signal.trace_id or "-",
+        )
         detail = f"信号 {signal.id} 已驳回作废, 未提交任何订单。"
         side_zh = "做空" if signal.side == "short" else "做多"
         report = format_pentagon_notification(

@@ -4005,10 +4005,19 @@ class Exchange(LoggingMixin):
             return
         if self._ft_has.get("floor_leverage", False) is True:
             # Rounding for binance ...
-            leverage = floor(leverage)
+            orig_leverage = leverage
+            leverage = max(1, floor(round(leverage, 6)))
+            if leverage != orig_leverage:
+                logger.info(
+                    "Flooring leverage for %s from %.4fx to %dx (floor_leverage=True).",
+                    pair,
+                    orig_leverage,
+                    leverage,
+                )
         try:
             res = self._api.set_leverage(symbol=pair, leverage=leverage)
             self._log_exchange_response("set_leverage", res)
+            logger.info("Set leverage for %s to %sx.", pair, leverage)
         except ccxt.DDoSProtection as e:
             raise DDosProtection(e) from e
         except (ccxt.BadRequest, ccxt.OperationRejected, ccxt.InsufficientFunds) as e:

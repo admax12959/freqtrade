@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from freqtrade.constants import FULL_DATAFRAME_THRESHOLD
 from freqtrade.data.dataprovider import DataProvider
 from freqtrade.enums import RPCMessageType
+from freqtrade.loggers.redaction import redact_sensitive_text
 from freqtrade.misc import remove_entry_exit_signals
 from freqtrade.rpc.api_server.ws.channel import WebSocketChannel, create_channel
 from freqtrade.rpc.api_server.ws.message_stream import MessageStream
@@ -196,7 +197,10 @@ class ExternalMessageConsumer:
                         )
 
             except (websockets.exceptions.InvalidURI, ValueError) as e:
-                logger.error(f"{ws_url} is an invalid WebSocket URL - {e}")
+                logger.error(
+                    f"{redact_sensitive_text(ws_url)} is an invalid WebSocket URL - "
+                    f"{redact_sensitive_text(str(e))}"
+                )
                 break
 
             except (

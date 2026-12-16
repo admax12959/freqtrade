@@ -341,6 +341,25 @@ class FreqtradeBot(LoggingMixin):
             return px, ""
         return None, f"mark_price_missing:{pair}"
 
+    @staticmethod
+    def _open_trade_mtm_profit(trade: Trade, mark_price: float) -> float:
+        """Compute conservative MtM total profit for an open trade without double-counting
+        funding fees already folded into realized_profit by prior partial exits.
+        """
+        tp = float(trade.calculate_profit(mark_price).total_profit)
+        if trade.trading_mode == TradingMode.FUTURES and trade.orders:
+            funding_already_realized = 0.0
+            pending_ff = 0.0
+            for o in trade.orders:
+                if o.ft_is_open or not o.filled:
+                    continue
+                pending_ff += float(o.funding_fee or 0.0)
+                if o.ft_order_side != trade.entry_side:
+                    funding_already_realized += pending_ff
+                    pending_ff = 0.0
+            tp -= funding_already_realized
+        return tp
+
     def _compute_open_trades_mtm(
         self, open_trades: list[Trade], now_ms: float
     ) -> tuple[float, bool, str]:
@@ -354,7 +373,7 @@ class FreqtradeBot(LoggingMixin):
                 degraded_reason = degraded_reason or reason
                 continue
             try:
-                tp = float(ot.calculate_profit(mark_price).total_profit)
+                tp = self._open_trade_mtm_profit(ot, mark_price)
                 if math.isfinite(tp):
                     open_total_profit += tp
                 else:
@@ -893,6 +912,7 @@ class FreqtradeBot(LoggingMixin):
                     created_at=dt_now(),
                 )
             )
+            Trade.session.flush()
 
     def _link_llm_trade(self, pair: str, trade: Trade, pos_adjust: bool) -> None:
         if self.llm is not None and not pos_adjust and trade.id is not None:

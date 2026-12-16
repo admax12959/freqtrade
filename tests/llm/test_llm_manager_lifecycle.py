@@ -102,7 +102,8 @@ def test_manager_non_blocking_dedup_gate_link_and_clean_reload(tmp_path):
     )
     mgr = LLMManager(cfg, dp, client=client)
     try:
-        # Ensure a prompt exists & is active
+        # Ensure a provider & prompt exist and are active
+        mgr.store.activate_provider(mgr.store.list_providers()[0].id)
         mgr.store.create_prompt(
             PromptCreate(
                 profile="test_prof",
@@ -189,6 +190,7 @@ def test_manager_circuit_open_emits_cooldown_warning_alert(tmp_path) -> None:
     )
     mgr = LLMManager(cfg, dp, rpc=FakeRPC(), client=client)
     try:
+        mgr.store.activate_provider(mgr.store.list_providers()[0].id)
         mgr.store.create_prompt(
             PromptCreate(profile="p", system_template="规则", user_template="pair={{ pair }}"),
             activate=True,

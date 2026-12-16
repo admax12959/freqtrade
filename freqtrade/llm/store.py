@@ -945,7 +945,7 @@ class LLMStore:
         llm_config: dict[str, Any],
         user_data_dir: Path,
         *,
-        activate_legacy: bool = True,
+        activate_legacy: bool = False,
     ) -> None:
         """Seed initial provider and prompt bundle when tables are empty."""
         if not self.list_providers() and llm_config.get("base_url") and llm_config.get("model"):

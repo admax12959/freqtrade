@@ -456,7 +456,12 @@ describe('LLM Prompt Library & Council UI (Phase 4 Item 26)', () => {
     vi.spyOn(freqtradeApi, 'strategies').mockResolvedValue({
       strategies: ['QwenBinancePerpsStrategy', 'AltStrategy'],
     });
-    const fetchStatusSpy = vi.spyOn(llmApi, 'getStatus').mockResolvedValue(webserverStatus);
+    const fetchStatusSpy = vi.spyOn(llmApi, 'getStatus').mockImplementation(async (_botId, opts) =>
+      makeStatus({
+        ...webserverStatus,
+        active_strategy: opts?.strategy ?? null,
+      }),
+    );
     const fetchBindingsSpy = vi.spyOn(llmApi, 'listBindings').mockResolvedValue({
       quant_strategy: 'AltStrategy',
       agent_mode: 'multi',
@@ -464,6 +469,9 @@ describe('LLM Prompt Library & Council UI (Phase 4 Item 26)', () => {
       heterogeneity_status: 'heterogeneous',
       bindings: [],
     });
+    const updateConfigSpy = vi
+      .spyOn(llmApi, 'updateConfig')
+      .mockResolvedValue(makeStatus({ ...webserverStatus, active_strategy: 'AltStrategy' }));
 
     render(
       <TestProviders initialEntries={['/llm/prompts']}>
@@ -489,6 +497,19 @@ describe('LLM Prompt Library & Council UI (Phase 4 Item 26)', () => {
       );
       expect(fetchBindingsSpy).toHaveBeenCalledWith('bot-1', 'AltStrategy', expect.anything());
     });
+
+    // Regression: selector must stay mounted even after backend echoes active_strategy='AltStrategy'
+    expect(screen.getByTestId('llm-strategy-selector')).toBeInTheDocument();
+
+    // Regression: updateAgentMode forwards selectedStrategy to PUT /llm/config?strategy=
+    await act(async () => {
+      await useLlmStore.getState().updateAgentMode('bot-1', 'multi');
+    });
+    expect(updateConfigSpy).toHaveBeenCalledWith(
+      'bot-1',
+      { agent_mode: 'multi' },
+      { strategy: 'AltStrategy' },
+    );
   });
 
   it('supports Starter template 1-click clone and Cold-Start Path A/B modal in LlmPromptsPage', async () => {

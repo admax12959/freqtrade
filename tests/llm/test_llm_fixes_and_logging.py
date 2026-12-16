@@ -389,6 +389,7 @@ def test_manager_hydrates_fresh_decisions_on_restart_and_prioritizes_candidates(
             mgr1._pending_jobs.clear()
         assert popped is not None and popped.pair == "BTC/USDT:USDT"
 
+        mgr1.store.activate_provider(mgr1.store.list_providers()[0].id)
         mgr1.store.create_prompt(
             PromptCreate(profile="p", system_template="规则", user_template="pair={{ pair }}"),
             activate=True,
@@ -857,6 +858,7 @@ async def test_manager_late_job_does_not_overwrite_newer_candle_and_logs_missing
         cfg, dp, client=OpenAICompatClient(SSRFPolicy(), transport=httpx.MockTransport(handler))
     )
     try:
+        mgr.store.activate_provider(mgr.store.list_providers()[0].id)
         mgr.store.create_prompt(
             PromptCreate(
                 profile="p",
@@ -1157,6 +1159,7 @@ async def test_manager_early_degraded_branches_do_not_overwrite_newer_candle_and
         ),
     )
     try:
+        mgr.store.activate_provider(mgr.store.list_providers()[0].id)
         mgr.store.create_prompt(
             PromptCreate(
                 profile="p",
@@ -1241,6 +1244,7 @@ def test_manager_dispatcher_acquires_semaphore_before_pop_for_candidate_priority
         cfg, dp, client=OpenAICompatClient(SSRFPolicy(), transport=httpx.MockTransport(handler))
     )
     try:
+        mgr.store.activate_provider(mgr.store.list_providers()[0].id)
         mgr.store.create_prompt(
             PromptCreate(profile="p", system_template="s", user_template="pair={{ pair }}"),
             activate=True,

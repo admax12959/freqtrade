@@ -321,8 +321,11 @@ export const useLlmStore = create<LlmStoreState>()((set, get) => ({
   },
 
   updateAgentMode: async (botId, agentMode) => {
+    const selectedStrategy = get().byBot[botId]?.selectedStrategy ?? null;
     try {
-      const updated = await llmApi.updateConfig(botId, { agent_mode: agentMode });
+      const updated = selectedStrategy
+        ? await llmApi.updateConfig(botId, { agent_mode: agentMode }, { strategy: selectedStrategy })
+        : await llmApi.updateConfig(botId, { agent_mode: agentMode });
       const refreshed = await get().fetchStatus(botId);
       return refreshed ?? updated;
     } catch (err) {

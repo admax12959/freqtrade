@@ -94,8 +94,18 @@ export const llmApi = {
   },
 
   // --- Council Config, 2D Bindings & Halt Control ---
-  updateConfig: (botId: string, payload: RuntimeConfigUpdate, opts?: RequestOpts) =>
-    botFetch<LLMStatusOut>(botId, '/llm/config', { method: 'PUT', body: payload, ...opts }),
+  updateConfig: (
+    botId: string,
+    payload: RuntimeConfigUpdate,
+    opts?: RequestOpts & { strategy?: string | null },
+  ) =>
+    botFetch<LLMStatusOut>(botId, '/llm/config', {
+      method: 'PUT',
+      body: payload,
+      query: { strategy: opts?.strategy || undefined },
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
+    }),
 
   listBindings: (botId: string, strategy?: string | null, opts?: RequestOpts) =>
     botFetch<StrategyBindingListOut>(botId, '/llm/bindings', {

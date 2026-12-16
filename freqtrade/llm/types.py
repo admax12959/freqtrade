@@ -496,6 +496,7 @@ class StrategyBindingListOut(BaseModel):
     binding_epoch: int = 1
     heterogeneity_status: HeterogeneityStatus = HeterogeneityStatus.SINGLE
     bindings: list[StrategyBindingOut] = Field(default_factory=list)
+    cold_start_status: ColdStartStatusOut | None = None
 
 
 class StrategyBindingUpdate(BaseModel):

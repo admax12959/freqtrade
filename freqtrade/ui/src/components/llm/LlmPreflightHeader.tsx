@@ -132,7 +132,10 @@ export function LlmPreflightHeader({ botId, onOpenHaltResume }: LlmPreflightHead
     resolvedBotId && hasCouncilCapability(llmStatus) && !botLlm?.councilUnsupported,
   );
   const needsStrategySelector = Boolean(
-    councilSupported && llmStatus && llmStatus.runtime_attached === false && !llmStatus.active_strategy,
+    councilSupported &&
+      llmStatus &&
+      llmStatus.runtime_attached === false &&
+      (!llmStatus.active_strategy || Boolean(botLlm?.selectedStrategy)),
   );
 
   const [availableStrategies, setAvailableStrategies] = useState<string[]>([]);

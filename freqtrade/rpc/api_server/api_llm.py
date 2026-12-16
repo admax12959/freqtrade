@@ -801,12 +801,23 @@ def list_strategy_bindings(
         role_map.get(LLMRole.REVIEWER),
         role_map.get(LLMRole.CRITIC),
     )
+    top_cold_start = (
+        get_cold_start_status(
+            store,
+            config,
+            quant_strategy=eff_strategy,
+            role=LLMRole.REVIEWER,
+        )
+        if eff_strategy
+        else None
+    )
     return StrategyBindingListOut(
         quant_strategy=eff_strategy,
         agent_mode=agent_mode,
         binding_epoch=binding_epoch,
         heterogeneity_status=hetero,
         bindings=bindings_out,
+        cold_start_status=top_cold_start,
     )
 
 

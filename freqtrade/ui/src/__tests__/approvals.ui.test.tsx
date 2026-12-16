@@ -1,10 +1,12 @@
 import type { ReactNode } from 'react';
 import { MantineProvider } from '@mantine/core';
 import { ModalsProvider } from '@mantine/modals';
-import { Notifications } from '@mantine/notifications';
+import { Notifications, notifications } from '@mantine/notifications';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import dayjs from 'dayjs';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { formatLocalTimestamp } from '@/components/llm/formatters';
 import { ApprovalQueueCard } from '@/components/trading/ApprovalQueueCard';
 import { approvalsApi } from '@/core/api/approvalsApi';
 import type { ApprovalsResponse, PendingApprovalSignal } from '@/core/api/types';
@@ -13,6 +15,7 @@ import { initI18n } from '@/i18n';
 import { tradingEn } from '@/i18n/locales/en/trading';
 import { tradingZhCN } from '@/i18n/locales/zh-CN/trading';
 import { createEmptyBotRuntime, useBotStore } from '@/store/botStore';
+import { useUiStore } from '@/store/uiStore';
 
 function TestWrapper({ children }: { children: ReactNode }) {
   return (
@@ -37,14 +40,58 @@ function makeSignal(overrides: Partial<PendingApprovalSignal> = {}): PendingAppr
     leverage: 3,
     notional: 600,
     available_margin: 400,
+    min_notional: 300,
     sizing_options: [
-      { label: '100%', fraction: 1.0, stake_amount: 380, notional: 1140, meets_min_notional: true },
-      { label: '75%', fraction: 0.75, stake_amount: 285, notional: 855, meets_min_notional: true },
-      { label: '50%', fraction: 0.5, stake_amount: 190, notional: 570, meets_min_notional: true },
-      { label: '25%', fraction: 0.25, stake_amount: 95, notional: 285, meets_min_notional: false },
+      {
+        label: '100%',
+        fraction: 1.0,
+        stake_amount: 380,
+        notional: 1140,
+        meets_min_notional: true,
+        max_loss_usdt: 29.63,
+        min_notional: 300,
+      },
+      {
+        label: '75%',
+        fraction: 0.75,
+        stake_amount: 285,
+        notional: 855,
+        meets_min_notional: true,
+        max_loss_usdt: 22.22,
+        min_notional: 300,
+      },
+      {
+        label: '50%',
+        fraction: 0.5,
+        stake_amount: 190,
+        notional: 570,
+        meets_min_notional: true,
+        max_loss_usdt: 14.81,
+        min_notional: 300,
+      },
+      {
+        label: '25%',
+        fraction: 0.25,
+        stake_amount: 95,
+        notional: 285,
+        meets_min_notional: false,
+        max_loss_usdt: 7.41,
+        min_notional: 300,
+      },
     ],
     stoploss_price: 91800.0,
     take_profit_price: 98500.0,
+    retreat_plan: {
+      hard_stop: 'Exchange STOP_MARKET at 91800.0 (-2.60%)',
+      invalidation_exit: 'Exit on 15m close below EMA50 (93100.0)',
+      profit_protection: 'Move stop to breakeven after +1.5% move',
+      time_and_fallback: 'Close if flat after 12 candles (3h)',
+      stop_distance_pct: -0.026,
+      tp_distance_pct: 0.0451,
+      max_margin_loss_pct: 0.078,
+      breakeven_price: 96701.0,
+      risk_reward_ratio: 1.73,
+    },
     timeframe: '15m',
     entry_tag: 'llm_breakout_v2',
     confidence: 0.85,
@@ -54,7 +101,7 @@ function makeSignal(overrides: Partial<PendingApprovalSignal> = {}): PendingAppr
     ta_summary: 'EMA20>EMA50 | RSI=61.4 | ATR=1.1%',
     account_summary: 'Equity 5000 USDT | Free 4200 USDT | Open 1/5',
     risk_note: 'Funding rate elevated at +0.045% before NY open.',
-    brief_text: 'BLUF: Enter LONG BTC/USDT:USDT at 94250.5 with 3x leverage.',
+    brief_text: 'Enter LONG BTC/USDT:USDT at 94250.5 with 3x leverage.',
     created_at: '2026-12-16T08:00:00Z',
     expires_at: '2026-12-16T08:05:00Z',
     ttl_remaining_secs: 240,
@@ -74,7 +121,7 @@ function makeApprovalsResponse(overrides: Partial<ApprovalsResponse> = {}): Appr
   };
 }
 
-describe('ApprovalQueueCard (Pentagon Decision Brief Approval Queue)', () => {
+describe('ApprovalQueueCard', () => {
   const initialBotState = useBotStore.getState();
 
   beforeAll(() => {
@@ -152,11 +199,11 @@ describe('ApprovalQueueCard (Pentagon Decision Brief Approval Queue)', () => {
     );
     expect(screen.getByTestId('approval-pending-count')).toHaveTextContent('Pending 0');
     expect(screen.getByTestId('approval-empty-status')).toHaveTextContent(
-      'No pending decision briefs; auto-orders are blocked',
+      'No pending signals; auto-orders are blocked',
     );
   });
 
-  it('renders Pentagon decision card, requires Hitstop confirmation modal before approveSignal, and supports rejectSignal', async () => {
+  it('renders signal card with retreat plan, local timestamps, max loss per tier, requires confirmation modal before approveSignal, and supports rejectSignal', async () => {
     const sig1 = makeSignal({ id: 'SIG-1042' });
     const sig2 = makeSignal({
       id: 'SIG-1043',
@@ -164,6 +211,7 @@ describe('ApprovalQueueCard (Pentagon Decision Brief Approval Queue)', () => {
       pair: 'ETH/USDT:USDT',
       side: 'short',
       trade_id: 12,
+      retreat_plan: null,
       risk_note: '',
     });
 
@@ -208,14 +256,29 @@ describe('ApprovalQueueCard (Pentagon Decision Brief Approval Queue)', () => {
 
     expect(screen.getByTestId('approval-pending-count')).toHaveTextContent('Pending 2');
     const card1 = screen.getByTestId('approval-signal-SIG-1042');
-    expect(within(card1).getByText('[BRIEF // SIG-1042]')).toBeInTheDocument();
+    const expectedLocalTime = dayjs('2026-12-16T08:00:00Z').format('YYYY-MM-DD HH:mm:ss');
+    expect(within(card1).getByText('[SIGNAL // SIG-1042]')).toBeInTheDocument();
     expect(within(card1).getByText('BTC/USDT:USDT')).toBeInTheDocument();
     expect(within(card1).getByText('Confidence: 85%')).toBeInTheDocument();
+    expect(screen.getByTestId('approval-time-SIG-1042')).toHaveTextContent(expectedLocalTime);
     expect(screen.getByTestId('approval-ttl-SIG-1042')).toHaveTextContent('TTL 240s');
     expect(within(card1).getByText(sig1.reasoning)).toBeInTheDocument();
     expect(within(card1).getByText(sig1.ta_summary)).toBeInTheDocument();
     expect(screen.getByTestId('approval-risk-note-SIG-1042')).toHaveTextContent(sig1.risk_note);
     expect(screen.getByText('SOL/USDT:USDT')).toBeInTheDocument();
+
+    // Retreat plan section displays all 4 retreat dimensions + R:R
+    const retreatBox = screen.getByTestId('approval-retreat-plan-SIG-1042');
+    expect(retreatBox).toHaveTextContent('R:R: 1.73');
+    expect(retreatBox).toHaveTextContent('Exchange STOP_MARKET at 91800.0 (-2.60%)');
+    expect(retreatBox).toHaveTextContent('Exit on 15m close below EMA50 (93100.0)');
+    expect(retreatBox).toHaveTextContent('Move stop to breakeven after +1.5% move');
+    expect(retreatBox).toHaveTextContent('Close if flat after 12 candles (3h)');
+
+    // 4-tier sizing displays max loss (-X.XX U) and min notional status
+    expect(screen.getByTestId('approval-tier-SIG-1042-100')).toHaveTextContent('-29.63 U');
+    expect(screen.getByTestId('approval-tier-SIG-1042-25')).toHaveTextContent('-7.41 U');
+    expect(screen.getByTestId('approval-tier-SIG-1042-25')).toHaveTextContent('Below Min');
 
     // Override stake input on entry signal
     const stakeInput = screen.getByTestId('approval-stake-input-SIG-1042');
@@ -225,7 +288,7 @@ describe('ApprovalQueueCard (Pentagon Decision Brief Approval Queue)', () => {
     expect(screen.queryByTestId('approval-stake-input-SIG-1043')).not.toBeInTheDocument();
     expect(screen.queryByTestId('approval-tier-selector-SIG-1043')).not.toBeInTheDocument();
 
-    // Clicking Approve must open Hitstop confirmation modal first — NOT immediately fire approveSignal
+    // Clicking Approve must open confirmation modal first — NOT immediately fire approveSignal
     fireEvent.click(screen.getByTestId('approval-approve-btn-SIG-1042'));
     expect(approveSpy).not.toHaveBeenCalled();
 
@@ -243,7 +306,6 @@ describe('ApprovalQueueCard (Pentagon Decision Brief Approval Queue)', () => {
     });
 
     // Now select 3/4 (75%) tier button -> sends position_fraction: 0.75
-    expect(screen.getByTestId('approval-tier-SIG-1042-25')).toHaveTextContent('Below min notional');
     fireEvent.click(screen.getByTestId('approval-tier-SIG-1042-75'));
     expect(within(card1).getByText('285.00 USDT')).toBeInTheDocument();
     expect(within(card1).getByText('855.00 USDT')).toBeInTheDocument();
@@ -269,7 +331,7 @@ describe('ApprovalQueueCard (Pentagon Decision Brief Approval Queue)', () => {
     expect(getSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
-  it('disables Approve on zero/empty custom stake, handles undersized-tier { ok: false, detail }, renders bluf/executing status, and formats small balances', async () => {
+  it('disables Approve on zero/empty custom stake, handles undersized-tier { ok: false, detail }, renders summary/executing status, and formats small balances', async () => {
     const sigEntry = makeSignal({
       id: 'SIG-2001',
       bluf: 'Enter LONG BTC/USDT:USDT at 94250.5 with hard stop 91800.0.',
@@ -338,8 +400,10 @@ describe('ApprovalQueueCard (Pentagon Decision Brief Approval Queue)', () => {
     // Exit card without stoploss_price does not render "hard stop —"
     expect(within(card2).queryByText(/hard stop —/i)).not.toBeInTheDocument();
 
-    // Small available_margin (8.79) uses 0.95 safety ratio (8.3505 -> 8.35U) with 2 decimals (< 100)
-    expect(screen.getByTestId('approval-tier-SIG-2001-100')).toHaveTextContent('8.35U');
+    // Small available_margin (8.79) uses 0.95 safety ratio (8.3505 -> 8.35U) with 2 decimals (< 100) and derives max loss
+    const tier100 = screen.getByTestId('approval-tier-SIG-2001-100');
+    expect(tier100).toHaveTextContent('8.35U');
+    expect(tier100).toHaveTextContent('-0.65 U');
 
     // Zero or empty custom stake disables Approve & Execute (no silent fallback to signal.stake_amount)
     const stakeInput = screen.getByTestId('approval-stake-input-SIG-2001');
@@ -380,16 +444,98 @@ describe('ApprovalQueueCard (Pentagon Decision Brief Approval Queue)', () => {
     });
   });
 
-  it('contains strictly ZERO emoji in all zh-CN and en approvals i18n strings', () => {
+  it('formats local timestamps as YYYY-MM-DD HH:mm:ss and enforces i18n parity without emoji or banned jargon', () => {
+    const utcIso = '2026-12-16T08:00:00Z';
+    const expected = dayjs(utcIso).format('YYYY-MM-DD HH:mm:ss');
+    expect(formatLocalTimestamp(utcIso)).toBe(expected);
+    expect(formatLocalTimestamp('2026-12-16 08:00:00')).toBe(expected);
+    expect(formatLocalTimestamp(null)).toBe('—');
+
     const emojiRegex = /[\p{Extended_Pictographic}\u2600-\u27BF]/u;
+    const bannedRegex = /bluf|pentagon|五角大楼|零\s*emoji/i;
+
+    const zhKeys = Object.keys(tradingZhCN.approvals).sort();
+    const enKeys = Object.keys(tradingEn.approvals).sort();
+    expect(zhKeys).toEqual(enKeys);
 
     for (const [key, val] of Object.entries(tradingZhCN.approvals)) {
       expect(emojiRegex.test(val), `Emoji detected in zh-CN approvals.${key}: ${val}`).toBe(
         false,
       );
+      expect(bannedRegex.test(val), `Banned jargon in zh-CN approvals.${key}: ${val}`).toBe(
+        false,
+      );
     }
     for (const [key, val] of Object.entries(tradingEn.approvals)) {
       expect(emojiRegex.test(val), `Emoji detected in en approvals.${key}: ${val}`).toBe(false);
+      expect(bannedRegex.test(val), `Banned jargon in en approvals.${key}: ${val}`).toBe(false);
+    }
+  });
+
+  it('localizes WebSocket notification titles and liquidation warning summaries by uiStore locale', () => {
+    const showSpy = vi.spyOn(notifications, 'show').mockImplementation(() => '');
+    const refreshSpy = vi
+      .spyOn(useBotStore.getState(), 'refreshLiveSnapshot')
+      .mockResolvedValue(undefined);
+    const prevLocale = useUiStore.getState().locale;
+
+    try {
+      useBotStore.setState({
+        bots: [
+          {
+            id: 'local-1',
+            name: 'Local Bot',
+            baseUrl: '',
+            authMode: 'jwt',
+            username: 'freqtrader',
+            autoConnectWs: false,
+          },
+        ],
+      });
+
+      useUiStore.getState().setLocale('zh-CN');
+      useBotStore.getState().handleWsMessage('local-1', {
+        type: 'entry_fill',
+        pair: 'BTC/USDT:USDT',
+        trade_id: 7,
+      });
+      expect(showSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          title: '本地节点 (Local Bot) · 建仓成交 (entry_fill)',
+          message: 'BTC/USDT:USDT #7',
+        }),
+      );
+
+      useBotStore.getState().handleWsMessage('local-1', {
+        type: 'liquidation_warning',
+        pair: 'ETH/USDT:USDT',
+        trade_id: 9,
+        liquidation_price: 2800,
+        remaining_ratio: 0.125,
+      });
+      expect(showSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          title: '本地节点 (Local Bot) · 强平预警 (liquidation_warning)',
+          message: 'ETH/USDT:USDT · #9 · 强平价 2800 · 剩余缓冲 12.5%',
+        }),
+      );
+
+      useUiStore.getState().setLocale('en');
+      useBotStore.getState().handleWsMessage('local-1', {
+        type: 'exit_fill',
+        pair: 'BTC/USDT:USDT',
+        trade_id: 7,
+        profit_ratio: 0.02,
+      });
+      expect(showSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          title: 'Local Bot · exit_fill',
+          message: 'BTC/USDT:USDT #7',
+        }),
+      );
+      expect(refreshSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      useUiStore.getState().setLocale(prevLocale);
     }
   });
 });

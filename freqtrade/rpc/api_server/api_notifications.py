@@ -8,7 +8,6 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Iterable
-from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
@@ -21,6 +20,7 @@ from freqtrade.llm.ssrf import PinnedAsyncHTTPTransport, SSRFBlockedError
 from freqtrade.rpc.api_server.deps import get_config, get_rpc_optional
 from freqtrade.rpc.approval import (
     format_discord_pentagon_event_embed,
+    format_local_datetime,
     format_pentagon_notification,
     strip_emojis,
 )
@@ -309,21 +309,21 @@ def _build_discord_test_embed(
     disable_emoji: bool = False,
     brief_style: str = "default",
 ) -> dict[str, Any]:
-    now_iso = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    now_str = format_local_datetime()
     is_alert = target == "alert"
     style = str(brief_style or "default").strip().lower()
-    strip = bool(disable_emoji or style == "pentagon")
+    strip = bool(disable_emoji)
 
-    if style == "pentagon":
+    if style in ("pentagon", "decision"):
         channel_label = "告警频道" if is_alert else "主频道"
-        title = f"[连通性测试] Discord {channel_label}"
+        icon = "" if strip else ("⚠️ " if is_alert else "✅ ")
+        title = f"{icon}Discord {channel_label}连通测试"
         bluf = (message or "").strip() or (
-            f"Discord {channel_label} 推送链路连通性核验通过, 人工审批简报与风控告警可正常送达。"
+            f"Discord {channel_label} 推送与交互按钮链路正常。"
         )
         rows: list[tuple[str, Any]] = [
             ("目标通道", channel_label),
-            ("核验时间", now_iso),
-            ("简报规范", "五角大楼 BLUF (零 Emoji)"),
+            ("发送时间", now_str),
         ]
         if bot_name:
             rows.insert(0, ("实例名称", bot_name))
@@ -332,7 +332,8 @@ def _build_discord_test_embed(
             title=title,
             bluf=bluf,
             fields=rows,
-            footer_text="连通性核验 | 零 Emoji 规范",
+            footer_text=f"连通测试 · {now_str}",
+            disable_emoji=strip,
         )
 
     title = "Freqtrade Alert Channel Test" if is_alert else "Freqtrade Notification Test"
@@ -343,7 +344,7 @@ def _build_discord_test_embed(
     )
     fields = [
         {"name": "Target", "value": target, "inline": True},
-        {"name": "Time", "value": now_iso, "inline": True},
+        {"name": "Time", "value": now_str, "inline": True},
     ]
     if bot_name:
         fields.insert(0, {"name": "Bot", "value": bot_name, "inline": True})
@@ -652,18 +653,19 @@ async def _test_telegram(
         )
 
     style = str(brief_style or "default").strip().lower()
-    if style == "pentagon":
+    if style in ("pentagon", "decision"):
         bluf = (custom_message or "").strip() or (
-            "Telegram 通道连通性核验通过, 人工审批指令 (/pending, /approve, /reject) 可正常运行。"
+            "Telegram 推送与审批指令 (/pending, /approve, /reject) 连通正常。"
         )
+        icon = "" if disable_emoji else "✅ "
         text = format_pentagon_notification(
-            title="Telegram 连通性测试",
+            title=f"{icon}Telegram 连通测试",
             bluf=bluf,
             fields={
                 "实例名称": bot_name or "Freqtrade",
                 "目标通道": target,
-                "简报规范": "五角大楼 BLUF",
             },
+            disable_emoji=disable_emoji,
         )
     else:
         prefix = f"[{bot_name}] " if bot_name else ""

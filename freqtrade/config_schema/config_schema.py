@@ -749,9 +749,9 @@ CONF_SCHEMA = {
                     "default": False,
                 },
                 "brief_style": {
-                    "description": "Notification brief style ('default' or 'pentagon').",
+                    "description": "Notification style ('default', 'decision', or 'pentagon').",
                     "type": "string",
-                    "enum": ["default", "pentagon"],
+                    "enum": ["default", "decision", "pentagon"],
                     "default": "default",
                 },
             },
@@ -811,6 +811,18 @@ CONF_SCHEMA = {
                     "description": f"Discord Owner User ID. {__VIA_ENV} DISCORD_OWNER_ID",
                     "type": "string",
                 },
+                "authorized_user_ids": {
+                    "description": "Extra Discord user IDs allowed to click approval buttons.",
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "enable_interactions": {
+                    "description": (
+                        "Enable Discord Gateway listener for interactive buttons in bot_app mode."
+                    ),
+                    "type": "boolean",
+                    "default": True,
+                },
                 "webhook_url": {
                     "description": (
                         f"Discord webhook URL. {__VIA_ENV} FREQTRADE__DISCORD__WEBHOOK_URL"
@@ -841,9 +853,9 @@ CONF_SCHEMA = {
                     "default": False,
                 },
                 "brief_style": {
-                    "description": "Notification brief style ('default' or 'pentagon').",
+                    "description": "Notification style ('default', 'decision', or 'pentagon').",
                     "type": "string",
-                    "enum": ["default", "pentagon"],
+                    "enum": ["default", "decision", "pentagon"],
                     "default": "default",
                 },
                 "exit_fill": {

@@ -48,6 +48,7 @@ from freqtrade.rpc.approval import (
     render_telegram_brief,
     render_telegram_pentagon_event,
     strip_emojis,
+    translate_trading_term,
 )
 from freqtrade.rpc.rpc_types import (
     RPCEntryMsg,
@@ -205,12 +206,15 @@ class Telegram(RPCHandler):
     @property
     def _is_pentagon_style(self) -> bool:
         tg_cfg = self._config.get("telegram", {})
-        return str(tg_cfg.get("brief_style") or "default").strip().lower() == "pentagon"
+        return str(tg_cfg.get("brief_style") or "default").strip().lower() in (
+            "pentagon",
+            "decision",
+        )
 
     @property
     def _disable_emoji(self) -> bool:
         tg_cfg = self._config.get("telegram", {})
-        return bool(tg_cfg.get("disable_emoji", False) or self._is_pentagon_style)
+        return bool(tg_cfg.get("disable_emoji", False))
 
     def _get_approval_manager(self) -> Any | None:
         return getattr(self._rpc._freqtrade, "approval_manager", None)
@@ -1075,39 +1079,27 @@ class Telegram(RPCHandler):
 
         return noti
 
-    def _format_pentagon_standard_event(self, msg: RPCSendMsg) -> str | None:
-        """Render standard RPC events in HTML-escaped Chinese Pentagon style (zero emoji)."""
-        msg_type = msg["type"]
-        title_map: dict[RPCMessageType, str] = {
-            RPCMessageType.ENTRY: "建仓委托回报",
-            RPCMessageType.ENTRY_FILL: "建仓成交回报",
-            RPCMessageType.ENTRY_CANCEL: "建仓撤单回报",
-            RPCMessageType.EXIT: "平仓委托回报",
-            RPCMessageType.EXIT_FILL: "平仓成交回报",
-            RPCMessageType.EXIT_CANCEL: "平仓撤单回报",
-            RPCMessageType.WARNING: "系统运行警告",
-            RPCMessageType.EXCEPTION: "系统异常告警",
-            RPCMessageType.STARTUP: "系统启动状态",
-            RPCMessageType.STATUS: "系统状态通报",
-            RPCMessageType.PROTECTION_TRIGGER: "交易对保护熔断触发",
-            RPCMessageType.PROTECTION_TRIGGER_GLOBAL: "全局保护熔断触发",
-            RPCMessageType.LIQUIDATION_WARNING: "强平风险紧急预警",
-        }
-        title_zh = title_map.get(msg_type)
-        if title_zh is None:
-            return None
-
-        data: dict[str, Any] = dict(msg)
-        pair = str(data.get("pair") or "")
-        title = f"[{title_zh}] {pair}" if pair else f"[{title_zh}]"
-        is_alert = msg_type in (
+    @staticmethod
+    def _event_icon(msg_type: RPCMessageType, data: dict[str, Any], *, strip: bool) -> str:
+        if strip:
+            return ""
+        if msg_type in (
             RPCMessageType.WARNING,
             RPCMessageType.EXCEPTION,
             RPCMessageType.PROTECTION_TRIGGER,
             RPCMessageType.PROTECTION_TRIGGER_GLOBAL,
             RPCMessageType.LIQUIDATION_WARNING,
-        )
-        cat_label = "风控告警简报" if is_alert else "实盘运行简报"
+        ):
+            return "⚠️ "
+        if msg_type in (RPCMessageType.ENTRY, RPCMessageType.ENTRY_FILL):
+            return "🟢 "
+        if msg_type in (RPCMessageType.EXIT, RPCMessageType.EXIT_FILL):
+            pr = data.get("profit_ratio")
+            return "✅ " if (pr is not None and float(pr) > 0) else "🔴 "
+        return ""
+
+    @staticmethod
+    def _extract_event_rows(data: dict[str, Any]) -> list[tuple[str, Any]]:
         rows: list[tuple[str, Any]] = []
         for key, label in (
             ("trade_id", "持仓编号"),
@@ -1135,12 +1127,48 @@ class Telegram(RPCHandler):
                 rows.append((label, f"{float(val):.2%}"))
             elif key == "leverage":
                 rows.append((label, f"{float(val):.1f}x"))
-            elif key == "direction":
-                d_l = str(val).lower()
-                d_zh = "做空" if d_l == "short" else ("做多" if d_l == "long" else val)
-                rows.append((label, d_zh))
+            elif key in ("direction", "enter_tag", "exit_reason", "status"):
+                rows.append((label, translate_trading_term(val)))
             else:
                 rows.append((label, val))
+        return rows
+
+    def _format_pentagon_standard_event(self, msg: RPCSendMsg) -> str | None:
+        """Render standard RPC events in clean Chinese HTML with bilingual trading terms."""
+        msg_type = msg["type"]
+        title_map: dict[RPCMessageType, str] = {
+            RPCMessageType.ENTRY: "建仓委托回报",
+            RPCMessageType.ENTRY_FILL: "建仓成交回报",
+            RPCMessageType.ENTRY_CANCEL: "建仓撤单回报",
+            RPCMessageType.EXIT: "平仓委托回报",
+            RPCMessageType.EXIT_FILL: "平仓成交回报",
+            RPCMessageType.EXIT_CANCEL: "平仓撤单回报",
+            RPCMessageType.WARNING: "系统运行警告",
+            RPCMessageType.EXCEPTION: "系统异常告警",
+            RPCMessageType.STARTUP: "系统启动状态",
+            RPCMessageType.STATUS: "系统状态通报",
+            RPCMessageType.PROTECTION_TRIGGER: "交易对保护熔断触发",
+            RPCMessageType.PROTECTION_TRIGGER_GLOBAL: "全局保护熔断触发",
+            RPCMessageType.LIQUIDATION_WARNING: "强平风险紧急预警",
+        }
+        title_zh = title_map.get(msg_type)
+        if title_zh is None:
+            return None
+
+        data: dict[str, Any] = dict(msg)
+        pair = str(data.get("pair") or "")
+        strip = self._disable_emoji
+        is_alert = msg_type in (
+            RPCMessageType.WARNING,
+            RPCMessageType.EXCEPTION,
+            RPCMessageType.PROTECTION_TRIGGER,
+            RPCMessageType.PROTECTION_TRIGGER_GLOBAL,
+            RPCMessageType.LIQUIDATION_WARNING,
+        )
+        icon = self._event_icon(msg_type, data, strip=strip)
+        title = f"{icon}{title_zh} · {pair}" if pair else f"{icon}{title_zh}"
+        cat_label = "风控告警" if is_alert else "实盘通知"
+        rows = self._extract_event_rows(data)
 
         bluf_parts = [f"事件: {title_zh}"]
         if pair:
@@ -1148,11 +1176,11 @@ class Telegram(RPCHandler):
         if data.get("profit_ratio") is not None:
             bluf_parts.append(f"收益率: {float(data['profit_ratio']):.2%}")
         if data.get("exit_reason"):
-            bluf_parts.append(f"平仓原因: {data['exit_reason']}")
+            bluf_parts.append(f"平仓原因: {translate_trading_term(data['exit_reason'])}")
         elif data.get("reason"):
             bluf_parts.append(f"原因: {data['reason']}")
         elif data.get("status"):
-            bluf_parts.append(str(data["status"]).splitlines()[0][:200])
+            bluf_parts.append(translate_trading_term(str(data["status"]).splitlines()[0][:200]))
 
         action = "请立即核查实盘风险敞口与风控日志。" if is_alert else ""
         return render_telegram_pentagon_event(
@@ -1161,6 +1189,7 @@ class Telegram(RPCHandler):
             fields=rows,
             action=action,
             category_label=cat_label,
+            disable_emoji=strip,
         )
 
     def send_msg(self, msg: RPCSendMsg) -> None:
@@ -1181,6 +1210,7 @@ class Telegram(RPCHandler):
             html_brief, button_rows = render_telegram_brief(
                 approval_sig,
                 mode_label=mode_lbl,
+                disable_emoji=self._disable_emoji,
             )
             keyboard = [
                 [InlineKeyboardButton(lbl, callback_data=cb) for lbl, cb in row]
@@ -1217,10 +1247,12 @@ class Telegram(RPCHandler):
                 or "[实盘通报]" in message
                 or "[DECISION BRIEF" in message
                 or "[STATUS BRIEF]" in message
+                or "止损与后退策略" in message
             ):
+                out_msg = strip_emojis(message) if self._disable_emoji else message
                 asyncio.run_coroutine_threadsafe(
                     self._send_msg(
-                        escape(strip_emojis(message)),
+                        escape(out_msg),
                         parse_mode=ParseMode.HTML,
                         disable_notification=(noti == "silent"),
                     ),
@@ -3526,7 +3558,11 @@ class Telegram(RPCHandler):
 
         mode_lbl = "模拟盘审批" if self._config.get("dry_run", True) else "实盘审批"
         for sig in pending:
-            html_brief, button_rows = render_telegram_brief(sig, mode_label=mode_lbl)
+            html_brief, button_rows = render_telegram_brief(
+                sig,
+                mode_label=mode_lbl,
+                disable_emoji=self._disable_emoji,
+            )
             keyboard = [
                 [InlineKeyboardButton(lbl, callback_data=cb) for lbl, cb in row]
                 for row in button_rows
@@ -3652,10 +3688,11 @@ class Telegram(RPCHandler):
 
         loop = asyncio.get_running_loop()
         ok, sig, detail = await loop.run_in_executor(None, _exec)
-        if not ok and sig is not None and sig.status == "pending":
-            # Keep original brief + 4-tier buttons intact so operator can tap a larger tier
+        if not ok and sig is not None and sig.status in ("pending", "executing"):
+            # Keep original brief + buttons intact while pending or concurrently executing
+            prefix = "[执行中]" if sig.status == "executing" else "[仓位校验未通过]"
             await self._send_msg(
-                escape(strip_emojis(f"[仓位校验未通过] {detail}")),
+                escape(strip_emojis(f"{prefix} {detail}")),
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -3678,7 +3715,13 @@ class Telegram(RPCHandler):
             await self._safe_edit_callback_msg(query, "人工审批管理器未初始化。")
             return
 
-        ok, _, detail = mgr.reject_signal(sig_id, note="Telegram 按钮驳回")
+        ok, sig, detail = mgr.reject_signal(sig_id, note="Telegram 按钮驳回")
+        if not ok and sig is not None and sig.status == "executing":
+            await self._send_msg(
+                escape(strip_emojis(f"[执行中] {detail}")),
+                parse_mode=ParseMode.HTML,
+            )
+            return
         prefix = "[已驳回]" if ok else "[提示]"
         await self._safe_edit_callback_msg(query, f"{prefix} {detail}")
 

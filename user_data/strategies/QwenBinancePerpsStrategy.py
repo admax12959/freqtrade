@@ -15,14 +15,14 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import talib.abstract as ta
 from pandas import DataFrame
 
 from freqtrade.persistence import Trade
-from freqtrade.rpc.brief_protocol import BriefMetric
+from freqtrade.rpc.brief_protocol import BriefMetric, RetreatPlan, build_default_retreat_plan
 from freqtrade.strategy import IStrategy
 
 
@@ -180,6 +180,68 @@ class QwenBinancePerpsStrategy(IStrategy):
             metrics.append(BriefMetric("最大允许持仓", str(max_open), group="account"))
         return metrics
 
+    def _build_retreat_plan(
+        self,
+        *,
+        kind: str,
+        pair: str,
+        side: str,
+        rate: float,
+        leverage: float,
+        sl_price: float | None,
+        tp_price: float | None,
+        expires_at: Any = None,
+    ) -> RetreatPlan:
+        """Build a live indicator-anchored Stop-Loss & Retreat Plan from current candle data."""
+        ema_slow_val: float | None = None
+        atr_val: float | None = None
+        if self.dp:
+            try:
+                df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+                if df is not None and not df.empty:
+                    row = df.iloc[-1]
+                    if _is_num(row.get("ema_slow")):
+                        ema_slow_val = float(row["ema_slow"])
+                    if _is_num(row.get("atr")):
+                        atr_val = float(row["atr"])
+            except Exception:
+                logger.debug("Could not read candle data for retreat plan", exc_info=True)
+
+        invalidation = ""
+        if kind == "entry":
+            ema_txt = (
+                f" (当前 EMA21~{ema_slow_val:.2f})"
+                if ema_slow_val is not None and abs(ema_slow_val) >= 100
+                else (f" (当前 EMA21~{ema_slow_val:.4f})" if ema_slow_val is not None else "")
+            )
+            atr_txt = (
+                f"; 单根 {self.timeframe} 反向波动超 1.5xATR (~{atr_val * 1.5:.2f}) 立即减仓"
+                if atr_val is not None and atr_val > 0
+                else ""
+            )
+            if side.lower() == "short":
+                invalidation = (
+                    f"{self.timeframe} 收盘 EMA9 重新上穿 EMA21{ema_txt} "
+                    f"或 RSI(14) 站上 55, 空头失效即不等止损提前平仓{atr_txt}"
+                )
+            else:
+                invalidation = (
+                    f"{self.timeframe} 收盘 EMA9 重新下穿 EMA21{ema_txt} "
+                    f"或 RSI(14) 跌破 45, 多头失效即不等止损提前平仓{atr_txt}"
+                )
+
+        return build_default_retreat_plan(
+            kind="exit" if kind == "exit" else "entry",
+            side=side,
+            ref_price=rate,
+            stoploss_price=sl_price,
+            take_profit_price=tp_price,
+            leverage=leverage,
+            timeframe=self.timeframe,
+            expires_at=expires_at,
+            invalidation_exit=invalidation,
+        )
+
     def _compute_sl_tp(
         self, rate: float, side: str, leverage: float
     ) -> tuple[float | None, float | None]:
@@ -195,8 +257,12 @@ class QwenBinancePerpsStrategy(IStrategy):
         sl_delta = sl_roi / eff_lev
         tp_delta = tp_roi / eff_lev
         if side.lower() == "short":
-            return round(rate * (1.0 + sl_delta), 4), round(rate * (1.0 - tp_delta), 4)
-        return round(rate * (1.0 - sl_delta), 4), round(rate * (1.0 + tp_delta), 4)
+            return _round_price_local(rate * (1.0 + sl_delta)), _round_price_local(
+                rate * (1.0 - tp_delta)
+            )
+        return _round_price_local(rate * (1.0 - sl_delta)), _round_price_local(
+            rate * (1.0 + tp_delta)
+        )
 
     def _confirm_manual_entry(
         self,
@@ -289,15 +355,25 @@ class QwenBinancePerpsStrategy(IStrategy):
             est_lev = 1.0
         est_stake = round(notional / est_lev, 4) if est_lev > 0 else notional
         sl_price, tp_price = self._compute_sl_tp(rate, side, est_lev)
+        est_expires = datetime.now(UTC) + timedelta(seconds=mgr.ttl_secs)
+        retreat_plan = self._build_retreat_plan(
+            kind="entry",
+            pair=pair,
+            side=side,
+            rate=rate,
+            leverage=est_lev,
+            sl_price=sl_price,
+            tp_price=tp_price,
+            expires_at=est_expires,
+        )
         assess_points = [
             dec.reason
             if dec is not None and dec.reason
-            else "TA 确定性动量信号触发 (人工审批模式)。"
+            else "TA 确定性动量信号触发。"
         ]
         risk_warnings = [
             f"最大杠杆上限 {self.max_leverage_cap:.1f}x",
             f"硬止损 {self.stoploss:.1%} (交易所 STOP_MARKET)",
-            "人工批准前严禁自动建仓",
         ]
         try:
             mgr.submit_signal(
@@ -321,6 +397,7 @@ class QwenBinancePerpsStrategy(IStrategy):
                 situation_metrics=self._build_situation_metrics(pair),
                 assessment_points=assess_points,
                 risk_warnings=risk_warnings,
+                retreat_plan=retreat_plan,
             )
         except Exception:
             logger.exception("Failed to submit entry signal for manual approval")
@@ -434,6 +511,17 @@ class QwenBinancePerpsStrategy(IStrategy):
                 "自动信号平仓已拦截并转为人工审批",
                 "交易所原生 STOP_MARKET 硬止损保持有效",
             ]
+            est_expires = datetime.now(UTC) + timedelta(seconds=mgr.ttl_secs)
+            exit_retreat = self._build_retreat_plan(
+                kind="exit",
+                pair=pair,
+                side=side,
+                rate=rate,
+                leverage=lev,
+                sl_price=getattr(trade, "stop_loss", None),
+                tp_price=None,
+                expires_at=est_expires,
+            )
             try:
                 mgr.submit_signal(
                     kind="exit",
@@ -455,6 +543,7 @@ class QwenBinancePerpsStrategy(IStrategy):
                     situation_metrics=self._build_situation_metrics(pair),
                     assessment_points=assess_points,
                     risk_warnings=risk_warnings,
+                    retreat_plan=exit_retreat,
                 )
             except Exception:
                 logger.exception("Failed to submit exit signal for manual approval")
@@ -525,6 +614,17 @@ class QwenBinancePerpsStrategy(IStrategy):
         if dec.is_actionable and dec.action == "exit" and dec.confidence >= 0.7:
             return "llm_risk_exit"
         return None
+
+
+def _round_price_local(value: float) -> float:
+    av = abs(value)
+    if av >= 1000:
+        return round(value, 2)
+    if av >= 1:
+        return round(value, 4)
+    if av >= 0.01:
+        return round(value, 6)
+    return round(value, 8)
 
 
 def _is_num(value: Any) -> bool:

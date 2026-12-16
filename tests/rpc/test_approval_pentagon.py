@@ -91,7 +91,9 @@ _CONTRACT_SIGNAL_KEYS: frozenset[str] = frozenset(
         "expires_at",
         "ttl_remaining_secs",
         "available_margin",
+        "min_notional",
         "sizing_options",
+        "retreat_plan",
         "bluf",
         "strategy_name",
         "status",
@@ -192,35 +194,42 @@ def test_strip_and_contains_emoji_comprehensive():
 @pytest.mark.parametrize(
     "kind,side,trade_id,expected_header",
     [
-        ("entry", "long", None, "[决策简报 // SIG-7F2A] BTC/USDT:USDT — 拟议做多"),
-        ("entry", "short", None, "[决策简报 // SIG-7F2A] BTC/USDT:USDT — 拟议做空"),
-        ("exit", "long", 42, "[决策简报 // SIG-7F2A] BTC/USDT:USDT — 拟议平仓"),
+        ("entry", "long", None, "做多 BTC/USDT:USDT · 5m"),
+        ("entry", "short", None, "做空 BTC/USDT:USDT · 5m"),
+        ("exit", "long", 42, "平仓 BTC/USDT:USDT #42 · 5m"),
     ],
 )
-def test_pentagon_brief_chinese_structure_and_zero_emoji(kind, side, trade_id, expected_header):
+def test_pentagon_brief_chinese_structure_and_retreat_plan(kind, side, trade_id, expected_header):
     sig = _make_sample_signal(kind=kind, side=side, trade_id=trade_id)
     brief = format_pentagon_brief(sig)
 
-    assert contains_emoji(brief) is False
     assert expected_header in brief
-    assert "一、核心结论 (BLUF)" in brief
-    assert "二、盘面态势与账户敞口" in brief
-    assert "三、模型研判依据" in brief
-    assert "四、四档仓位测算与硬风控" in brief
-    assert "五、请下达决策指令" in brief
+    assert "止损与后退策略" in brief
+    assert "硬止损" in brief
+    assert "失效撤退" in brief
+    assert "盈利保护" in brief
+    assert "超时撤退" in brief
+    assert "BLUF" not in brief
+    assert "零 Emoji" not in brief
+    assert "五角大楼" not in brief
+    assert "2026-12-16 " in brief
     assert "/approve SIG-7F2A" in brief
     assert "/reject SIG-7F2A" in brief
     assert "STOP_MARKET" in brief
     if kind == "entry":
-        assert "全仓 (100%)" in brief
-        assert "3/4仓 (75%)" in brief
-        assert "半仓 (50%)" in brief
-        assert "1/4仓 (25%)" in brief
+        assert "全仓 100%" in brief
+        assert "3/4 仓" in brief
+        assert "半仓 50%" in brief
+        assert "1/4 仓" in brief
+        assert "最大亏" in brief
+    # Explicit disable_emoji=True strips all emoji cleanly
+    brief_no_emoji = format_pentagon_brief(sig, disable_emoji=True)
+    assert contains_emoji(brief_no_emoji) is False
 
 
 def test_strategy_agnostic_protocol_and_platform_clamping():
-    # Simulate a completely different strategy (Funding-Rate Arbitrage) with oversized emoji text
-    oversized_reason = "🔥 资金费率套利研判: " + ("高正资金费率维持区间 " * 400) + "✅"
+    # Simulate a completely different strategy (Funding-Rate Arbitrage) with oversized text
+    oversized_reason = "资金费率套利研判: " + ("高正资金费率维持区间 " * 400)
     brief = build_decision_brief(
         strategy_name="FundingRateArbStrategy",
         signal_id="SIG-ARB1",
@@ -233,46 +242,62 @@ def test_strategy_agnostic_protocol_and_platform_clamping():
         available_margin=100.0,
         min_notional=20.0,
         stoploss_price=3213.0,
-        take_profit_price=3087.0,
+        take_profit_price=3024.0,
         situation_metrics=[
             BriefMetric("8h资金费率", "+0.045%", group="market"),
             BriefMetric("期现基差", "+0.22%", group="indicator"),
             BriefMetric("可用保证金", "100.00 USDT", group="account"),
         ],
-        assessment_points=[oversized_reason, "🚀 历史 95 分位套利窗口"],
-        risk_warnings=["⚠️ 最大杠杆 2.0x", "硬止损 STOP_MARKET +2.0%"],
+        assessment_points=[oversized_reason, "历史 95 分位套利窗口"],
+        risk_warnings=["最大杠杆 2.0x", "硬止损 STOP_MARKET +2.0%"],
     )
 
-    plain = render_plain_brief(brief)
-    assert contains_emoji(plain) is False
-    assert "8h资金费率=+0.045%" in plain
+    assert brief.retreat_plan is not None
+    assert brief.retreat_plan.risk_reward_ratio == pytest.approx(2.0, abs=0.05)
+    assert brief.retreat_plan.breakeven_price == pytest.approx(3087.0, abs=0.01)
+    assert brief.sizing_options[0]["max_loss_usdt"] > 0
 
-    # Telegram HTML clamping <= 4000 chars, zero emoji, 2-row 4-tier keyboard
+    plain = render_plain_brief(brief)
+    assert "8h资金费率 +0.045%" in plain
+    assert "BLUF" not in plain
+    assert "零 Emoji" not in plain
+
+    # Telegram HTML clamping <= 4000 chars, mobile 2x2 + 1 keyboard, full YYYY-MM-DD HH:MM:SS
     tg_html, tg_buttons = render_telegram_brief(brief)
     assert len(tg_html) <= TELEGRAM_HTML_MAX
-    assert contains_emoji(tg_html) is False
+    assert "BLUF" not in tg_html
+    assert "零 Emoji" not in tg_html
+    assert "止损与后退策略" in tg_html
     assert "<blockquote expandable>" in tg_html
     assert "</blockquote>" in tg_html
-    assert "<pre>" in tg_html and "</pre>" in tg_html
-    assert len(tg_buttons) == 2
-    assert [cb for _, cb in tg_buttons[0]] == [
+    assert len(tg_buttons) == 3
+    assert [cb for row in tg_buttons[:2] for _, cb in row] == [
         "approve_sig__SIG-ARB1__100",
         "approve_sig__SIG-ARB1__75",
         "approve_sig__SIG-ARB1__50",
         "approve_sig__SIG-ARB1__25",
     ]
-    assert tg_buttons[1] == [("驳回放弃", "reject_sig__SIG-ARB1")]
+    assert tg_buttons[2][0][1] == "reject_sig__SIG-ARB1"
+    # Optional disable_emoji=True strips emojis when explicitly requested
+    tg_html_plain, tg_btns_plain = render_telegram_brief(brief, disable_emoji=True)
+    assert contains_emoji(tg_html_plain) is False
+    assert all(not contains_emoji(lbl) for row in tg_btns_plain for lbl, _ in row)
 
-    # Discord Embed 2.0 clamping: <= 1024/field, <= 5800 total, semantic crimson for SHORT
-    embed = render_discord_brief_embed(brief)["embeds"][0]
+    # Discord Embed clamping: <= 1024/field, <= 5800 total, crimson for SHORT, interactive buttons!
+    dc_payload = render_discord_brief_embed(brief)
+    embed = dc_payload["embeds"][0]
     assert embed["color"] == PENTAGON_COLOR_SHORT
-    assert embed["author"]["name"] == "决策简报 | 实盘人工审批 | ETH/USDT:USDT"
-    assert "timestamp" in embed
+    assert "BLUF" not in embed["description"]
+    assert "零 Emoji" not in embed["footer"]["text"]
+    assert "止损与后退策略" in [f["name"] for f in embed["fields"]]
     assert _embed_char_length(embed) <= DISCORD_TOTAL_EMBED_MAX
     for f in embed["fields"]:
         assert len(f["value"]) <= DISCORD_FIELD_MAX
-        assert contains_emoji(f["name"]) is False
-        assert contains_emoji(f["value"]) is False
+    assert len(dc_payload["components"]) == 2
+    assert len(dc_payload["components"][0]["components"]) == 4
+    assert dc_payload["components"][0]["components"][0]["custom_id"] == "ft_ap:SIG-ARB1:100"
+    assert dc_payload["components"][1]["components"][0]["custom_id"] == "ft_rj:SIG-ARB1"
+    assert dc_payload["components"][1]["components"][1]["custom_id"] == "ft_rf:SIG-ARB1"
 
 
 def test_parse_position_size_aliases_and_notification():
@@ -297,10 +322,12 @@ def test_parse_position_size_aliases_and_notification():
         fields={"交易对": "BTC/USDT:USDT", "状态": "🔥 已批准"},
         risk="⚠️ 硬止损 STOP_MARKET 生效",
         action="无后续操作",
+        disable_emoji=True,
     )
     assert contains_emoji(msg) is False
-    assert "一、核心结论 (BLUF)" in msg
-    assert "二、关键数据" in msg
+    assert "BLUF" not in msg
+    assert "时间:" in msg
+    assert "风控提示:" in msg
 
 
 # --- 2. SignalApprovalManager Lifecycle, 4-Tier Sizing & Min-Notional Guard ---
@@ -335,7 +362,8 @@ def test_approval_manager_dedup_cooldown_ttl_and_min_notional_preserves_pending(
     # 37.03 * 0.95 * 0.25 = 8.79 USDT -> notional 26.37 < 50.0 min_notional
     assert sig1.sizing_options[0]["meets_min_notional"] is True
     assert sig1.sizing_options[3]["meets_min_notional"] is False
-    assert contains_emoji(sig1.brief_text) is False
+    assert "止损与后退策略" in sig1.brief_text
+    assert "BLUF" not in sig1.brief_text
 
     # Undersized 1/4 tier MUST fail min-notional check AND KEEP signal pending!
     fake_rpc = MagicMock()
@@ -512,7 +540,9 @@ def test_strategy_confirm_trade_entry_fail_closed():
     assert len(sig.situation_metrics) >= 4
     assert "EMA9 > EMA21" in sig.ta_summary
     assert "37.03 USDT" in sig.account_summary
-    assert contains_emoji(sig.brief_text) is False
+    assert "止损与后退策略" in sig.brief_text
+    assert sig.retreat_plan is not None
+    assert "EMA21" in sig.retreat_plan.invalidation_exit
     dp.record_llm_gate_outcome.assert_called_once()
     assert dp.record_llm_gate_outcome.call_args.kwargs["gate_outcome"] == "pending_approval"
 
@@ -757,7 +787,7 @@ def test_strategy_confirm_trade_exit_blocks_auto_and_preserves_stoploss():
     pending = mgr.get_pending()
     assert len(pending) == 1
     assert pending[0].kind == "exit" and pending[0].trade_id == 9
-    assert contains_emoji(pending[0].brief_text) is False
+    assert "止损与后退策略" in pending[0].brief_text
 
     exit_tok = mgr.authorize_token(pending[0].id, kind="exit", pair="BTC/USDT:USDT", trade_id=9)
     assert (
@@ -826,20 +856,20 @@ def test_discord_pentagon_embed2_session_reuse_429_and_cleanup(default_conf, moc
     )
     assert session_post.call_count == 2  # 429 + retry succeeded
     assert session_post.call_args.kwargs["timeout"] == (3.0, 10.0)
-    embed = session_post.call_args.kwargs["json"]["embeds"][0]
+    sent_payload = session_post.call_args.kwargs["json"]
+    embed = sent_payload["embeds"][0]
     assert embed["color"] == PENTAGON_COLOR_LONG
-    assert embed["author"]["name"] == "决策简报 | 实盘人工审批 | BTC/USDT:USDT"
-    assert "[决策简报 // SIG-7F2A]" in embed["title"]
-    assert "一、核心结论 (BLUF)" in embed["description"]
+    assert "做多 BTC/USDT:USDT · 5m" in embed["title"]
+    assert "BLUF" not in embed["description"]
     assert embed["fields"][0]["inline"] is True
     assert embed["fields"][1]["inline"] is True
     assert embed["fields"][2]["inline"] is True
-    assert embed["fields"][3]["name"] == "二、盘面态势与账户敞口"
-    assert embed["fields"][4]["name"] == "三、模型研判依据"
-    assert embed["fields"][5]["name"] == "四、四档仓位测算与硬风控"
-    assert embed["fields"][6]["name"] == "五、请下达决策指令"
-    assert "TTL 300s" in embed["footer"]["text"]
-    assert "timestamp" in embed
+    assert embed["fields"][3]["name"] == "止损与后退策略"
+    assert "四档仓位" in embed["fields"][4]["name"]
+    assert "编号 SIG-7F2A" in embed["footer"]["text"]
+    assert "有效至 2026-12-16 " in embed["footer"]["text"]
+    assert "零 Emoji" not in embed["footer"]["text"]
+    assert len(sent_payload["components"]) == 2
     assert contains_emoji(embed["title"]) is False
     assert contains_emoji(embed["description"]) is False
     assert all(
@@ -853,8 +883,8 @@ def test_discord_pentagon_embed2_session_reuse_429_and_cleanup(default_conf, moc
     assert "987654321098765432" in session_post.call_args.args[0]
     warn_embed = session_post.call_args.kwargs["json"]["embeds"][0]
     assert warn_embed["color"] == PENTAGON_COLOR_ALERT
-    assert warn_embed["author"]["name"] == "风控告警简报"
-    assert "一、核心结论 (BLUF)" in warn_embed["description"]
+    assert "BLUF" not in warn_embed["description"]
+    assert "零 Emoji" not in warn_embed["footer"]["text"]
     assert contains_emoji(warn_embed["title"]) is False
     assert all(not contains_emoji(f["value"]) for f in warn_embed["fields"])
 
@@ -1025,18 +1055,19 @@ async def test_telegram_pentagon_html_4tier_buttons_and_instant_ack(default_conf
     sent_kwargs = send_mock.call_args.kwargs
     assert sent_kwargs["parse_mode"] == ParseMode.HTML
     assert "<blockquote expandable>" in sent_text
-    assert "<pre>" in sent_text
+    assert "止损与后退策略" in sent_text
+    assert "BLUF" not in sent_text
     assert "EMA9 &gt; EMA21" in sent_text
     assert contains_emoji(sent_text) is False
     kb = sent_kwargs["keyboard"]
-    assert len(kb) == 2
-    assert [btn.callback_data for btn in kb[0]] == [
+    assert len(kb) == 3
+    assert [btn.callback_data for row in kb[:2] for btn in row] == [
         f"approve_sig__{sig.id}__100",
         f"approve_sig__{sig.id}__75",
         f"approve_sig__{sig.id}__50",
         f"approve_sig__{sig.id}__25",
     ]
-    assert kb[1][0].callback_data == f"reject_sig__{sig.id}"
+    assert kb[2][0].callback_data == f"reject_sig__{sig.id}"
     assert all(not contains_emoji(btn.text) for row in kb for btn in row)
 
     # 3. Inline 1/4 button fails min_notional, instantly answers query, keeps signal pending
@@ -1170,7 +1201,8 @@ def test_approvals_rest_api_contract_and_4tier_actions(approval_api_client, mock
     assert set(item.keys()) == _CONTRACT_SIGNAL_KEYS
     assert item["available_margin"] == 40.0
     assert len(item["sizing_options"]) == 4
-    assert contains_emoji(item["brief_text"]) is False
+    assert item["retreat_plan"] is not None
+    assert "止损与后退策略" in item["brief_text"]
 
     # POST approve with position_fraction=0.75 computes live stake & executes
     mocker.patch.object(ftbot.wallets, "get_free", return_value=40.0)
@@ -1250,8 +1282,10 @@ def test_config_schema_and_formal_spec_doc_zero_emoji(default_conf):
     spec_path = Path(__file__).resolve().parents[2] / "docs" / "PENTAGON_NOTIFICATION_SPEC.md"
     assert spec_path.exists()
     spec_text = spec_path.read_text(encoding="utf-8")
-    assert contains_emoji(spec_text) is False
-    assert "一、核心结论 (BLUF)" in spec_text
+    assert "零 Emoji 规范" not in spec_text
+    assert "BLUF" not in spec_text
+    assert "YYYY-MM-DD HH:MM:SS" in spec_text
+    assert "RetreatPlan" in spec_text
     assert "PriorityQueue" in spec_text
     assert "DecisionBriefPayload" in spec_text
 
@@ -1458,12 +1492,12 @@ async def test_audit_telegram_html_escape_overflow_pentagon_events_and_discord_4
         situation_metrics=[BriefMetric("信号", "EMA9 < EMA21 & RSI < 30", group="indicator")],
         assessment_points=[heavy_entities],
     )
-    tg_html, _ = render_telegram_brief(brief)
+    tg_html, _ = render_telegram_brief(brief, disable_emoji=True)
     assert len(tg_html) <= TELEGRAM_HTML_MAX
     assert contains_emoji(tg_html) is False
     assert "EMA9 &lt; EMA21 &amp; RSI &lt; 30" in tg_html
 
-    # 2. Telegram brief_style="pentagon" formats standard events in Chinese Pentagon HTML
+    # 2. Telegram brief_style="pentagon" formats standard events in clean Chinese HTML
     conf = default_conf.copy()
     conf["telegram"]["disable_emoji"] = True
     conf["telegram"]["brief_style"] = "pentagon"
@@ -1477,7 +1511,7 @@ async def test_audit_telegram_html_escape_overflow_pentagon_events_and_discord_4
     assert send_mock.call_count == 1
     warn_html = send_mock.call_args.args[0]
     assert send_mock.call_args.kwargs["parse_mode"] == ParseMode.HTML
-    assert "一、核心结论 (BLUF)" in warn_html
+    assert "BLUF" not in warn_html
     assert "Margin &lt; 10% &amp; dropping" in warn_html
     assert contains_emoji(warn_html) is False
 

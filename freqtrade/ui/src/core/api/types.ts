@@ -1354,7 +1354,7 @@ export interface NotificationTestResponse {
   detail: string;
 }
 
-// --- Human-in-the-Loop Pentagon Decision Brief Approvals ---
+// --- Human-in-the-Loop Signal Approvals ---
 
 export type ApprovalSignalKind = 'entry' | 'exit';
 export type ApprovalSignalSide = 'long' | 'short';
@@ -1373,6 +1373,20 @@ export interface ApprovalSizingOption {
   stake_amount: number;
   notional: number;
   meets_min_notional: boolean;
+  max_loss_usdt?: number;
+  min_notional?: number;
+}
+
+export interface ApprovalRetreatPlan {
+  hard_stop: string;
+  invalidation_exit: string;
+  profit_protection: string;
+  time_and_fallback: string;
+  stop_distance_pct?: number | null;
+  tp_distance_pct?: number | null;
+  max_margin_loss_pct?: number | null;
+  breakeven_price?: number | null;
+  risk_reward_ratio?: number | null;
 }
 
 export interface PendingApprovalSignal {
@@ -1386,11 +1400,13 @@ export interface PendingApprovalSignal {
   leverage: number;
   notional: number;
   available_margin?: number;
+  min_notional?: number;
   sizing_options?: ApprovalSizingOption[];
   bluf?: string;
   strategy_name?: string;
   stoploss_price: number | null;
   take_profit_price: number | null;
+  retreat_plan?: ApprovalRetreatPlan | null;
   timeframe: string;
   entry_tag: string;
   confidence: number | null;

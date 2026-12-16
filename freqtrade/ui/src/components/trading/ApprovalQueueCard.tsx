@@ -6,6 +6,7 @@ import {
   Button,
   Card,
   Code,
+  Grid,
   Group,
   NumberInput,
   ScrollArea,
@@ -25,7 +26,11 @@ import {
   IconX,
 } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
-import { extractApiError, formatUtcTimestamp, isAbortError } from '@/components/llm/formatters';
+import {
+  extractApiError,
+  formatLocalTimestamp,
+  isAbortError,
+} from '@/components/llm/formatters';
 import { approvalsApi } from '@/core/api/approvalsApi';
 import type {
   ApprovalPositionFraction,
@@ -51,9 +56,85 @@ function toStandardFraction(val: number): ApprovalPositionFraction | null {
   return null;
 }
 
+const ENTRY_TAG_ZH_MAP: Record<string, string> = {
+  ta_ema_momentum_long: '均线多头动量',
+  ta_ema_momentum_short: '均线空头动量',
+  ta_ema_cross_exit_long: '均线死叉平多',
+  ta_ema_cross_exit_short: '均线金叉平空',
+  llm_risk_exit: 'Qwen 风控平仓',
+  auto_exit: '策略自动平仓',
+  exit_signal: '策略平仓信号',
+  roi: '目标止盈',
+  stop_loss: '硬止损',
+  stoploss_on_exchange: '交易所硬止损',
+  trailing_stop_loss: '追踪止损',
+  force_exit: '人工强平',
+};
+
+function formatEntryTagLabel(tag: string, isZh: boolean): string {
+  const trimmed = tag.trim();
+  if (!trimmed || !isZh) {
+    return trimmed;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower in ENTRY_TAG_ZH_MAP) {
+    return `${ENTRY_TAG_ZH_MAP[lower]} (${trimmed})`;
+  }
+  if (lower.startsWith('approved:')) {
+    return `人工批准 (${trimmed})`;
+  }
+  return trimmed;
+}
+
+function formatRatioPercent(ratio: number, decimals: number, signed = false): string {
+  const pct = ratio * 100;
+  const sign = signed && pct > 0 ? '+' : '';
+  return `${sign}${pct.toFixed(decimals)}%`;
+}
+
+function estimateStopDistanceRatio(signal: PendingApprovalSignal): number | null {
+  const raw = signal.retreat_plan?.stop_distance_pct;
+  if (raw !== null && raw !== undefined && Number.isFinite(raw) && raw !== 0) {
+    const absVal = Math.abs(raw);
+    if (absVal <= 1) {
+      return absVal;
+    }
+  }
+  if (
+    signal.stoploss_price !== null &&
+    signal.stoploss_price !== undefined &&
+    Number.isFinite(signal.stoploss_price) &&
+    signal.stoploss_price > 0 &&
+    Number.isFinite(signal.ref_price) &&
+    signal.ref_price > 0
+  ) {
+    const isShort = signal.side.toLowerCase() === 'short';
+    const validOrder = isShort
+      ? signal.stoploss_price > signal.ref_price
+      : signal.stoploss_price < signal.ref_price;
+    if (validOrder) {
+      return Math.abs(signal.ref_price - signal.stoploss_price) / signal.ref_price;
+    }
+  }
+  return null;
+}
+
 function resolveSizingOptions(signal: PendingApprovalSignal): ApprovalSizingOption[] {
+  const stopDistRatio = estimateStopDistanceRatio(signal);
   if (Array.isArray(signal.sizing_options) && signal.sizing_options.length > 0) {
-    return signal.sizing_options;
+    return signal.sizing_options.map((opt) => {
+      if (opt.max_loss_usdt !== undefined && opt.max_loss_usdt !== null && Number.isFinite(opt.max_loss_usdt)) {
+        return opt;
+      }
+      if (stopDistRatio !== null) {
+        const estLoss = Math.min(opt.stake_amount, Math.round(opt.notional * stopDistRatio * 100) / 100);
+        return {
+          ...opt,
+          max_loss_usdt: estLoss,
+        };
+      }
+      return opt;
+    });
   }
   const base =
     signal.available_margin !== undefined &&
@@ -61,15 +142,27 @@ function resolveSizingOptions(signal: PendingApprovalSignal): ApprovalSizingOpti
     signal.available_margin > 0
       ? signal.available_margin * 0.95
       : signal.stake_amount;
+  const minNotional =
+    signal.min_notional !== undefined && Number.isFinite(signal.min_notional)
+      ? signal.min_notional
+      : undefined;
   return STANDARD_FRACTIONS.map((fraction) => {
     const stake_amount = Math.round(base * fraction * 100) / 100;
     const notional = Math.round(stake_amount * signal.leverage * 100) / 100;
+    const meets_min_notional =
+      minNotional !== undefined && minNotional > 0 ? notional >= minNotional : true;
+    const max_loss_usdt =
+      stopDistRatio !== null
+        ? Math.min(stake_amount, Math.round(notional * stopDistRatio * 100) / 100)
+        : undefined;
     return {
       label: `${Math.round(fraction * 100)}%`,
       fraction,
       stake_amount,
       notional,
-      meets_min_notional: true,
+      meets_min_notional,
+      max_loss_usdt,
+      min_notional: minNotional,
     };
   });
 }
@@ -79,6 +172,13 @@ function formatCompactUsdt(value: number): string {
     return '—';
   }
   return Math.abs(value) < 100 ? value.toFixed(2) : value.toFixed(0);
+}
+
+function formatMaxLossUsdt(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return '—';
+  }
+  return `-${Math.abs(value).toFixed(2)} U`;
 }
 
 export interface ApprovalQueueCardProps {
@@ -153,8 +253,9 @@ function computeRemainingSecs(
 }
 
 export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCardProps) {
-  const { t } = useTranslation('trading');
+  const { t, i18n } = useTranslation('trading');
   const { t: tCommon } = useTranslation('common');
+  const isZhLocale = (i18n.language || '').startsWith('zh');
 
   const activeBotId = useBotStore((s) => s.activeBotId);
   const targetBotId = botId !== undefined ? botId : activeBotId;
@@ -233,7 +334,7 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
 
   const pendingCount = data?.pending.length ?? 0;
 
-  // Live 1s countdown while pending briefs exist
+  // Live 1s countdown while pending signals exist
   useEffect(() => {
     if (pendingCount === 0) {
       return;
@@ -288,6 +389,7 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
   const getSelectionSummary = (signal: PendingApprovalSignal) => {
     const activeFraction = selectedFractions[signal.id] ?? null;
     const options = resolveSizingOptions(signal);
+    const stopDistRatio = estimateStopDistanceRatio(signal);
     const activeOption =
       activeFraction !== null
         ? (options.find((o) => Math.abs(o.fraction - activeFraction) < 0.001) ?? null)
@@ -298,6 +400,10 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
         positionFraction: activeFraction,
         stakeAmount: activeOption.stake_amount,
         notional: activeOption.notional,
+        maxLossUsdt:
+          activeOption.max_loss_usdt !== undefined && Number.isFinite(activeOption.max_loss_usdt)
+            ? activeOption.max_loss_usdt
+            : null,
         tierText: getTierLabel(activeOption.fraction, activeOption.label),
         meetsMinNotional: activeOption.meets_min_notional,
         isValid: true,
@@ -316,13 +422,25 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
         : hasCustomOverride
           ? Math.round(effectiveStake * signal.leverage * 100) / 100
           : signal.notional;
+    const maxLossUsdt =
+      effectiveStake !== null && effectiveNotional !== null && stopDistRatio !== null
+        ? Math.min(effectiveStake, Math.round(effectiveNotional * stopDistRatio * 100) / 100)
+        : null;
+    const meetsMinNotional =
+      signal.min_notional !== undefined &&
+      Number.isFinite(signal.min_notional) &&
+      signal.min_notional > 0 &&
+      effectiveNotional !== null
+        ? effectiveNotional >= signal.min_notional
+        : true;
 
     return {
       positionFraction: null as ApprovalPositionFraction | null,
       stakeAmount: effectiveStake,
       notional: effectiveNotional,
+      maxLossUsdt,
       tierText: null as string | null,
-      meetsMinNotional: true,
+      meetsMinNotional,
       isValid: isStakeValid,
       options,
     };
@@ -458,6 +576,16 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
               <Text size="xs" ff="monospace" fw={600}>
                 {formatPrice(signal.stoploss_price)}
               </Text>
+              {selection.maxLossUsdt !== null ? (
+                <>
+                  <Text size="xs" c="dimmed">
+                    {t('approvals.paramMaxLoss')}
+                  </Text>
+                  <Text size="xs" ff="monospace" fw={700} c="red">
+                    {formatMaxLossUsdt(selection.maxLossUsdt)}
+                  </Text>
+                </>
+              ) : null}
             </SimpleGrid>
           </Card>
         </Stack>
@@ -576,29 +704,30 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
               const selection = getSelectionSummary(signal);
               const isBusy = busySignalId === signal.id;
               const inlineError = actionErrors[signal.id];
-              const blufText =
+              const coreText =
                 signal.bluf && signal.bluf.trim().length > 0
                   ? signal.bluf.trim()
                   : signal.kind === 'exit'
-                    ? t('approvals.blufExitSummary', {
+                    ? t('approvals.coreExitSummary', {
                         direction: t(dir.labelKey),
                         pair: signal.pair,
                         price: formatPrice(signal.ref_price),
                       })
                     : signal.stoploss_price !== null
-                      ? t('approvals.blufSummary', {
+                      ? t('approvals.coreSummary', {
                           direction: t(dir.labelKey),
                           pair: signal.pair,
                           price: formatPrice(signal.ref_price),
                           leverage: signal.leverage,
                           stoploss: formatPrice(signal.stoploss_price),
                         })
-                      : t('approvals.blufSummaryNoStop', {
+                      : t('approvals.coreSummaryNoStop', {
                           direction: t(dir.labelKey),
                           pair: signal.pair,
                           price: formatPrice(signal.ref_price),
                           leverage: signal.leverage,
                         });
+              const retreatPlan = signal.retreat_plan ?? null;
 
               return (
                 <Card
@@ -613,7 +742,7 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                     <Group justify="space-between" wrap="wrap" gap="xs">
                       <Group gap="xs" wrap="wrap">
                         <Badge variant="outline" color="gray" ff="monospace" size="sm">
-                          [{t('approvals.briefPrefix')} // {formatSignalTag(signal.id)}]
+                          [{t('approvals.signalPrefix')} // {formatSignalTag(signal.id)}]
                         </Badge>
                         <Text fw={700} size="sm">
                           {signal.pair}
@@ -634,6 +763,14 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                       </Group>
 
                       <Group gap="xs" wrap="wrap">
+                        <Text
+                          size="xs"
+                          c="dimmed"
+                          ff="monospace"
+                          data-testid={`approval-time-${signal.id}`}
+                        >
+                          {formatLocalTimestamp(signal.created_at)}
+                        </Text>
                         {confidenceText ? (
                           <Badge variant="light" color="indigo" size="sm">
                             {t('approvals.confidence')}: {confidenceText}
@@ -655,22 +792,47 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                       </Group>
                     </Group>
 
-                    {/* 5-Section Pentagon Decision Brief */}
-                    <Stack gap={6}>
-                      <Group align="flex-start" gap="sm" wrap="nowrap">
-                        <Text size="xs" fw={700} c="dimmed" w={164} style={{ flexShrink: 0 }}>
-                          {t('approvals.rowBluf')}
+                    {/* Signal Analysis & Risk Summary */}
+                    <Grid gutter="xs" align="flex-start">
+                      <Grid.Col span={{ base: 12, sm: 3, md: 2 }}>
+                        <Text size="xs" fw={700} c="dimmed">
+                          {t('approvals.rowCoreLogic')}
                         </Text>
-                        <Text size="sm" fw={600} style={{ flex: 1 }}>
-                          {blufText}
-                        </Text>
-                      </Group>
+                      </Grid.Col>
+                      <Grid.Col span={{ base: 12, sm: 9, md: 10 }}>
+                        <Stack gap={4}>
+                          <Text size="sm" fw={600}>
+                            {coreText}
+                          </Text>
+                          {signal.reasoning ? (
+                            <Text size="xs" c="dimmed">
+                              {signal.reasoning}
+                            </Text>
+                          ) : null}
+                          {signal.entry_tag || signal.trace_id ? (
+                            <Group gap="xs" wrap="wrap">
+                              {signal.entry_tag ? (
+                                <Badge variant="outline" color="gray" size="xs">
+                                  {formatEntryTagLabel(signal.entry_tag, isZhLocale)}
+                                </Badge>
+                              ) : null}
+                              {signal.trace_id ? (
+                                <Text size="xs" c="dimmed" ff="monospace">
+                                  Trace: {signal.trace_id}
+                                </Text>
+                              ) : null}
+                            </Group>
+                          ) : null}
+                        </Stack>
+                      </Grid.Col>
 
-                      <Group align="flex-start" gap="sm" wrap="nowrap">
-                        <Text size="xs" fw={700} c="dimmed" w={164} style={{ flexShrink: 0 }}>
-                          {t('approvals.rowSituation')}
+                      <Grid.Col span={{ base: 12, sm: 3, md: 2 }}>
+                        <Text size="xs" fw={700} c="dimmed">
+                          {t('approvals.rowMarketData')}
                         </Text>
-                        <Stack gap={2} style={{ flex: 1, minWidth: 0 }}>
+                      </Grid.Col>
+                      <Grid.Col span={{ base: 12, sm: 9, md: 10 }}>
+                        <Stack gap={2}>
                           <Text size="xs" ff="monospace">
                             {signal.ta_summary || '—'}
                           </Text>
@@ -680,37 +842,21 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                             </Text>
                           ) : null}
                         </Stack>
-                      </Group>
+                      </Grid.Col>
 
-                      <Group align="flex-start" gap="sm" wrap="nowrap">
-                        <Text size="xs" fw={700} c="dimmed" w={164} style={{ flexShrink: 0 }}>
-                          {t('approvals.rowAssessment')}
-                        </Text>
-                        <Stack gap={2} style={{ flex: 1, minWidth: 0 }}>
-                          <Text size="sm">{signal.reasoning || '—'}</Text>
-                          <Group gap="xs" wrap="wrap">
-                            {signal.trace_id ? (
-                              <Text size="xs" c="dimmed" ff="monospace">
-                                Trace ID: {signal.trace_id}
-                              </Text>
-                            ) : null}
-                            {signal.entry_tag ? (
-                              <Badge variant="outline" color="gray" size="xs">
-                                {signal.entry_tag}
-                              </Badge>
-                            ) : null}
-                          </Group>
-                        </Stack>
-                      </Group>
-
-                      <Group align="flex-start" gap="sm" wrap="nowrap">
-                        <Text size="xs" fw={700} c="dimmed" w={164} style={{ flexShrink: 0 }}>
+                      <Grid.Col span={{ base: 12, sm: 3, md: 2 }}>
+                        <Text size="xs" fw={700} c="dimmed">
                           {t('approvals.rowParamsRisk')}
                         </Text>
+                      </Grid.Col>
+                      <Grid.Col span={{ base: 12, sm: 9, md: 10 }}>
                         <SimpleGrid
-                          cols={{ base: 2, sm: signal.take_profit_price !== null ? 6 : 5 }}
+                          cols={{
+                            base: 2,
+                            sm: 3,
+                            md: signal.take_profit_price !== null ? 6 : 5,
+                          }}
                           spacing="xs"
-                          style={{ flex: 1 }}
                         >
                           <Stack gap={0}>
                             <Text size="xs" c="dimmed">
@@ -763,31 +909,118 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                             </Stack>
                           ) : null}
                         </SimpleGrid>
-                      </Group>
+                      </Grid.Col>
+                    </Grid>
 
-                      {signal.risk_note && signal.risk_note.trim().length > 0 ? (
-                        <Alert
-                          color="orange"
-                          variant="light"
-                          py={6}
-                          px="sm"
-                          icon={<IconAlertTriangle size={14} />}
-                          data-testid={`approval-risk-note-${signal.id}`}
-                        >
-                          <Text size="xs" fw={600}>
-                            {t('approvals.rowRiskNote')}: {signal.risk_note}
-                          </Text>
-                        </Alert>
-                      ) : null}
-                    </Stack>
+                    {/* Stop & Retreat Plan */}
+                    {retreatPlan ? (
+                      <Card
+                        withBorder
+                        radius="sm"
+                        p="xs"
+                        data-testid={`approval-retreat-plan-${signal.id}`}
+                      >
+                        <Stack gap="xs">
+                          <Group justify="space-between" wrap="wrap" gap="xs">
+                            <Text size="xs" fw={700} c="dimmed">
+                              {t('approvals.rowRetreatPlan')}
+                            </Text>
+                            <Group gap="xs" wrap="wrap">
+                              {retreatPlan.risk_reward_ratio !== null &&
+                              retreatPlan.risk_reward_ratio !== undefined &&
+                              Number.isFinite(retreatPlan.risk_reward_ratio) ? (
+                                <Badge size="xs" variant="light" color="teal">
+                                  {t('approvals.retreatRiskReward')}:{' '}
+                                  {retreatPlan.risk_reward_ratio.toFixed(2)}
+                                </Badge>
+                              ) : null}
+                              {retreatPlan.stop_distance_pct !== null &&
+                              retreatPlan.stop_distance_pct !== undefined &&
+                              Number.isFinite(retreatPlan.stop_distance_pct) ? (
+                                <Badge size="xs" variant="light" color="red">
+                                  {t('approvals.retreatStopDist')}:{' '}
+                                  {formatRatioPercent(retreatPlan.stop_distance_pct, 2, true)}
+                                </Badge>
+                              ) : null}
+                              {retreatPlan.tp_distance_pct !== null &&
+                              retreatPlan.tp_distance_pct !== undefined &&
+                              Number.isFinite(retreatPlan.tp_distance_pct) ? (
+                                <Badge size="xs" variant="light" color="teal">
+                                  {t('approvals.retreatTpDist')}:{' '}
+                                  {formatRatioPercent(retreatPlan.tp_distance_pct, 2, true)}
+                                </Badge>
+                              ) : null}
+                              {retreatPlan.max_margin_loss_pct !== null &&
+                              retreatPlan.max_margin_loss_pct !== undefined &&
+                              Number.isFinite(retreatPlan.max_margin_loss_pct) ? (
+                                <Badge size="xs" variant="light" color="orange">
+                                  {t('approvals.retreatMaxMarginLoss')}:{' '}
+                                  {formatRatioPercent(retreatPlan.max_margin_loss_pct, 1)}
+                                </Badge>
+                              ) : null}
+                              {signal.kind === 'entry' &&
+                              retreatPlan.breakeven_price !== null &&
+                              retreatPlan.breakeven_price !== undefined &&
+                              Number.isFinite(retreatPlan.breakeven_price) ? (
+                                <Badge size="xs" variant="outline" color="gray">
+                                  {t('approvals.retreatBreakeven')}:{' '}
+                                  {formatPrice(retreatPlan.breakeven_price)}
+                                </Badge>
+                              ) : null}
+                            </Group>
+                          </Group>
+                          <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
+                            <Stack gap={2}>
+                              <Text size="xs" fw={600} c="red">
+                                {t('approvals.retreatHardStop')}
+                              </Text>
+                              <Text size="xs">{retreatPlan.hard_stop || '—'}</Text>
+                            </Stack>
+                            <Stack gap={2}>
+                              <Text size="xs" fw={600} c="orange">
+                                {t('approvals.retreatInvalidation')}
+                              </Text>
+                              <Text size="xs">{retreatPlan.invalidation_exit || '—'}</Text>
+                            </Stack>
+                            <Stack gap={2}>
+                              <Text size="xs" fw={600} c="teal">
+                                {t('approvals.retreatProfitProtection')}
+                              </Text>
+                              <Text size="xs">{retreatPlan.profit_protection || '—'}</Text>
+                            </Stack>
+                            <Stack gap={2}>
+                              <Text size="xs" fw={600} c="blue">
+                                {t('approvals.retreatTimeFallback')}
+                              </Text>
+                              <Text size="xs">{retreatPlan.time_and_fallback || '—'}</Text>
+                            </Stack>
+                          </SimpleGrid>
+                        </Stack>
+                      </Card>
+                    ) : null}
 
-                    {/* Optional verbatim Pentagon decision brief */}
+                    {signal.risk_note && signal.risk_note.trim().length > 0 ? (
+                      <Alert
+                        color="orange"
+                        variant="light"
+                        py={6}
+                        px="sm"
+                        icon={<IconAlertTriangle size={14} />}
+                        data-testid={`approval-risk-note-${signal.id}`}
+                      >
+                        <Text size="xs" fw={600}>
+                          {t('approvals.rowRiskNote')}: {signal.risk_note}
+                        </Text>
+                      </Alert>
+                    ) : null}
+
+                    {/* Optional full signal text */}
                     {signal.brief_text && signal.brief_text.trim().length > 0 ? (
                       <Accordion variant="contained" chevronPosition="left">
                         <Accordion.Item value="brief">
                           <Accordion.Control py={4}>
                             <Text size="xs" fw={600}>
-                              {t('approvals.verbatimBrief')}
+                              {t('approvals.verbatimText')}
                             </Text>
                           </Accordion.Control>
                           <Accordion.Panel>
@@ -806,15 +1039,25 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                           <Text size="xs" fw={700} c="dimmed">
                             {t('approvals.tierSelectorLabel')}
                           </Text>
-                          {signal.available_margin !== undefined &&
-                          Number.isFinite(signal.available_margin) ? (
-                            <Text size="xs" c="dimmed" ff="monospace">
-                              {t('approvals.availableMargin')}:{' '}
-                              {formatNullableNumber(signal.available_margin, 2, ' USDT')}
-                            </Text>
-                          ) : null}
+                          <Group gap="md" wrap="wrap">
+                            {signal.min_notional !== undefined &&
+                            Number.isFinite(signal.min_notional) &&
+                            signal.min_notional > 0 ? (
+                              <Text size="xs" c="dimmed" ff="monospace">
+                                {t('approvals.minNotionalLabel')}:{' '}
+                                {formatNullableNumber(signal.min_notional, 2, ' USDT')}
+                              </Text>
+                            ) : null}
+                            {signal.available_margin !== undefined &&
+                            Number.isFinite(signal.available_margin) ? (
+                              <Text size="xs" c="dimmed" ff="monospace">
+                                {t('approvals.availableMargin')}:{' '}
+                                {formatNullableNumber(signal.available_margin, 2, ' USDT')}
+                              </Text>
+                            ) : null}
+                          </Group>
                         </Group>
-                        <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="xs">
+                        <SimpleGrid cols={{ base: 1, xs: 2, md: 4 }} spacing="xs">
                           {selection.options.map((opt) => {
                             const frac = toStandardFraction(opt.fraction);
                             const isSelected =
@@ -825,9 +1068,12 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                             return (
                               <Button
                                 key={opt.fraction}
+                                fullWidth
                                 size="xs"
                                 h="auto"
-                                py={6}
+                                py={8}
+                                px="xs"
+                                styles={{ label: { whiteSpace: 'normal', width: '100%' } }}
                                 variant={isSelected ? 'filled' : 'outline'}
                                 color={
                                   !opt.meets_min_notional
@@ -852,19 +1098,56 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                                 }}
                                 data-testid={`approval-tier-${signal.id}-${pctSlug}`}
                               >
-                                <Stack gap={2} align="center">
-                                  <Text size="xs" fw={700}>
-                                    {getTierLabel(opt.fraction, opt.label)}
-                                  </Text>
-                                  <Text size="xs" ff="monospace">
-                                    {formatCompactUsdt(opt.stake_amount)}U /{' '}
-                                    {formatCompactUsdt(opt.notional)}U
-                                  </Text>
-                                  <Text size="xs" fw={600}>
-                                    {opt.meets_min_notional
-                                      ? t('approvals.tierExecutable')
-                                      : t('approvals.tierMinNotionalWarn')}
-                                  </Text>
+                                <Stack gap={3} align="stretch" w="100%">
+                                  <Group justify="space-between" gap={4} wrap="nowrap">
+                                    <Text size="xs" fw={700}>
+                                      {getTierLabel(opt.fraction, opt.label)}
+                                    </Text>
+                                    <Text
+                                      size="xs"
+                                      fw={600}
+                                      c={
+                                        isSelected
+                                          ? undefined
+                                          : opt.meets_min_notional
+                                            ? 'teal'
+                                            : 'orange'
+                                      }
+                                    >
+                                      {opt.meets_min_notional
+                                        ? t('approvals.tierExecutable')
+                                        : t('approvals.tierMinNotionalWarn')}
+                                    </Text>
+                                  </Group>
+                                  <Group justify="space-between" gap={4} wrap="nowrap">
+                                    <Text size="xs" c={isSelected ? undefined : 'dimmed'}>
+                                      {t('approvals.tierMarginShort')}
+                                    </Text>
+                                    <Text size="xs" ff="monospace" fw={600}>
+                                      {formatCompactUsdt(opt.stake_amount)}U
+                                    </Text>
+                                  </Group>
+                                  <Group justify="space-between" gap={4} wrap="nowrap">
+                                    <Text size="xs" c={isSelected ? undefined : 'dimmed'}>
+                                      {t('approvals.tierNotionalShort')}
+                                    </Text>
+                                    <Text size="xs" ff="monospace" fw={600}>
+                                      {formatCompactUsdt(opt.notional)}U
+                                    </Text>
+                                  </Group>
+                                  <Group justify="space-between" gap={4} wrap="nowrap">
+                                    <Text size="xs" c={isSelected ? undefined : 'dimmed'}>
+                                      {t('approvals.tierMaxLossShort')}
+                                    </Text>
+                                    <Text
+                                      size="xs"
+                                      ff="monospace"
+                                      fw={700}
+                                      c={isSelected ? undefined : 'red'}
+                                    >
+                                      {formatMaxLossUsdt(opt.max_loss_usdt)}
+                                    </Text>
+                                  </Group>
                                 </Stack>
                               </Button>
                             );
@@ -888,12 +1171,9 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                       </Alert>
                     ) : null}
 
-                    {/* Section 5: Decision Command */}
+                    {/* Action Command */}
                     <Group justify="space-between" align="flex-end" wrap="wrap" gap="xs">
                       <Group gap="xs" align="flex-end" wrap="wrap">
-                        <Text size="xs" fw={700} c="dimmed">
-                          {t('approvals.rowDecision')}
-                        </Text>
                         {signal.kind === 'entry' ? (
                           <NumberInput
                             size="xs"
@@ -955,7 +1235,7 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
           </Stack>
         )}
 
-        {/* Recent decided / expired briefs */}
+        {/* Recent settled signals */}
         {data.recent.length > 0 ? (
           <Accordion variant="separated">
             <Accordion.Item value="recent">
@@ -965,30 +1245,34 @@ export function ApprovalQueueCard({ botId, onDecisionSettled }: ApprovalQueueCar
                 </Text>
               </Accordion.Control>
               <Accordion.Panel>
-                <Table highlightOnHover withTableBorder fz="xs">
-                  <Table.Thead>
-                    <Table.Tr>
-                      <Table.Th>{t('approvals.colId')}</Table.Th>
-                      <Table.Th>{t('approvals.colPair')}</Table.Th>
-                      <Table.Th>{t('approvals.colStatus')}</Table.Th>
-                      <Table.Th>{t('approvals.colTime')}</Table.Th>
-                    </Table.Tr>
-                  </Table.Thead>
-                  <Table.Tbody>
-                    {data.recent.map((item) => (
-                      <Table.Tr key={item.id}>
-                        <Table.Td ff="monospace">[{formatSignalTag(item.id)}]</Table.Td>
-                        <Table.Td fw={600}>{item.pair}</Table.Td>
-                        <Table.Td>
-                          <Badge size="xs" variant="light" color={statusBadgeColor(item.status)}>
-                            {statusLabel(item.status)}
-                          </Badge>
-                        </Table.Td>
-                        <Table.Td ff="monospace">{formatUtcTimestamp(item.created_at)}</Table.Td>
+                <Table.ScrollContainer minWidth={420}>
+                  <Table highlightOnHover withTableBorder fz="xs">
+                    <Table.Thead>
+                      <Table.Tr>
+                        <Table.Th>{t('approvals.colId')}</Table.Th>
+                        <Table.Th>{t('approvals.colPair')}</Table.Th>
+                        <Table.Th>{t('approvals.colStatus')}</Table.Th>
+                        <Table.Th>{t('approvals.colTime')}</Table.Th>
                       </Table.Tr>
-                    ))}
-                  </Table.Tbody>
-                </Table>
+                    </Table.Thead>
+                    <Table.Tbody>
+                      {data.recent.map((item) => (
+                        <Table.Tr key={item.id}>
+                          <Table.Td ff="monospace">[{formatSignalTag(item.id)}]</Table.Td>
+                          <Table.Td fw={600}>{item.pair}</Table.Td>
+                          <Table.Td>
+                            <Badge size="xs" variant="light" color={statusBadgeColor(item.status)}>
+                              {statusLabel(item.status)}
+                            </Badge>
+                          </Table.Td>
+                          <Table.Td ff="monospace">
+                            {formatLocalTimestamp(item.created_at)}
+                          </Table.Td>
+                        </Table.Tr>
+                      ))}
+                    </Table.Tbody>
+                  </Table>
+                </Table.ScrollContainer>
               </Accordion.Panel>
             </Accordion.Item>
           </Accordion>

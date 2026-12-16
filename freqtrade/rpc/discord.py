@@ -1,6 +1,7 @@
 import logging
 import math
 import time
+from datetime import UTC, datetime
 from threading import Lock
 from typing import Any, Literal
 
@@ -16,7 +17,9 @@ from freqtrade.rpc.brief_protocol import (
     format_discord_pentagon_event_embed,
     render_discord_brief_embed,
     strip_emojis,
+    translate_trading_term,
 )
+from freqtrade.rpc.discord_gateway import DiscordInteractionGateway
 from freqtrade.rpc.webhook import Webhook
 
 
@@ -175,8 +178,17 @@ class Discord(Webhook):
         self._url = str(discord_cfg.get("webhook_url") or "")
         self._alert_webhook_url = str(discord_cfg.get("alert_webhook_url") or "")
         self._bot_token = str(discord_cfg.get("bot_token") or "")
+        self._application_id = str(discord_cfg.get("application_id") or "")
         self._channel_id = str(discord_cfg.get("channel_id") or "")
         self._alert_channel_id = str(discord_cfg.get("alert_channel_id") or "")
+        self._owner_id = str(discord_cfg.get("owner_id") or "")
+        raw_auth_users = discord_cfg.get("authorized_user_ids") or []
+        self._authorized_user_ids = (
+            [str(u).strip() for u in raw_auth_users if str(u).strip()]
+            if isinstance(raw_auth_users, list)
+            else []
+        )
+        self._enable_interactions = bool(discord_cfg.get("enable_interactions", True))
 
         explicit_mode = str(discord_cfg.get("mode") or "").strip().lower()
         if explicit_mode in ("webhook", "bot_app"):
@@ -201,17 +213,34 @@ class Discord(Webhook):
         self._session.mount("https://", adapter)
         self._session.mount("http://", adapter)
 
+        # Interactive Discord button listener via Gateway v10 (bot_app mode only)
+        self._gateway: DiscordInteractionGateway | None = None
+        if (
+            self._mode == "bot_app"
+            and self._bot_token
+            and self._enable_interactions
+            and post is _requests_post
+        ):
+            self._gateway = DiscordInteractionGateway(
+                rpc=rpc,
+                bot_token=self._bot_token,
+                application_id=self._application_id,
+                channel_id=self._channel_id,
+                alert_channel_id=self._alert_channel_id,
+                owner_id=self._owner_id,
+                authorized_user_ids=self._authorized_user_ids,
+                disable_emoji=self._should_strip_emoji(),
+            )
+            self._gateway.start()
+
     def _is_pentagon_style(self) -> bool:
         cfg_style = str(
             self._config.get("discord", {}).get("brief_style") or self._brief_style or "default"
         ).strip().lower()
-        return cfg_style == "pentagon"
+        return cfg_style in ("pentagon", "decision")
 
     def _should_strip_emoji(self) -> bool:
-        return bool(
-            self._config.get("discord", {}).get("disable_emoji", self._disable_emoji)
-            or self._is_pentagon_style()
-        )
+        return bool(self._config.get("discord", {}).get("disable_emoji", self._disable_emoji))
 
     def _clean_text(self, value: str, *, force_strip: bool = False) -> str:
         if force_strip or self._should_strip_emoji():
@@ -219,7 +248,14 @@ class Discord(Webhook):
         return value
 
     def cleanup(self) -> None:
-        """Close persistent HTTP Keep-Alive session pool safely under lock."""
+        """Close persistent HTTP Keep-Alive session pool and Gateway listener safely."""
+        gw = self._gateway
+        self._gateway = None
+        if gw is not None:
+            try:
+                gw.stop(timeout=3.0)
+            except Exception:
+                logger.debug("Error stopping Discord Interaction Gateway", exc_info=True)
         with self._session_lock:
             self._session_closed = True
             try:
@@ -280,13 +316,7 @@ class Discord(Webhook):
         if pair:
             bluf_parts.append(f"交易对: {pair}")
         if data.get("direction"):
-            d_raw = str(data["direction"]).lower()
-            d_zh = (
-                "做空"
-                if d_raw == "short"
-                else ("做多" if d_raw == "long" else str(data["direction"]))
-            )
-            bluf_parts.append(f"方向: {d_zh}")
+            bluf_parts.append(f"方向: {translate_trading_term(data['direction'])}")
         if data.get("profit_ratio") is not None:
             try:
                 bluf_parts.append(f"收益率: {float(data['profit_ratio']):.2%}")
@@ -300,7 +330,12 @@ class Discord(Webhook):
         ):
             if data.get(key):
                 raw_val = str(data[key]).splitlines()[0][:240]
-                bluf_parts.append(f"{prefix}{raw_val}")
+                disp_val = (
+                    translate_trading_term(raw_val)
+                    if key in ("exit_reason", "status")
+                    else raw_val
+                )
+                bluf_parts.append(f"{prefix}{disp_val}")
                 break
         return " | ".join(bluf_parts)
 
@@ -309,13 +344,31 @@ class Discord(Webhook):
     ) -> dict[str, Any]:
         msg_type = msg["type"]
         data = dict(msg)
+        for dt_key in ("open_date", "close_date"):
+            dt_val = data.get(dt_key)
+            if isinstance(dt_val, datetime):
+                data[dt_key] = (
+                    dt_val.astimezone()
+                    if dt_val.tzinfo is not None
+                    else dt_val.replace(tzinfo=UTC).astimezone()
+                )
         data["strategy"] = self.strategy
         data["timeframe"] = self.timeframe
         data["bot_name"] = self.bot_name
 
-        title_zh = _PENTAGON_EVENT_TITLES.get(msg_type, "系统通报")
+        title_zh = _PENTAGON_EVENT_TITLES.get(msg_type, "系统通知")
         pair = str(data.get("pair") or "")
-        title = f"[{title_zh}] {pair}" if pair else f"[{title_zh}]"
+        strip = self._should_strip_emoji()
+        icon = ""
+        if not strip:
+            if msg_type in DISCORD_ALERT_MESSAGE_TYPES:
+                icon = "⚠️ "
+            elif msg_type in (RPCMessageType.ENTRY, RPCMessageType.ENTRY_FILL):
+                icon = "🟢 "
+            elif msg_type in (RPCMessageType.EXIT, RPCMessageType.EXIT_FILL):
+                pr = data.get("profit_ratio")
+                icon = "✅ " if (pr is not None and float(pr) > 0) else "🔴 "
+        title = f"{icon}{title_zh} · {pair}" if pair else f"{icon}{title_zh}"
 
         rows: list[tuple[str, str]] = []
         for field_spec in fields:
@@ -325,7 +378,10 @@ class Discord(Webhook):
                 except (KeyError, ValueError, TypeError):
                     continue
                 zh_label = _PENTAGON_FIELD_LABELS.get(str(k), str(k))
-                rows.append((zh_label, strip_emojis(str(formatted) or "-")))
+                val_str = str(formatted) or "-"
+                if str(k) in ("Direction", "Enter tag", "Exit Reason", "Status"):
+                    val_str = translate_trading_term(val_str)
+                rows.append((zh_label, strip_emojis(val_str) if strip else val_str))
 
         action = (
             "请立即核查实盘风险敞口与风控日志。"
@@ -339,6 +395,7 @@ class Discord(Webhook):
             fields=rows,
             pair=pair,
             action=action,
+            disable_emoji=strip,
         )
 
     def _build_embed_payload(
@@ -346,7 +403,11 @@ class Discord(Webhook):
     ) -> dict[str, Any]:
         approval_signal = msg.get("approval_signal")
         if isinstance(approval_signal, dict):
-            return render_discord_brief_embed(approval_signal)
+            return render_discord_brief_embed(
+                approval_signal,
+                include_components=(self._mode == "bot_app"),
+                disable_emoji=self._should_strip_emoji(),
+            )
 
         if self._is_pentagon_style():
             return self._build_pentagon_event_payload(msg, fields)

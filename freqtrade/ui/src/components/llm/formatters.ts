@@ -129,6 +129,24 @@ export function formatUtcTimestamp(ts?: string | number | null): string {
   return d.isValid() ? d.format('YYYY-MM-DD HH:mm:ss') : String(ts);
 }
 
+export function formatLocalTimestamp(ts?: string | number | null): string {
+  if (ts === null || ts === undefined || ts === '') {
+    return '—';
+  }
+  if (typeof ts === 'number') {
+    const ms = ts > 1e12 ? ts : ts * 1000;
+    const d = dayjs(ms);
+    return d.isValid() ? d.format('YYYY-MM-DD HH:mm:ss') : '—';
+  }
+  const trimmed = ts.trim();
+  if (!trimmed) {
+    return '—';
+  }
+  const hasExplicitTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  const d = hasExplicitTz ? dayjs(trimmed) : dayjs.utc(trimmed).local();
+  return d.isValid() ? d.format('YYYY-MM-DD HH:mm:ss') : trimmed;
+}
+
 export function isAbortError(err: unknown): boolean {
   if (err instanceof ApiError && err.isAbort) {
     return true;

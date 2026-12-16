@@ -25,12 +25,16 @@ from freqtrade.rpc.brief_protocol import (
     VALID_POSITION_FRACTIONS,
     BriefMetric,
     DecisionBriefPayload,
+    RetreatPlan,
     build_decision_brief,
+    build_default_retreat_plan,
+    build_discord_brief_components,
     build_telegram_brief_buttons,
     compute_sizing_options,
     contains_emoji,
     format_discord_pentagon_embed,
     format_discord_pentagon_event_embed,
+    format_local_datetime,
     format_pentagon_brief,
     format_pentagon_brief_sections,
     format_pentagon_notification,
@@ -40,6 +44,7 @@ from freqtrade.rpc.brief_protocol import (
     render_telegram_brief,
     render_telegram_pentagon_event,
     strip_emojis,
+    translate_trading_term,
 )
 
 
@@ -59,14 +64,18 @@ __all__ = [
     "PENTAGON_COLOR_SYSTEM",
     "POSITION_TIERS",
     "PendingSignal",
+    "RetreatPlan",
     "SignalApprovalManager",
     "VALID_POSITION_FRACTIONS",
     "build_decision_brief",
+    "build_default_retreat_plan",
+    "build_discord_brief_components",
     "build_telegram_brief_buttons",
     "compute_sizing_options",
     "contains_emoji",
     "format_discord_pentagon_embed",
     "format_discord_pentagon_event_embed",
+    "format_local_datetime",
     "format_pentagon_brief",
     "format_pentagon_brief_sections",
     "format_pentagon_notification",
@@ -78,6 +87,7 @@ __all__ = [
     "render_telegram_brief",
     "render_telegram_pentagon_event",
     "strip_emojis",
+    "translate_trading_term",
 ]
 
 DEFAULT_APPROVAL_TTL_SECS = 300
@@ -192,6 +202,7 @@ class PendingSignal:
     situation_metrics: list[BriefMetric] = field(default_factory=list)
     assessment_points: list[str] = field(default_factory=list)
     risk_warnings: list[str] = field(default_factory=list)
+    retreat_plan: RetreatPlan | None = None
     bluf: str = ""
     status: str = "pending"
     decision_note: str = ""
@@ -233,6 +244,7 @@ class PendingSignal:
             situation_metrics=self.situation_metrics,
             assessment_points=self.assessment_points,
             risk_warnings=self.risk_warnings,
+            retreat_plan=self.retreat_plan,
         )
 
     def to_dict(self, now: datetime | None = None) -> dict[str, Any]:
@@ -262,7 +274,9 @@ class PendingSignal:
             "expires_at": self.expires_at.isoformat(),
             "ttl_remaining_secs": self.ttl_remaining_secs(now),
             "available_margin": self.available_margin,
+            "min_notional": self.min_notional,
             "sizing_options": [dict(opt) for opt in self.sizing_options],
+            "retreat_plan": self.retreat_plan.to_dict() if self.retreat_plan is not None else None,
             "bluf": self.bluf,
             "strategy_name": self.strategy_name,
             "status": self.status,
@@ -494,6 +508,7 @@ class SignalApprovalManager:
             situation_metrics=brief.situation_metrics,
             assessment_points=brief.assessment_points,
             risk_warnings=brief.risk_warnings,
+            retreat_plan=brief.retreat_plan,
             bluf=brief.bluf,
             now=now,
         )
@@ -526,6 +541,7 @@ class SignalApprovalManager:
         situation_metrics: list[BriefMetric] | None = None,
         assessment_points: list[str] | None = None,
         risk_warnings: list[str] | None = None,
+        retreat_plan: RetreatPlan | dict[str, Any] | None = None,
         bluf: str = "",
         now: datetime | None = None,
     ) -> tuple[PendingSignal | None, bool]:
@@ -596,6 +612,7 @@ class SignalApprovalManager:
                 situation_metrics=situation_metrics,
                 assessment_points=assessment_points,
                 risk_warnings=risk_warnings,
+                retreat_plan=retreat_plan,
             )
             syn = brief_payload.synthesize_legacy_summaries()
 
@@ -615,11 +632,11 @@ class SignalApprovalManager:
                 entry_tag=brief_payload.entry_tag,
                 confidence=brief_payload.confidence,
                 risk_scale=brief_payload.risk_scale,
-                reasoning=strip_emojis(reasoning) or syn["reasoning"],
+                reasoning=reasoning or syn["reasoning"],
                 trace_id=brief_payload.trace_id,
-                ta_summary=strip_emojis(ta_summary) or syn["ta_summary"],
-                account_summary=strip_emojis(account_summary) or syn["account_summary"],
-                risk_note=strip_emojis(risk_note) or syn["risk_note"],
+                ta_summary=ta_summary or syn["ta_summary"],
+                account_summary=account_summary or syn["account_summary"],
+                risk_note=risk_note or syn["risk_note"],
                 brief_text="",
                 created_at=ref,
                 expires_at=expires_at,
@@ -630,6 +647,7 @@ class SignalApprovalManager:
                 situation_metrics=brief_payload.situation_metrics,
                 assessment_points=brief_payload.assessment_points,
                 risk_warnings=brief_payload.risk_warnings,
+                retreat_plan=brief_payload.retreat_plan,
                 bluf=brief_payload.bluf,
                 status="pending",
             )
@@ -641,6 +659,9 @@ class SignalApprovalManager:
             sig_dict["situation_metrics"] = [m.to_dict() for m in signal.situation_metrics]
             sig_dict["assessment_points"] = list(signal.assessment_points)
             sig_dict["risk_warnings"] = list(signal.risk_warnings)
+            sig_dict["retreat_plan"] = (
+                signal.retreat_plan.to_dict() if signal.retreat_plan is not None else None
+            )
             sig_dict["bluf"] = signal.bluf
             payload = {
                 "type": RPCMessageType.STRATEGY_MSG,
@@ -865,6 +886,44 @@ class SignalApprovalManager:
         with self._lock:
             self._expire_stale_locked(ref)
             return list(self._pending.values())
+
+    def refresh_pending_signal(
+        self,
+        signal_id: str,
+        *,
+        rpc: Any,
+        now: datetime | None = None,
+    ) -> PendingSignal | None:
+        """Refresh live available margin and 4-tier sizing options on an active pending signal."""
+        ref = now or datetime.now(UTC)
+        sig_key = signal_id.strip().upper()
+        with self._lock:
+            self._expire_stale_locked(ref)
+            signal = self._pending.get(sig_key)
+            if signal is None:
+                return None
+            if signal.kind == "entry":
+                live_free = self._resolve_live_tradable_margin(rpc, signal.available_margin)
+                # Convert tradable back to raw free estimate when ratio < 1
+                ratio = self.tradable_safety_ratio
+                raw_avail = round(live_free / ratio, 4) if ratio > 0 else live_free
+                if raw_avail > 0:
+                    signal.available_margin = raw_avail
+                min_cost = self._resolve_min_notional(rpc, signal.pair, signal.min_notional)
+                signal.min_notional = min_cost
+                sl_ratio = (
+                    signal.retreat_plan.max_margin_loss_pct
+                    if signal.retreat_plan is not None
+                    else None
+                )
+                signal.sizing_options = compute_sizing_options(
+                    signal.available_margin,
+                    signal.leverage,
+                    min_notional=min_cost,
+                    tradable_ratio=ratio,
+                    stop_loss_margin_ratio=sl_ratio,
+                )
+            return signal
 
     def list_state(self, now: datetime | None = None) -> dict[str, Any]:
         ref = now or datetime.now(UTC)

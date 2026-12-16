@@ -46,7 +46,7 @@ export function LoginView() {
 
   const form = useForm<LoginFormValues>({
     initialValues: {
-      name: 'Local Bot',
+      name: locale === 'zh-CN' ? '本地节点' : 'Local Bot',
       baseUrl: '',
       username: 'freqtrader',
       password: '',
@@ -99,6 +99,10 @@ export function LoginView() {
                 value={locale}
                 onChange={(v) => {
                   const next = v === 'en' ? 'en' : 'zh-CN';
+                  const currentName = form.values.name.trim();
+                  if (!currentName || currentName === 'Local Bot' || currentName === '本地节点') {
+                    form.setFieldValue('name', next === 'zh-CN' ? '本地节点' : 'Local Bot');
+                  }
                   setLocale(next);
                   changeAppLocale(next);
                 }}

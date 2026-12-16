@@ -26,6 +26,42 @@ import {
   type CandleBufferEntry,
 } from '@/core/ws/dfPatcher';
 import { useLlmStore } from '@/store/llmStore';
+import { useUiStore } from '@/store/uiStore';
+
+const WS_EVENT_LABELS: Record<string, { zh: string; en: string }> = {
+  entry_fill: { zh: '建仓成交', en: 'entry_fill' },
+  exit_fill: { zh: '平仓成交', en: 'exit_fill' },
+  entry: { zh: '建仓委托', en: 'entry' },
+  entry_cancel: { zh: '建仓撤单', en: 'entry_cancel' },
+  exit: { zh: '平仓委托', en: 'exit' },
+  exit_cancel: { zh: '平仓撤单', en: 'exit_cancel' },
+  liquidation_warning: { zh: '强平预警', en: 'liquidation_warning' },
+  warning: { zh: '运行警告', en: 'warning' },
+  exception: { zh: '系统异常', en: 'exception' },
+  protection_trigger: { zh: '交易对风控熔断', en: 'protection_trigger' },
+  protection_trigger_global: { zh: '全局风控熔断', en: 'protection_trigger_global' },
+  strategy_msg: { zh: '策略通知', en: 'strategy_msg' },
+  startup: { zh: '节点启动', en: 'startup' },
+  status: { zh: '状态更新', en: 'status' },
+};
+
+function formatWsEventLabel(eventType: string, isZh: boolean): string {
+  const entry = WS_EVENT_LABELS[eventType];
+  if (!entry) {
+    return eventType;
+  }
+  return isZh ? `${entry.zh} (${entry.en})` : entry.en;
+}
+
+function formatBotDisplayName(botName: string, isZh: boolean): string {
+  if (isZh && botName === 'Local Bot') {
+    return '本地节点 (Local Bot)';
+  }
+  if (!isZh && botName === '本地节点') {
+    return 'Local Bot';
+  }
+  return botName;
+}
 
 export interface TradeFillPulse {
   seq: number;
@@ -495,6 +531,9 @@ export const useBotStore = create<BotStoreState>()(
       handleWsMessage: (botId, msg) => {
         const type = String(msg.type ?? '');
         const botName = get().bots.find((b) => b.id === botId)?.name ?? botId;
+        const isZh = useUiStore.getState().locale === 'zh-CN';
+        const displayBotName = formatBotDisplayName(botName, isZh);
+        const eventLabel = formatWsEventLabel(type, isZh);
 
         if (type === 'whitelist' && Array.isArray(msg.data)) {
           get().setWhitelist(botId, msg.data.map(String));
@@ -601,7 +640,7 @@ export const useBotStore = create<BotStoreState>()(
 
           notifications.show({
             color: polarity === 'gain' ? 'green' : polarity === 'loss' ? 'red' : 'blue',
-            title: `${botName} · ${type}`,
+            title: `${displayBotName} · ${eventLabel}`,
             message: `${typeof msg.pair === 'string' ? msg.pair : ''} ${
               typeof msg.trade_id === 'number' ? `#${msg.trade_id}` : ''
             }`.trim(),
@@ -614,15 +653,22 @@ export const useBotStore = create<BotStoreState>()(
           const pair = typeof msg.pair === 'string' ? msg.pair : '';
           const tradeId = typeof msg.trade_id === 'number' ? `#${msg.trade_id}` : '';
           const liqPrice =
-            typeof msg.liquidation_price === 'number' ? `Liq ${msg.liquidation_price}` : '';
+            typeof msg.liquidation_price === 'number'
+              ? isZh
+                ? `强平价 ${msg.liquidation_price}`
+                : `Liq ${msg.liquidation_price}`
+              : '';
           const remRatio =
             typeof msg.remaining_ratio === 'number'
-              ? `${(msg.remaining_ratio * 100).toFixed(1)}% left`
+              ? isZh
+                ? `剩余缓冲 ${(msg.remaining_ratio * 100).toFixed(1)}%`
+                : `${(msg.remaining_ratio * 100).toFixed(1)}% left`
               : '';
-          const summary = [pair, tradeId, liqPrice, remRatio].filter(Boolean).join(' · ') || type;
+          const summary =
+            [pair, tradeId, liqPrice, remRatio].filter(Boolean).join(' · ') || eventLabel;
           notifications.show({
             color: 'red',
-            title: `${botName} · ${type}`,
+            title: `${displayBotName} · ${eventLabel}`,
             message: summary,
           });
           return;
@@ -645,7 +691,7 @@ export const useBotStore = create<BotStoreState>()(
                   ? msg.reason
                   : typeof msg.data === 'string'
                     ? msg.data
-                    : type;
+                    : eventLabel;
           notifications.show({
             color:
               type === 'exception'
@@ -653,7 +699,7 @@ export const useBotStore = create<BotStoreState>()(
                 : type === 'warning' || type.startsWith('protection_trigger')
                   ? 'yellow'
                   : 'blue',
-            title: `${botName} · ${type}`,
+            title: `${displayBotName} · ${eventLabel}`,
             message: text,
           });
           if (type.startsWith('protection_trigger')) {

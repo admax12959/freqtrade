@@ -24,7 +24,21 @@ class SizingOptionOut(BaseModel):
     fraction: float
     stake_amount: float
     notional: float
+    max_loss_usdt: float | None = None
+    min_notional: float = 0.0
     meets_min_notional: bool
+
+
+class RetreatPlanOut(BaseModel):
+    hard_stop: str = ""
+    invalidation_exit: str = ""
+    profit_protection: str = ""
+    time_and_fallback: str = ""
+    stop_distance_pct: float | None = None
+    tp_distance_pct: float | None = None
+    max_margin_loss_pct: float | None = None
+    breakeven_price: float | None = None
+    risk_reward_ratio: float | None = None
 
 
 class PendingSignalOut(BaseModel):
@@ -53,7 +67,9 @@ class PendingSignalOut(BaseModel):
     expires_at: str
     ttl_remaining_secs: int
     available_margin: float = 0.0
+    min_notional: float = 0.0
     sizing_options: list[SizingOptionOut] = Field(default_factory=list)
+    retreat_plan: RetreatPlanOut | None = None
     bluf: str = ""
     strategy_name: str = ""
     status: str

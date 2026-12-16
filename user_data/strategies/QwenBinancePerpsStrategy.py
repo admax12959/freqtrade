@@ -78,6 +78,30 @@ class QwenBinancePerpsStrategy(IStrategy):
     max_leverage_cap = 3.0
     min_llm_confidence = 0.55
 
+    @property
+    def protections(self) -> list[dict[str, Any]]:
+        """Conservative per-pair and global circuit breakers for 5m perpetuals."""
+        return [
+            {
+                "method": "CooldownPeriod",
+                "stop_duration_candles": 3,
+            },
+            {
+                "method": "StoplossGuard",
+                "lookback_period_candles": 24,
+                "trade_limit": 2,
+                "stop_duration_candles": 12,
+                "only_per_pair": True,
+            },
+            {
+                "method": "MaxDrawdown",
+                "lookback_period_candles": 48,
+                "trade_limit": 2,
+                "stop_duration_candles": 24,
+                "max_allowed_drawdown": 0.08,
+            },
+        ]
+
     def _log_once(self, key: tuple[Any, ...], level: int, msg: str, *args: Any) -> None:
         """Emit a log entry once per unique key (bounded FIFO dict) to prevent 5s tick log spam."""
         seen: dict[tuple[Any, ...], None] | None = getattr(self, "_logged_keys", None)

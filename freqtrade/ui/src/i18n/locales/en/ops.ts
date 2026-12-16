@@ -155,14 +155,13 @@ export const opsEn = {
     secretHideInput: 'Hide entered secret',
     dirtyBadge: 'Unsaved changes',
     syncedHint: 'Synced with backend configuration',
-    allowCustomMessages: 'Allow custom strategy messages',
     disableEmoji: 'Disable push emoji',
     globalChannelLabel: 'Global notifications',
     briefStyleLabel: 'Message Style',
+    briefStyleHint: 'Applies globally to trade, risk, system & test notifications; interactive approval cards always use Decision Brief',
     briefStyles: {
       default: 'Default',
       decision: 'Decision Brief',
-      pentagon: 'Pentagon Brief',
     },
     sections: {
       connection: 'Connection & Credentials',

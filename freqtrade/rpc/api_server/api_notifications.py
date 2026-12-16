@@ -46,7 +46,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/notifications", tags=["Notifications"])
 
 TelegramSettingValue = Literal["on", "silent", "off"]
-BriefStyleValue = Literal["default", "decision", "pentagon"]
+BriefStyleCanonical = Literal["default", "decision"]
+BriefStyleInput = Literal["default", "decision", "pentagon"]
 
 
 # --- Pydantic Schemas ---
@@ -86,8 +87,6 @@ class DiscordNotificationOut(BaseModel):
     has_alert_webhook_url: bool
     alert_webhook_url_masked: str
     timeout: int
-    allow_custom_messages: bool
-    brief_style: BriefStyleValue
     events: DiscordEventsModel
 
 
@@ -108,8 +107,6 @@ class DiscordNotificationUpdate(BaseModel):
     alert_webhook_url: str | None = None
     clear_alert_webhook_url: bool = False
     timeout: int = Field(default=10, ge=1, le=60)
-    allow_custom_messages: bool = True
-    brief_style: BriefStyleValue | None = None
     events: DiscordEventsModel = Field(default_factory=DiscordEventsModel)
 
 
@@ -137,8 +134,6 @@ class TelegramNotificationOut(BaseModel):
     chat_id: str
     topic_id: str
     authorized_users: list[str]
-    allow_custom_messages: bool
-    brief_style: BriefStyleValue
     balance_dust_level: float
     reload: bool
     notification_settings: TelegramNotificationSettingsModel
@@ -151,8 +146,6 @@ class TelegramNotificationUpdate(BaseModel):
     chat_id: str = ""
     topic_id: str = ""
     authorized_users: list[str] | None = None
-    allow_custom_messages: bool = True
-    brief_style: BriefStyleValue | None = None
     balance_dust_level: float = Field(default=0.01, ge=0.0)
     reload: bool = True
     notification_settings: TelegramNotificationSettingsModel = Field(
@@ -176,7 +169,6 @@ class WebhookNotificationOut(BaseModel):
     retries: int
     retry_delay: float
     timeout: int
-    allow_custom_messages: bool
     events: WebhookEventsModel
 
 
@@ -188,18 +180,19 @@ class WebhookNotificationUpdate(BaseModel):
     retries: int = Field(default=1, ge=0, le=10)
     retry_delay: float = Field(default=0.1, ge=0.0, le=60.0)
     timeout: int = Field(default=10, ge=1, le=60)
-    allow_custom_messages: bool = False
     events: WebhookEventsModel = Field(default_factory=WebhookEventsModel)
 
 
 class NotificationsGlobalUpdate(BaseModel):
-    disable_emoji: bool
+    disable_emoji: bool | None = None
+    brief_style: BriefStyleInput | None = None
 
 
 class NotificationsConfigOut(BaseModel):
     can_hot_reload: bool
     active_channels: list[str]
     disable_emoji: bool
+    brief_style: BriefStyleCanonical
     discord: DiscordNotificationOut
     telegram: TelegramNotificationOut
     webhook: WebhookNotificationOut
@@ -280,6 +273,7 @@ def _build_config_response(
             else _active_channels_for_response(mgr, effective)
         ),
         disable_emoji=bool(public["disable_emoji"]),
+        brief_style=public["brief_style"],
         discord=DiscordNotificationOut(**public["discord"]),
         telegram=TelegramNotificationOut(**public["telegram"]),
         webhook=WebhookNotificationOut(**public["webhook"]),
@@ -414,7 +408,7 @@ def update_notifications_global(
     payload: NotificationsGlobalUpdate,
     config: Config = Depends(get_config),
 ) -> NotificationsUpdateOut:
-    effective = save_notifications_global_config(config, payload.model_dump())
+    effective = save_notifications_global_config(config, payload.model_dump(exclude_none=True))
     return _apply_and_build_update(config, effective)
 
 
@@ -484,6 +478,7 @@ async def test_notification_channel(
     bot_name = str(config.get("bot_name") or "")
 
     global_disable_emoji = bool(effective.get("disable_emoji", True))
+    global_brief_style = str(effective.get("brief_style") or "default")
     if channel == "discord":
         d_eff = effective["discord"]
         return await _test_discord(
@@ -492,7 +487,7 @@ async def test_notification_channel(
             custom_message,
             bot_name,
             disable_emoji=global_disable_emoji,
-            brief_style=str(d_eff.get("brief_style") or "default"),
+            brief_style=global_brief_style,
         )
     if channel == "telegram":
         t_eff = effective["telegram"]
@@ -502,7 +497,7 @@ async def test_notification_channel(
             custom_message,
             bot_name,
             disable_emoji=global_disable_emoji,
-            brief_style=str(t_eff.get("brief_style") or "default"),
+            brief_style=global_brief_style,
         )
     return await _test_webhook(effective["webhook"], config, target, custom_message, bot_name)
 

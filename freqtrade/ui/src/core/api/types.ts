@@ -1198,7 +1198,7 @@ export interface WsServerMessage {
 export type NotificationChannelName = 'discord' | 'telegram' | 'webhook';
 export type DiscordNotificationMode = 'bot_app' | 'webhook';
 export type TelegramNotificationSetting = 'on' | 'silent' | 'off';
-export type NotificationBriefStyle = 'default' | 'decision' | 'pentagon';
+export type NotificationBriefStyle = 'default' | 'decision';
 export type WebhookFormat = 'json' | 'form' | 'raw';
 export type NotificationTestTarget = 'primary' | 'alert';
 
@@ -1237,8 +1237,6 @@ export interface DiscordNotificationConfig {
   has_alert_webhook_url: boolean;
   alert_webhook_url_masked: string;
   timeout: number;
-  allow_custom_messages: boolean;
-  brief_style: NotificationBriefStyle;
   events: DiscordNotificationEvents;
 }
 
@@ -1259,8 +1257,6 @@ export interface DiscordNotificationUpdatePayload {
   alert_webhook_url?: string;
   clear_alert_webhook_url?: boolean;
   timeout: number;
-  allow_custom_messages: boolean;
-  brief_style: NotificationBriefStyle;
   events: DiscordNotificationEvents;
 }
 
@@ -1278,8 +1274,6 @@ export interface TelegramNotificationConfig {
   chat_id: string;
   topic_id: string;
   authorized_users: string[];
-  allow_custom_messages: boolean;
-  brief_style: NotificationBriefStyle;
   balance_dust_level: number;
   reload: boolean;
   notification_settings: TelegramNotificationSettings;
@@ -1292,8 +1286,6 @@ export interface TelegramNotificationUpdatePayload {
   chat_id: string;
   topic_id: string;
   authorized_users: string[];
-  allow_custom_messages: boolean;
-  brief_style: NotificationBriefStyle;
   balance_dust_level: number;
   reload: boolean;
   notification_settings: TelegramNotificationSettings;
@@ -1315,7 +1307,6 @@ export interface WebhookNotificationConfig {
   retries: number;
   retry_delay: number;
   timeout: number;
-  allow_custom_messages: boolean;
   events: WebhookNotificationEvents;
 }
 
@@ -1327,18 +1318,19 @@ export interface WebhookNotificationUpdatePayload {
   retries: number;
   retry_delay: number;
   timeout: number;
-  allow_custom_messages: boolean;
   events: WebhookNotificationEvents;
 }
 
 export interface NotificationsGlobalUpdatePayload {
-  disable_emoji: boolean;
+  disable_emoji?: boolean;
+  brief_style?: NotificationBriefStyle;
 }
 
 export interface NotificationsConfigResponse {
   can_hot_reload: boolean;
   active_channels: string[];
   disable_emoji: boolean;
+  brief_style: NotificationBriefStyle;
   discord: DiscordNotificationConfig;
   telegram: TelegramNotificationConfig;
   webhook: WebhookNotificationConfig;

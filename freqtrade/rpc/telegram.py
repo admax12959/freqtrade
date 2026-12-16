@@ -1111,6 +1111,7 @@ class Telegram(RPCHandler):
             ("pair", "交易对"),
             ("direction", "方向"),
             ("leverage", "杠杆"),
+            ("order_rate", "委托价格"),
             ("open_rate", "开仓均价"),
             ("close_rate", "平仓均价"),
             ("current_rate", "当前价格"),
@@ -1197,6 +1198,53 @@ class Telegram(RPCHandler):
             disable_emoji=strip,
         )
 
+    @staticmethod
+    def _is_structured_strategy_msg(message: str) -> bool:
+        """Detect structured operational reports that must be sent as escaped HTML, not Markdown."""
+        return (
+            "[决策简报" in message
+            or "[实盘通报]" in message
+            or "[DECISION BRIEF" in message
+            or "[STATUS BRIEF]" in message
+            or "止损与后退策略" in message
+            or "\n时间: " in message
+            or "执行回报" in message
+            or "执行失败" in message
+            or "驳回确认" in message
+        )
+
+    def _format_pentagon_strategy_msg(self, raw_text: str) -> str | None:
+        """Render non-approval STRATEGY_MSG safely as escaped HTML (never raw Markdown)."""
+        text = strip_emojis(raw_text) if self._disable_emoji else raw_text
+        text = text.strip()
+        if not text:
+            return None
+        lines = text.splitlines()
+        if len(lines) >= 2 and self._is_structured_strategy_msg(text):
+            head = f"<b>{escape(lines[0][:180])}</b>"
+            rest = lines[1:]
+            html_parts = [head]
+            if rest and rest[0].startswith("时间:"):
+                html_parts.append(f"<code>{escape(rest[0][:120])}</code>")
+                rest = rest[1:]
+            body = "\n".join(rest).strip()
+            if body:
+                html_parts.append("")
+                max_body = max(
+                    200, min(MAX_MESSAGE_LENGTH - 96, 4000) - len("\n".join(html_parts)) - 8
+                )
+                clamped = body if len(body) <= max_body else body[: max_body - 1] + "…"
+                html_parts.append(escape(clamped))
+            rendered = "\n".join(html_parts)
+            return strip_emojis(rendered) if self._disable_emoji else rendered
+        return render_telegram_pentagon_event(
+            title="策略通报",
+            bluf=text,
+            fields=[],
+            category_label="策略消息",
+            disable_emoji=self._disable_emoji,
+        )
+
     def send_msg(self, msg: RPCSendMsg) -> None:
         """
         Send a message to telegram channel
@@ -1232,8 +1280,11 @@ class Telegram(RPCHandler):
             )
             return
 
-        if self._is_pentagon_style and msg["type"] != RPCMessageType.STRATEGY_MSG:
-            pentagon_html = self._format_pentagon_standard_event(deepcopy(msg))
+        if self._is_pentagon_style:
+            if msg["type"] == RPCMessageType.STRATEGY_MSG:
+                pentagon_html = self._format_pentagon_strategy_msg(str(msg.get("msg") or ""))
+            else:
+                pentagon_html = self._format_pentagon_standard_event(deepcopy(msg))
             if pentagon_html:
                 asyncio.run_coroutine_threadsafe(
                     self._send_msg(
@@ -1247,12 +1298,8 @@ class Telegram(RPCHandler):
 
         message = self.compose_message(deepcopy(msg))
         if message:
-            if msg["type"] == RPCMessageType.STRATEGY_MSG and (
-                "[决策简报" in message
-                or "[实盘通报]" in message
-                or "[DECISION BRIEF" in message
-                or "[STATUS BRIEF]" in message
-                or "止损与后退策略" in message
+            if msg["type"] == RPCMessageType.STRATEGY_MSG and self._is_structured_strategy_msg(
+                message
             ):
                 out_msg = strip_emojis(message) if self._disable_emoji else message
                 asyncio.run_coroutine_threadsafe(

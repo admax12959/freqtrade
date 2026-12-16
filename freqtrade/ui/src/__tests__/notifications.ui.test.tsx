@@ -25,6 +25,7 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
     can_hot_reload: true,
     active_channels: ['discord'],
     disable_emoji: true,
+    brief_style: 'decision',
     discord: {
       enabled: true,
       mode: 'bot_app',
@@ -42,8 +43,6 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
       has_alert_webhook_url: false,
       alert_webhook_url_masked: '',
       timeout: 10,
-      allow_custom_messages: true,
-      brief_style: 'decision',
       events: {
         entry: false,
         entry_fill: true,
@@ -68,8 +67,6 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
       chat_id: '12345',
       topic_id: '',
       authorized_users: ['111'],
-      allow_custom_messages: true,
-      brief_style: 'decision',
       balance_dust_level: 0.01,
       reload: true,
       notification_settings: {
@@ -97,7 +94,6 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
       retries: 1,
       retry_delay: 0.5,
       timeout: 10,
-      allow_custom_messages: true,
       events: {
         entry_fill: true,
         exit_fill: true,
@@ -273,11 +269,13 @@ describe('NotificationsPage & BotCapabilityGuard Polish', () => {
   it('prevents browser password autofill on load, echoes masked secrets, and commits pending authorized users on save', async () => {
     const cfg = makeConfig();
     vi.spyOn(notificationsApi, 'getConfig').mockResolvedValue(cfg);
-    const putGlobalSpy = vi.spyOn(notificationsApi, 'updateGlobal').mockResolvedValue({
-      ...cfg,
-      disable_emoji: false,
-      reloaded: true,
-    });
+    const putGlobalSpy = vi
+      .spyOn(notificationsApi, 'updateGlobal')
+      .mockImplementation(async (_botId, patch) => ({
+        ...cfg,
+        ...patch,
+        reloaded: true,
+      }));
     const putTelegramSpy = vi.spyOn(notificationsApi, 'updateTelegram').mockResolvedValue({
       ...cfg,
       reloaded: true,
@@ -322,9 +320,20 @@ describe('NotificationsPage & BotCapabilityGuard Polish', () => {
     // Unified 14 events present on Discord
     expect(screen.getByTestId('discord-event-entry')).toBeInTheDocument();
     expect(screen.getByTestId('discord-event-strategy_msg')).toBeInTheDocument();
-    expect(screen.getByTestId('discord-brief-style')).toBeInTheDocument();
 
-    // Single global disable_emoji switch exists in page header (zero duplicated per-channel switches)
+    // Single global brief_style (2-state) & disable_emoji controls exist in page header (zero per-channel duplicates)
+    const globalBriefStyle = screen.getByTestId('notifications-brief-style');
+    expect(globalBriefStyle).toBeInTheDocument();
+    expect(screen.queryByTestId('discord-brief-style')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('telegram-brief-style')).not.toBeInTheDocument();
+    expect(screen.queryByText('Pentagon Brief')).not.toBeInTheDocument();
+    expect(screen.queryByText('Allow custom strategy messages')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText('Default'));
+    await waitFor(() => {
+      expect(putGlobalSpy).toHaveBeenCalledWith('bot-1', { brief_style: 'default' });
+    });
+
     const globalEmojiSwitch = screen.getByTestId('notifications-disable-emoji-switch');
     expect(globalEmojiSwitch).toBeChecked();
     expect(screen.queryByTestId('discord-disable-emoji-switch')).not.toBeInTheDocument();
@@ -334,10 +343,9 @@ describe('NotificationsPage & BotCapabilityGuard Polish', () => {
       expect(putGlobalSpy).toHaveBeenCalledWith('bot-1', { disable_emoji: false });
     });
 
-    // Switch to Telegram tab -> verify masked badge, unified brief_style, and pending tag commit on save
+    // Switch to Telegram tab -> verify masked badge and pending tag commit on save
     fireEvent.click(screen.getByTestId('tab-telegram'));
     expect(screen.getByTestId('telegram-bot-token-status')).toHaveTextContent('Configured · ****tg99');
-    expect(screen.getByTestId('telegram-brief-style')).toBeInTheDocument();
     expect(screen.getByTestId('telegram-event-strategy_msg')).toBeInTheDocument();
     expect(screen.getByTestId('telegram-event-exception')).toBeInTheDocument();
 
@@ -350,7 +358,6 @@ describe('NotificationsPage & BotCapabilityGuard Polish', () => {
       expect(putTelegramSpy).toHaveBeenCalledTimes(1);
     });
     expect(putTelegramSpy.mock.calls[0][1].authorized_users).toEqual(['111', '222333']);
-    expect(putTelegramSpy.mock.calls[0][1].brief_style).toBe('decision');
     expect(putTelegramSpy.mock.calls[0][1].notification_settings.strategy_msg).toBe('on');
   });
 });

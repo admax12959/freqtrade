@@ -155,14 +155,13 @@ export const opsZhCN = {
     secretHideInput: '隐藏刚输入的密钥',
     dirtyBadge: '有未保存更改',
     syncedHint: '当前表单已与后端配置同步',
-    allowCustomMessages: '允许策略自定义消息',
     disableEmoji: '禁止推送 Emoji',
     globalChannelLabel: '全局通知',
     briefStyleLabel: '消息排版风格',
+    briefStyleHint: '全局控制交易、风控、系统与测试消息排版；交互审批卡片固定使用决策简报格式',
     briefStyles: {
       default: '标准',
       decision: '决策简报',
-      pentagon: '五角大楼',
     },
     sections: {
       connection: '连接与鉴权',

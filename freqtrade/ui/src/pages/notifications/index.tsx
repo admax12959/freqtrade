@@ -120,8 +120,6 @@ interface DiscordFormValues {
   alert_webhook_url: string;
   clear_alert_webhook_url: boolean;
   timeout: number;
-  allow_custom_messages: boolean;
-  brief_style: NotificationBriefStyle;
   events: DiscordNotificationEvents;
 }
 
@@ -132,8 +130,6 @@ interface TelegramFormValues {
   chat_id: string;
   topic_id: string;
   authorized_users: string[];
-  allow_custom_messages: boolean;
-  brief_style: NotificationBriefStyle;
   balance_dust_level: number;
   reload: boolean;
   notification_settings: TelegramNotificationSettings;
@@ -147,7 +143,6 @@ interface WebhookFormValues {
   retries: number;
   retry_delay: number;
   timeout: number;
-  allow_custom_messages: boolean;
   events: WebhookNotificationEvents;
 }
 
@@ -202,8 +197,6 @@ const DEFAULT_DISCORD_FORM: DiscordFormValues = {
   alert_webhook_url: '',
   clear_alert_webhook_url: false,
   timeout: 10,
-  allow_custom_messages: true,
-  brief_style: 'default',
   events: { ...DEFAULT_DISCORD_EVENTS },
 };
 
@@ -214,8 +207,6 @@ const DEFAULT_TELEGRAM_FORM: TelegramFormValues = {
   chat_id: '',
   topic_id: '',
   authorized_users: [],
-  allow_custom_messages: true,
-  brief_style: 'default',
   balance_dust_level: 0.01,
   reload: true,
   notification_settings: { ...DEFAULT_TELEGRAM_SETTINGS },
@@ -229,7 +220,6 @@ const DEFAULT_WEBHOOK_FORM: WebhookFormValues = {
   retries: 1,
   retry_delay: 0.1,
   timeout: 10,
-  allow_custom_messages: false,
   events: {
     entry_fill: true,
     exit_fill: true,
@@ -257,8 +247,6 @@ function toDiscordFormValues(cfg: DiscordNotificationConfig): DiscordFormValues 
     alert_webhook_url: '',
     clear_alert_webhook_url: false,
     timeout: cfg.timeout,
-    allow_custom_messages: cfg.allow_custom_messages,
-    brief_style: cfg.brief_style ?? 'default',
     events: { ...DEFAULT_DISCORD_EVENTS, ...cfg.events },
   };
 }
@@ -271,8 +259,6 @@ function toTelegramFormValues(cfg: TelegramNotificationConfig): TelegramFormValu
     chat_id: cfg.chat_id,
     topic_id: cfg.topic_id,
     authorized_users: [...(cfg.authorized_users ?? [])],
-    allow_custom_messages: cfg.allow_custom_messages,
-    brief_style: cfg.brief_style ?? 'default',
     balance_dust_level: cfg.balance_dust_level,
     reload: cfg.reload,
     notification_settings: { ...DEFAULT_TELEGRAM_SETTINGS, ...cfg.notification_settings },
@@ -288,7 +274,6 @@ function toWebhookFormValues(cfg: WebhookNotificationConfig): WebhookFormValues 
     retries: cfg.retries,
     retry_delay: cfg.retry_delay,
     timeout: cfg.timeout,
-    allow_custom_messages: cfg.allow_custom_messages,
     events: { ...cfg.events },
   };
 }
@@ -578,36 +563,6 @@ function ChannelHeader({ switchNode, dirty, dirtyLabel, rightControl }: ChannelH
   );
 }
 
-interface BriefStyleControlProps {
-  label: string;
-  value: NotificationBriefStyle;
-  onChange: (next: NotificationBriefStyle) => void;
-  labels: { default: string; decision: string; pentagon: string };
-  testId: string;
-}
-
-function BriefStyleControl({ label, value, onChange, labels, testId }: BriefStyleControlProps) {
-  return (
-    <Stack gap={4}>
-      <Text size="sm" fw={500}>
-        {label}
-      </Text>
-      <SegmentedControl
-        fullWidth
-        size="sm"
-        value={value}
-        onChange={(val) => onChange(val as NotificationBriefStyle)}
-        data={[
-          { label: labels.default, value: 'default' },
-          { label: labels.decision, value: 'decision' },
-          { label: labels.pentagon, value: 'pentagon' },
-        ]}
-        data-testid={testId}
-      />
-    </Stack>
-  );
-}
-
 interface EventRuleRowProps {
   label: string;
   value: string;
@@ -785,15 +740,16 @@ export function NotificationsPage() {
     });
   };
 
-  const handleToggleDisableEmoji = async (nextDisableEmoji: boolean) => {
+  const handleUpdateGlobal = async (patch: {
+    disable_emoji?: boolean;
+    brief_style?: NotificationBriefStyle;
+  }) => {
     if (!activeBotId) {
       return;
     }
     setSavingGlobal(true);
     try {
-      const res = await notificationsApi.updateGlobal(activeBotId, {
-        disable_emoji: nextDisableEmoji,
-      });
+      const res = await notificationsApi.updateGlobal(activeBotId, patch);
       if (mountedRef.current) {
         setConfig(res);
         const label = t('notifications.globalChannelLabel');
@@ -839,8 +795,6 @@ export function NotificationsPage() {
         authorized_user_ids: mergedAuthorizedUsers,
         enable_interactions: values.enable_interactions,
         timeout: clampInt(values.timeout, 1, 60, 10),
-        allow_custom_messages: values.allow_custom_messages,
-        brief_style: values.brief_style,
         events: { ...values.events },
       };
       assignSecretField(
@@ -894,8 +848,6 @@ export function NotificationsPage() {
         chat_id: values.chat_id.trim(),
         topic_id: values.topic_id.trim(),
         authorized_users: mergedAuthorizedUsers,
-        allow_custom_messages: values.allow_custom_messages,
-        brief_style: values.brief_style,
         balance_dust_level: clampFloat(values.balance_dust_level, 0, Number.MAX_SAFE_INTEGER, 0),
         reload: values.reload,
         notification_settings: { ...values.notification_settings },
@@ -937,7 +889,6 @@ export function NotificationsPage() {
         retries: clampInt(values.retries, 0, 10, 0),
         retry_delay: clampFloat(values.retry_delay, 0, 60, 0.1),
         timeout: clampInt(values.timeout, 1, 60, 10),
-        allow_custom_messages: values.allow_custom_messages,
         events: { ...values.events },
       };
       assignSecretField(
@@ -1027,11 +978,10 @@ export function NotificationsPage() {
         ? Boolean(config.discord.has_alert_webhook_url)
         : false;
 
-  const briefStyleLabels = {
-    default: t('notifications.briefStyles.default'),
-    decision: t('notifications.briefStyles.decision'),
-    pentagon: t('notifications.briefStyles.pentagon'),
-  };
+  const briefStyleOptions = [
+    { label: t('notifications.briefStyles.default'), value: 'default' },
+    { label: t('notifications.briefStyles.decision'), value: 'decision' },
+  ];
 
   const binaryEventOptions = [
     { label: t('notifications.modes.on'), value: 'on' },
@@ -1081,14 +1031,35 @@ export function NotificationsPage() {
 
         <Group gap="sm" align="center" wrap="wrap">
           {config ? (
-            <Switch
-              size="sm"
-              label={t('notifications.disableEmoji')}
-              checked={config.disable_emoji ?? true}
-              disabled={savingGlobal}
-              onChange={(e) => void handleToggleDisableEmoji(e.currentTarget.checked)}
-              data-testid="notifications-disable-emoji-switch"
-            />
+            <>
+              <Tooltip label={t('notifications.briefStyleHint')} multiline maw={320}>
+                <Group gap={6} align="center">
+                  <Text size="xs" c="dimmed" fw={500}>
+                    {t('notifications.briefStyleLabel')}
+                  </Text>
+                  <SegmentedControl
+                    size="xs"
+                    value={config.brief_style ?? 'default'}
+                    disabled={savingGlobal}
+                    onChange={(val) =>
+                      void handleUpdateGlobal({ brief_style: val as NotificationBriefStyle })
+                    }
+                    data={briefStyleOptions}
+                    data-testid="notifications-brief-style"
+                  />
+                </Group>
+              </Tooltip>
+              <Switch
+                size="sm"
+                label={t('notifications.disableEmoji')}
+                checked={config.disable_emoji ?? true}
+                disabled={savingGlobal}
+                onChange={(e) =>
+                  void handleUpdateGlobal({ disable_emoji: e.currentTarget.checked })
+                }
+                data-testid="notifications-disable-emoji-switch"
+              />
+            </>
           ) : null}
           <Button
             type="button"
@@ -1311,14 +1282,7 @@ export function NotificationsPage() {
                   <Divider />
 
                   <SectionBlock title={t('notifications.sections.delivery')}>
-                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                      <BriefStyleControl
-                        label={t('notifications.briefStyleLabel')}
-                        value={discordForm.values.brief_style}
-                        onChange={(val) => discordForm.setFieldValue('brief_style', val)}
-                        labels={briefStyleLabels}
-                        testId="discord-brief-style"
-                      />
+                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm" style={{ alignItems: 'end' }}>
                       <NumberInput
                         id="discord_timeout"
                         name="discord_timeout"
@@ -1329,16 +1293,9 @@ export function NotificationsPage() {
                         allowDecimal={false}
                         {...discordForm.getInputProps('timeout')}
                       />
-                    </SimpleGrid>
-                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                      <Switch
-                        label={t('notifications.allowCustomMessages')}
-                        {...discordForm.getInputProps('allow_custom_messages', {
-                          type: 'checkbox',
-                        })}
-                      />
                       {discordForm.values.mode === 'bot_app' ? (
                         <Switch
+                          mb={6}
                           label={t('notifications.discord.enableInteractions')}
                           {...discordForm.getInputProps('enable_interactions', {
                             type: 'checkbox',
@@ -1523,14 +1480,7 @@ export function NotificationsPage() {
                   <Divider />
 
                   <SectionBlock title={t('notifications.sections.delivery')}>
-                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                      <BriefStyleControl
-                        label={t('notifications.briefStyleLabel')}
-                        value={telegramForm.values.brief_style}
-                        onChange={(val) => telegramForm.setFieldValue('brief_style', val)}
-                        labels={briefStyleLabels}
-                        testId="telegram-brief-style"
-                      />
+                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm" style={{ alignItems: 'end' }}>
                       <NumberInput
                         id="telegram_balance_dust_level"
                         name="telegram_balance_dust_level"
@@ -1540,15 +1490,8 @@ export function NotificationsPage() {
                         decimalScale={6}
                         {...telegramForm.getInputProps('balance_dust_level')}
                       />
-                    </SimpleGrid>
-                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
                       <Switch
-                        label={t('notifications.allowCustomMessages')}
-                        {...telegramForm.getInputProps('allow_custom_messages', {
-                          type: 'checkbox',
-                        })}
-                      />
-                      <Switch
+                        mb={6}
                         label={t('notifications.telegram.reload')}
                         {...telegramForm.getInputProps('reload', { type: 'checkbox' })}
                       />
@@ -1726,11 +1669,6 @@ export function NotificationsPage() {
                         {...webhookForm.getInputProps('timeout')}
                       />
                     </SimpleGrid>
-
-                    <Switch
-                      label={t('notifications.allowCustomMessages')}
-                      {...webhookForm.getInputProps('allow_custom_messages', { type: 'checkbox' })}
-                    />
                   </SectionBlock>
 
                   <Divider />

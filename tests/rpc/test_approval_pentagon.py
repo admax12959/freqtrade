@@ -1470,9 +1470,9 @@ def test_audit_notifications_store_preserves_pentagon_and_emoji_flags(default_co
     )
     apply_stored_notifications_to_config(conf)
     assert conf["discord"]["disable_emoji"] is True
-    assert conf["discord"]["brief_style"] == "pentagon"
+    assert conf["discord"]["brief_style"] == "decision"
     assert conf["telegram"]["disable_emoji"] is True
-    assert conf["telegram"]["brief_style"] == "pentagon"
+    assert conf["telegram"]["brief_style"] == "decision"
 
 
 async def test_audit_telegram_html_escape_overflow_pentagon_events_and_discord_429(
@@ -1516,6 +1516,46 @@ async def test_audit_telegram_html_escape_overflow_pentagon_events_and_discord_4
     assert "BLUF" not in warn_html
     assert "Margin &lt; 10% &amp; dropping" in warn_html
     assert contains_emoji(warn_html) is False
+
+    # 2b. Telegram STRATEGY_MSG with STOP_MARKET renders via safe HTML (never raw Markdown)
+    send_mock.reset_mock()
+    exec_report = format_pentagon_notification(
+        title="SIG-C97C 执行回报 — BNB/USDT:USDT",
+        bluf="操作员已批准 SIG-C97C (平仓), 委托已提交至交易所 (持仓 #2)。",
+        fields={"信号编号": "SIG-C97C", "交易对": "BNB/USDT:USDT"},
+        risk="单次审批令牌已核销; 后续仓位受交易所原生 STOP_MARKET 硬止损保护。",
+    )
+    telegram.send_msg({"type": RPCMessageType.STRATEGY_MSG, "msg": exec_report})
+    assert send_mock.call_count == 1
+    assert send_mock.call_args.kwargs["parse_mode"] == ParseMode.HTML
+    assert "STOP_MARKET" in send_mock.call_args.args[0]
+    assert "<b>SIG-C97C 执行回报" in send_mock.call_args.args[0]
+
+    # Even in default brief_style, structured operational reports stay on ParseMode.HTML
+    send_mock.reset_mock()
+    conf["telegram"]["brief_style"] = "default"
+    telegram.send_msg({"type": RPCMessageType.STRATEGY_MSG, "msg": exec_report})
+    assert send_mock.call_count == 1
+    assert send_mock.call_args.kwargs["parse_mode"] == ParseMode.HTML
+    assert "STOP_MARKET" in send_mock.call_args.args[0]
+
+    # 2c. Telegram decision style extracts order_rate for ENTRY signals
+    send_mock.reset_mock()
+    conf["telegram"]["brief_style"] = "decision"
+    telegram.send_msg(
+        {
+            "type": RPCMessageType.ENTRY,
+            "pair": "BTC/USDT:USDT",
+            "direction": "Long",
+            "leverage": 2.0,
+            "order_rate": 87250.5,
+            "amount": 0.001,
+        }
+    )
+    assert send_mock.call_count == 1
+    assert send_mock.call_args.kwargs["parse_mode"] == ParseMode.HTML
+    assert "委托价格" in send_mock.call_args.args[0]
+    assert "87250.5" in send_mock.call_args.args[0]
 
     # 3. Invalid callback pct_token rejected without executing
     send_mock.reset_mock()

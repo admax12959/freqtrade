@@ -1017,9 +1017,14 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
 
     # Legacy Discord store inherits missing fields from config & mirrors protection_trigger_global
     assert data["disable_emoji"] is True
+    assert data["brief_style"] == "decision"
     assert "disable_emoji" not in data["discord"]
     assert "disable_emoji" not in data["telegram"]
-    assert data["discord"]["brief_style"] == "decision"
+    assert "brief_style" not in data["discord"]
+    assert "brief_style" not in data["telegram"]
+    assert "allow_custom_messages" not in data["discord"]
+    assert "allow_custom_messages" not in data["telegram"]
+    assert "allow_custom_messages" not in data["webhook"]
     assert data["discord"]["enable_interactions"] is False
     assert data["discord"]["authorized_user_ids"] == ["111222333444555666"]
     assert data["discord"]["events"]["protection_trigger"] is False
@@ -1027,10 +1032,9 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
     assert data["discord"]["events"]["entry"] is False
     assert len(data["discord"]["events"]) == 14
 
-    # Telegram echoes env fallback + config brief_style + all 14 settings
+    # Telegram echoes env fallback + all 14 settings
     assert data["telegram"]["has_token"] is True
     assert data["telegram"]["chat_id"] == "998877665"
-    assert data["telegram"]["brief_style"] == "pentagon"
     assert data["telegram"]["notification_settings"]["status"] == "silent"
     assert data["telegram"]["notification_settings"]["strategy_msg"] == "off"
     assert data["telegram"]["notification_settings"]["exception"] == "silent"
@@ -1048,7 +1052,7 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
     )
     assert bad_auth.status_code == 400
 
-    # Toggle the single global disable_emoji switch -> updates both Discord and Telegram in lockstep
+    # Toggle single global disable_emoji & brief_style controls -> lockstep across Discord/Telegram
     put_global_off = client.put(
         BASE_URI,
         json={"disable_emoji": False},
@@ -1056,10 +1060,33 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
     )
     assert put_global_off.status_code == 200
     assert put_global_off.json()["disable_emoji"] is False
+    assert put_global_off.json()["brief_style"] == "decision"
     assert ftbot.config["discord"]["disable_emoji"] is False
     assert ftbot.config["telegram"]["disable_emoji"] is False
 
-    # Save valid unified Discord & Telegram settings and verify full round-trip
+    put_style_default = client.put(
+        BASE_URI,
+        json={"brief_style": "default"},
+        headers=_auth_headers(),
+    )
+    assert put_style_default.status_code == 200
+    assert put_style_default.json()["brief_style"] == "default"
+    assert put_style_default.json()["disable_emoji"] is False
+    assert ftbot.config["discord"]["brief_style"] == "default"
+    assert ftbot.config["telegram"]["brief_style"] == "default"
+
+    # Legacy "pentagon" input normalizes cleanly to canonical "decision"
+    put_style_pentagon = client.put(
+        BASE_URI,
+        json={"brief_style": "pentagon"},
+        headers=_auth_headers(),
+    )
+    assert put_style_pentagon.status_code == 200
+    assert put_style_pentagon.json()["brief_style"] == "decision"
+    assert ftbot.config["discord"]["brief_style"] == "decision"
+    assert ftbot.config["telegram"]["brief_style"] == "decision"
+
+    # Save valid unified Discord & Telegram settings and verify strategy_msg single control point
     put_d = client.put(
         f"{BASE_URI}/discord",
         json={
@@ -1068,7 +1095,6 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
             "application_id": "123456789012345678",
             "authorized_user_ids": ["222333444555666777", "222333444555666777"],
             "enable_interactions": True,
-            "brief_style": "pentagon",
             "events": {
                 "entry": True,
                 "entry_fill": True,
@@ -1083,7 +1109,7 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
                 "exception": True,
                 "startup": True,
                 "status": True,
-                "strategy_msg": True,
+                "strategy_msg": False,
             },
         },
         headers=_auth_headers(),
@@ -1093,12 +1119,14 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
     assert d_out["application_id"] == "123456789012345678"
     assert d_out["authorized_user_ids"] == ["222333444555666777"]
     assert d_out["enable_interactions"] is True
-    assert d_out["brief_style"] == "pentagon"
+    assert put_d.json()["brief_style"] == "decision"
     assert put_d.json()["disable_emoji"] is False
     assert d_out["events"]["entry"] is True
     assert d_out["events"]["status"] is True
     assert d_out["events"]["protection_trigger_global"] is False
-    assert ftbot.config["discord"]["brief_style"] == "pentagon"
+    assert d_out["events"]["strategy_msg"] is False
+    assert ftbot.config["discord"]["allow_custom_messages"] is False
+    assert ftbot.config["discord"]["brief_style"] == "decision"
     assert ftbot.config["discord"]["authorized_user_ids"] == ["222333444555666777"]
 
     put_t = client.put(
@@ -1106,7 +1134,6 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
         json={
             "enabled": False,
             "chat_id": "998877665",
-            "brief_style": "decision",
             "notification_settings": {
                 "entry": "on",
                 "entry_fill": "on",
@@ -1128,10 +1155,11 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
     )
     assert put_t.status_code == 200
     t_out = put_t.json()["telegram"]
-    assert t_out["brief_style"] == "decision"
+    assert put_t.json()["brief_style"] == "decision"
     assert put_t.json()["disable_emoji"] is False
     assert t_out["notification_settings"]["strategy_msg"] == "silent"
     assert t_out["notification_settings"]["exception"] == "on"
+    assert ftbot.config["telegram"]["allow_custom_messages"] is True
     assert ftbot.config["telegram"]["brief_style"] == "decision"
     assert ftbot.config["telegram"]["notification_settings"]["strategy_msg"] == "silent"
 

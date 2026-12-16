@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -47,8 +47,67 @@ class GateOutcome(StrEnum):
     DEGRADED = "degraded"
 
 
+class LLMRole(StrEnum):
+    REVIEWER = "reviewer"
+    CRITIC = "critic"
+
+
+class AgentMode(StrEnum):
+    SINGLE = "single"
+    MULTI = "multi"
+
+
+class HeterogeneityStatus(StrEnum):
+    HETEROGENEOUS = "heterogeneous"
+    SAME_MODEL_DIFF_PROMPT = "same_model_diff_prompt"
+    SINGLE = "single"
+    BLOCKED = "blocked"
+
+
+class TriggerSource(StrEnum):
+    LLM_COUNCIL = "llm_council"
+    LLM_SINGLE = "llm_single"
+    STRATEGY_TA = "strategy_ta"
+    EXCHANGE_STOPLOSS = "exchange_stoploss"
+    HUMAN_FORCE = "human_force"
+    HUMAN_APPROVAL = "human_approval"
+
+
+class AttributionEventType(StrEnum):
+    ENTRY = "entry"
+    POS_ADJUST = "pos_adjust"
+    PARTIAL_EXIT = "partial_exit"
+    EXIT = "exit"
+    STOPLOSS = "stoploss"
+    FORCE_EXIT = "force_exit"
+
+
+class HumanDecision(StrEnum):
+    NONE = "none"
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+    VOIDED_BY_HALT = "voided_by_halt"
+
+
+class ExecutionStatus(StrEnum):
+    COMPLETED = "completed"
+    CANCELLED_EARLY = "cancelled_early"
+
+
+class ForwardStatus(StrEnum):
+    PENDING = "pending"
+    MATERIALIZED = "materialized"
+    UNAVAILABLE = "unavailable"
+
+
 ResponseFormatMode = Literal["json_schema", "json_object", "none"]
 RoleSlot = Literal["fast", "reasoning", "eval"]
+CertSourceEnv = Literal["live", "dry_run", "cold_start_override", "legacy_migrated"]
+CertificateStatus = Literal[
+    "passed", "failed", "missing", "legacy_migrated", "cold_start_override"
+]
 
 
 class LLMDecisionPayload(BaseModel):
@@ -60,6 +119,75 @@ class LLMDecisionPayload(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     risk_scale: float = Field(ge=0.0, le=1.0)
     reason: str = Field(default="", max_length=280)
+
+
+class CriticDecisionPayload(BaseModel):
+    """Strict validated falsification contract returned by Critic role models."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    veto: bool
+    confidence: float = Field(ge=0.0, le=1.0)
+    risk_multiplier: float = Field(ge=0.0, le=1.0)
+    reason_code: str = Field(default="", max_length=280)
+    thesis_falsifiers: list[str] = Field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class CouncilDecision:
+    """Immutable synthesized council decision for a single candidate run."""
+
+    run_id: str
+    agent_mode: AgentMode
+    binding_epoch: int
+    machine_verdict: LLMAction
+    final_confidence: float
+    final_risk_scale: float
+    reason_code: str
+    reviewer_trace_id: str | None = None
+    critic_trace_id: str | None = None
+    ref_price: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AccountPnLSnapshot:
+    """Immutable conservative MtM snapshot produced by main-thread Trade ORM."""
+
+    ts_utc: str
+    is_degraded: bool
+    degraded_reason: str
+    realized_cum_pnl: float
+    open_total_profit: float
+    total_mtm_pnl: float
+    closed_trades_since_epoch: list[dict[str, Any]]
+    has_open_trades: bool
+    computed_baseline_capital: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class TradeOutcomeRecord:
+    """Trade summary and order payload extracted by main-thread ORM for reconciliation."""
+
+    trade_id: int
+    quant_strategy: str
+    is_open: bool
+    is_short: bool
+    close_profit_abs: float | None = None
+    close_profit: float | None = None
+    mfe_pct: float | None = None
+    mae_pct: float | None = None
+    closed_at_utc: str | None = None
+    orders: list[dict[str, Any]] = field(default_factory=list)
+    custom_attribution: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReconciliationBatchDTO:
+    """Segmented reconciliation batch passed from main thread to OrderAttributionReconciler."""
+
+    open_trades: list[TradeOutcomeRecord] = field(default_factory=list)
+    closed_trades: list[TradeOutcomeRecord] = field(default_factory=list)
+    max_closed_ts_utc: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +300,11 @@ class ProviderOut(BaseModel):
     is_active: bool
     created_at: str
     updated_at: str
+    bound_roles: list[str] = Field(default_factory=list)
+    circuit_state: str = CircuitState.CLOSED.value
+    today_requests: int = 0
+    today_tokens: int = 0
+    daily_token_ratio: float = 0.0
 
 
 class ProviderListOut(BaseModel):
@@ -198,6 +331,8 @@ class PromptCreate(BaseModel):
 
     profile: str = Field(min_length=1, max_length=100)
     version: str | None = Field(default=None, max_length=64)
+    role: LLMRole = LLMRole.REVIEWER
+    source_template_id: str = Field(default="", max_length=120)
     system_template: str = Field(min_length=1, max_length=32768)
     user_template: str = Field(min_length=1, max_length=32768)
     required_vars: list[str] = Field(default_factory=list)
@@ -211,6 +346,9 @@ class PromptVersionOut(BaseModel):
     id: str
     profile: str
     version: str
+    role: LLMRole = LLMRole.REVIEWER
+    hash_version: int = 1
+    source_template_id: str = ""
     prompt_hash: str
     system_template: str
     user_template: str
@@ -221,6 +359,25 @@ class PromptVersionOut(BaseModel):
     output_schema_version: str
     is_active: bool
     created_at: str
+
+
+class PromptTemplateOut(BaseModel):
+    template_id: str
+    profile: str
+    version: str
+    role: LLMRole
+    system_template: str
+    user_template: str
+    required_vars: list[str]
+    temperature: float
+    max_tokens: int
+    allow_thinking: bool
+    output_schema_version: str
+    prompt_hash: str
+
+
+class PromptTemplateListOut(BaseModel):
+    templates: list[PromptTemplateOut]
 
 
 class PromptListOut(BaseModel):
@@ -237,6 +394,7 @@ class PromptDiffOut(BaseModel):
 class PromptPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
+    role: LLMRole = LLMRole.REVIEWER
     system_template: str = Field(min_length=1, max_length=32768)
     user_template: str = Field(min_length=1, max_length=32768)
     required_vars: list[str] | None = None
@@ -271,6 +429,133 @@ class PairFreshnessOut(BaseModel):
     error_class: str
 
 
+class GateCheckOut(BaseModel):
+    code: str
+    actual: Any
+    threshold: Any
+    verdict: Literal["PASS", "FAIL"]
+
+
+class PreflightInvariantOut(BaseModel):
+    key: Literal["reviewer", "critic", "distinct", "risk"]
+    status: Literal["ok", "warn", "error", "na"]
+    code: str
+    detail: str
+    link_path: str
+
+
+class RuntimeConfigUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    agent_mode: AgentMode
+
+
+class ColdStartStatusOut(BaseModel):
+    live_scored_samples: int = 0
+    path_a_dryrun_available: bool = False
+    path_a_dryrun_samples: int = 0
+    path_a_has_matching_cert: bool = False
+    path_b_eligible: bool = False
+    path_b_used: bool = False
+
+
+class EvalCertificateOut(BaseModel):
+    cert_id: int
+    activation_key: str
+    quant_strategy: str
+    timeframe: str
+    role: LLMRole
+    prompt_version_id: str
+    prompt_hash: str
+    resolved_model_id: str
+    provider_endpoint_scope: str
+    source_env: CertSourceEnv
+    eval_run_id: str | None = None
+    passed: bool
+    audit_reason: str = ""
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
+class StrategyBindingOut(BaseModel):
+    quant_strategy: str
+    role: LLMRole
+    prompt_version_id: str
+    provider_id: str
+    enabled: bool = True
+    updated_at: str
+    activation_key: str = ""
+    certificate_status: CertificateStatus = "missing"
+    latest_certificate: EvalCertificateOut | None = None
+    cold_start_status: ColdStartStatusOut | None = None
+
+
+class StrategyBindingListOut(BaseModel):
+    quant_strategy: str | None = None
+    agent_mode: AgentMode = AgentMode.SINGLE
+    binding_epoch: int = 1
+    heterogeneity_status: HeterogeneityStatus = HeterogeneityStatus.SINGLE
+    bindings: list[StrategyBindingOut] = Field(default_factory=list)
+
+
+class StrategyBindingUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    prompt_version_id: str = Field(min_length=1, max_length=64)
+    provider_id: str = Field(min_length=1, max_length=64)
+    enabled: bool = True
+    cold_start_action: Literal["import_dryrun", "override"] | None = None
+    audit_reason: str = Field(default="", max_length=500)
+
+
+class HaltStateOut(BaseModel):
+    is_halted: bool = False
+    halt_code: str = ""
+    actual_value: float | None = None
+    threshold_value: float | None = None
+    trigger_detail: dict[str, Any] = Field(default_factory=dict)
+    halted_at: str | None = None
+    active_epoch_id: int | None = None
+    current_baseline_capital: float | None = None
+    snapshot_is_degraded: bool = False
+
+
+class RiskEpochOut(BaseModel):
+    epoch_id: int
+    baseline_total_pnl_abs: float
+    peak_pnl_abs: float
+    baseline_capital: float
+    created_at: str
+    boundary_closed_trade_ids: list[int] = Field(default_factory=list)
+    audit_reason: str = ""
+
+
+class HaltResumeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    audit_reason: str = Field(min_length=1, max_length=500)
+    confirmed_capital: float = Field(gt=0.0)
+
+
+class OrderAttributionOut(BaseModel):
+    id: int
+    trade_id: int
+    order_id: str
+    event_type: AttributionEventType
+    trigger_source: TriggerSource
+    run_id: str | None = None
+    trace_id: str | None = None
+    quant_enter_tag: str = ""
+    exit_reason: str = ""
+    ts_utc: str
+
+
+class TradeAttributionOut(BaseModel):
+    trade_id: int
+    events: list[OrderAttributionOut] = Field(default_factory=list)
+    runs: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class LLMStatusOut(BaseModel):
     enabled: bool
     runtime_attached: bool
@@ -284,6 +569,13 @@ class LLMStatusOut(BaseModel):
     error_rate_1h: float
     error_counts_1h: dict[str, int]
     pair_freshness: list[PairFreshnessOut]
+    active_strategy: str | None = None
+    epoch_initialized: bool = False
+    agent_mode: AgentMode = AgentMode.SINGLE
+    binding_epoch: int = 1
+    heterogeneity_status: HeterogeneityStatus = HeterogeneityStatus.SINGLE
+    preflight_invariants: list[PreflightInvariantOut] = Field(default_factory=list)
+    halt_state: HaltStateOut = Field(default_factory=HaltStateOut)
 
 
 class AuditLogItemOut(BaseModel):
@@ -306,6 +598,14 @@ class AuditLogItemOut(BaseModel):
     was_entry_candidate: bool
     gate_outcome: str
     linked_trade_id: int | None
+    run_id: str | None = None
+    role: str = LLMRole.REVIEWER.value
+    execution_status: str = ExecutionStatus.COMPLETED.value
+    veto: bool | None = None
+    risk_multiplier: float | None = None
+    is_truncated: bool = False
+    quant_strategy: str | None = None
+    human_decision: str | None = None
 
 
 class AuditLogListOut(BaseModel):
@@ -345,6 +645,14 @@ class AuditLogDetailOut(BaseModel):
     candidate_side: str
     ref_price: float | None
     linked_trade_id: int | None
+    run_id: str | None = None
+    role: str = LLMRole.REVIEWER.value
+    execution_status: str = ExecutionStatus.COMPLETED.value
+    veto: bool | None = None
+    risk_multiplier: float | None = None
+    is_truncated: bool = False
+    quant_strategy: str | None = None
+    human_decision: str | None = None
 
 
 class LiveAttributionSummary(BaseModel):
@@ -378,9 +686,41 @@ class LiveAttributionGroup(BaseModel):
     dodged_loss_rate_4: float | None
 
 
+class MachineLedgerRow(BaseModel):
+    group_key: str
+    quant_strategy: str
+    role: str
+    prompt_version_id: str
+    provider_model_snapshot: str
+    n_signals: int
+    action_rate: float
+    veto_rate: float | None = None
+    avg_fwd_ret_4_bps: float | None = None
+    filter_alpha_bps: float | None = None
+    missing_fwd_n: int = 0
+    coverage_pct: float = 0.0
+
+
+class LiveLedgerRow(BaseModel):
+    group_key: str
+    quant_strategy: str
+    prompt_version_id: str
+    n_trades: int
+    win_rate: float
+    profit_factor: float | None = None
+    realized_pnl_abs: float
+    avg_mfe_pct: float
+    avg_mae_pct: float
+    human_approved_n: int = 0
+    human_rejected_n: int = 0
+    human_expired_n: int = 0
+
+
 class LiveAttributionOut(BaseModel):
     summary: LiveAttributionSummary
     by_group: list[LiveAttributionGroup]
+    machine_ledger: list[MachineLedgerRow] = Field(default_factory=list)
+    live_ledger: list[LiveLedgerRow] = Field(default_factory=list)
 
 
 class EvalRunCreate(BaseModel):
@@ -391,6 +731,10 @@ class EvalRunCreate(BaseModel):
     arm_a_prompt_id: str = Field(min_length=1, max_length=64)
     arm_b_provider_id: str | None = Field(default=None, max_length=64)
     arm_b_prompt_id: str | None = Field(default=None, max_length=64)
+    quant_strategy: str | None = Field(default=None, max_length=120)
+    timeframe: str | None = Field(default=None, max_length=32)
+    role: LLMRole | None = None
+    snapshot_source: Literal["live", "dry_run"] = "live"
     pair: str | None = Field(default=None, max_length=64)
     since: str | None = None
     until: str | None = None
@@ -416,6 +760,12 @@ class EvalRunOut(BaseModel):
     error_msg: str
     started_at: str
     finished_at: str | None
+    quant_strategy: str = ""
+    timeframe: str = ""
+    role: str = LLMRole.REVIEWER.value
+    snapshot_source: str = "live"
+    activation_key: str = ""
+    gate_details: list[GateCheckOut] = Field(default_factory=list)
 
 
 class EvalRunListOut(BaseModel):
@@ -441,6 +791,11 @@ class EvalSampleOut(BaseModel):
     hit_4: bool | None
     hit_12: bool | None
     sim_pnl_bps: float | None
+    role: str = LLMRole.REVIEWER.value
+    candidate_side: str = ""
+    veto: bool | None = None
+    risk_multiplier: float | None = None
+    net_ret_4_bps: float | None = None
 
 
 class EvalSampleListOut(BaseModel):

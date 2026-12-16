@@ -106,6 +106,7 @@ freqai_rl = [
 ]
 develop = [
   "httpx2",
+  "hypothesis",
   "mypy",
   "pre-commit",
   "pytest-asyncio",

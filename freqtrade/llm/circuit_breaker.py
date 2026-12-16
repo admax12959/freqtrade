@@ -7,6 +7,7 @@ import threading
 import time
 from collections import deque
 from datetime import UTC, datetime
+from typing import Any
 
 from freqtrade.llm.types import CircuitState
 
@@ -45,6 +46,17 @@ class CircuitBreaker:
         ):
             return CircuitState.HALF_OPEN
         return self._state
+
+    def can_allow(self) -> bool:
+        """Side-effect-free precheck: True if CLOSED or HALF_OPEN with no probe in flight."""
+        now = time.monotonic()
+        with self._lock:
+            cur = self._current_state_locked(now)
+            if cur == CircuitState.CLOSED:
+                return True
+            if cur == CircuitState.OPEN:
+                return False
+            return not self._half_open_probe_in_flight
 
     def allow_request(self) -> tuple[bool, CircuitState]:
         """Return (allowed, state). In HALF_OPEN only a single probe is allowed."""
@@ -106,23 +118,54 @@ class UsageBudgetGuard:
         self._req_times: deque[float] = deque()
         self._day_key = self._utc_day()
         self._daily_tokens = 0
+        self._daily_requests = 0
 
     @staticmethod
     def _utc_day() -> str:
         return datetime.now(UTC).strftime("%Y-%m-%d")
+
+    def _roll_day_locked(self, day: str) -> None:
+        if day != self._day_key:
+            self._day_key = day
+            self._daily_tokens = 0
+            self._daily_requests = 0
 
     def configure(self, *, rpm_limit: int, daily_token_limit: int) -> None:
         with self._lock:
             self._rpm_limit = max(1, rpm_limit)
             self._daily_token_limit = max(1000, daily_token_limit)
 
+    def hydrate_today(self, requests_used: int, tokens_used: int, utc_day: str) -> None:
+        """Hydrate UTC-day telemetry counters from persistent logs without polluting 60s RPM."""
+        today = self._utc_day()
+        with self._lock:
+            if utc_day == today:
+                self._day_key = utc_day
+                self._daily_requests = max(0, int(requests_used))
+                self._daily_tokens = max(0, int(tokens_used))
+            else:
+                self._day_key = today
+                self._daily_requests = 0
+                self._daily_tokens = 0
+
+    def can_consume_request(self) -> bool:
+        """Side-effect-free precheck against 60s RPM window and UTC-day token budget."""
+        now = time.monotonic()
+        day = self._utc_day()
+        with self._lock:
+            self._roll_day_locked(day)
+            cutoff = now - 60.0
+            while self._req_times and self._req_times[0] < cutoff:
+                self._req_times.popleft()
+            if len(self._req_times) >= self._rpm_limit:
+                return False
+            return self._daily_tokens < self._daily_token_limit
+
     def check_and_consume_request(self) -> tuple[bool, str]:
         now = time.monotonic()
         day = self._utc_day()
         with self._lock:
-            if day != self._day_key:
-                self._day_key = day
-                self._daily_tokens = 0
+            self._roll_day_locked(day)
             cutoff = now - 60.0
             while self._req_times and self._req_times[0] < cutoff:
                 self._req_times.popleft()
@@ -134,6 +177,7 @@ class UsageBudgetGuard:
                     f"已达到每日 Token 预算上限（{self._daily_token_limit}），本次推理已限流。",
                 )
             self._req_times.append(now)
+            self._daily_requests += 1
             return True, ""
 
     def record_tokens(self, total_tokens: int) -> None:
@@ -141,7 +185,29 @@ class UsageBudgetGuard:
             return
         day = self._utc_day()
         with self._lock:
-            if day != self._day_key:
-                self._day_key = day
-                self._daily_tokens = 0
+            self._roll_day_locked(day)
             self._daily_tokens += total_tokens
+
+    def get_usage_snapshot(self) -> dict[str, Any]:
+        """Return current UTC-day request/token usage and 60s RPM window telemetry."""
+        now = time.monotonic()
+        day = self._utc_day()
+        with self._lock:
+            self._roll_day_locked(day)
+            cutoff = now - 60.0
+            while self._req_times and self._req_times[0] < cutoff:
+                self._req_times.popleft()
+            ratio = (
+                round(self._daily_tokens / self._daily_token_limit, 4)
+                if self._daily_token_limit > 0
+                else 0.0
+            )
+            return {
+                "utc_day": self._day_key,
+                "today_requests": self._daily_requests,
+                "today_tokens": self._daily_tokens,
+                "daily_token_limit": self._daily_token_limit,
+                "daily_token_ratio": ratio,
+                "rpm_window_requests": len(self._req_times),
+                "rpm_limit": self._rpm_limit,
+            }

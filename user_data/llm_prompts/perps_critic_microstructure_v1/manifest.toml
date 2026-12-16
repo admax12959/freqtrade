@@ -1,0 +1,20 @@
+profile = "perps_critic_microstructure_v1"
+role = "critic"
+prompt_version = "1.0.0"
+system_file = "system.md"
+user_file = "user.md"
+required_vars = [
+  "pair",
+  "timeframe",
+  "close",
+  "mark_price",
+  "funding_rate",
+  "open_interest_change_pct",
+  "price_change_pct_1",
+  "price_change_pct_4",
+  "candidate_side",
+]
+temperature = 0.0
+max_tokens = 512
+allow_thinking = false
+output_schema_version = "critic_v1"

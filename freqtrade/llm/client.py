@@ -19,7 +19,13 @@ from freqtrade.llm.ssrf import (
     SSRFPolicy,
     validate_url_static,
 )
-from freqtrade.llm.types import ErrorClass, LLMDecisionPayload, ResponseFormatMode
+from freqtrade.llm.types import (
+    CriticDecisionPayload,
+    ErrorClass,
+    LLMDecisionPayload,
+    LLMRole,
+    ResponseFormatMode,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -46,7 +52,7 @@ class ProviderRuntimeConfig:
 
 @dataclass(frozen=True, slots=True)
 class CompletionOutcome:
-    payload: LLMDecisionPayload | None
+    payload: LLMDecisionPayload | CriticDecisionPayload | None
     thinking_text: str
     raw_output: str
     error_class: ErrorClass
@@ -56,6 +62,7 @@ class CompletionOutcome:
     parse_ms: float
     prompt_tokens: int
     completion_tokens: int
+    is_truncated: bool = False
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -73,7 +80,9 @@ def _build_request_body(
     temperature: float,
     max_tokens: int,
     allow_thinking: bool,
+    role: str | LLMRole = "reviewer",
 ) -> dict[str, Any]:
+    norm_role = role.value if isinstance(role, LLMRole) else str(role or "reviewer").strip().lower()
     body: dict[str, Any] = {
         "model": provider.model,
         "messages": [
@@ -85,12 +94,18 @@ def _build_request_body(
         "stream": False,
     }
     if provider.response_format_mode == "json_schema":
+        if norm_role == LLMRole.CRITIC.value:
+            schema_name = "freqtrade_perps_critic"
+            schema_obj = CriticDecisionPayload.model_json_schema()
+        else:
+            schema_name = "freqtrade_perps_decision"
+            schema_obj = LLMDecisionPayload.model_json_schema()
         body["response_format"] = {
             "type": "json_schema",
             "json_schema": {
-                "name": "freqtrade_perps_decision",
+                "name": schema_name,
                 "strict": True,
-                "schema": LLMDecisionPayload.model_json_schema(),
+                "schema": schema_obj,
             },
         }
     elif provider.response_format_mode == "json_object":
@@ -196,6 +211,7 @@ class OpenAICompatClient:
         max_tokens: int = 512,
         allow_thinking: bool = False,
         min_confidence: float = 0.0,
+        role: str | LLMRole = "reviewer",
     ) -> CompletionOutcome:
         """Send a single structured completion request and classify all errors cleanly."""
         target_url = _chat_completions_url(provider.base_url)
@@ -226,6 +242,7 @@ class OpenAICompatClient:
             temperature=temperature,
             max_tokens=max_tokens,
             allow_thinking=allow_thinking,
+            role=role,
         )
         timeout = httpx.Timeout(
             connect=provider.timeout_connect_s,
@@ -359,6 +376,7 @@ class OpenAICompatClient:
             status_code=status_code,
             http_ms=http_ms,
             min_confidence=min_confidence,
+            role=role,
         )
 
     async def _post_streaming(
@@ -390,6 +408,7 @@ class OpenAICompatClient:
         status_code: int,
         http_ms: float,
         min_confidence: float,
+        role: str | LLMRole = "reviewer",
     ) -> CompletionOutcome:
         p0 = time.perf_counter()
         if "text/html" in content_type.lower():
@@ -444,6 +463,7 @@ class OpenAICompatClient:
             finish_reason=finish_reason,
             reasoning_content=reasoning,
             min_confidence=min_confidence,
+            role=role,
         )
         parse_ms = (time.perf_counter() - p0) * 1000.0
         return CompletionOutcome(
@@ -457,6 +477,7 @@ class OpenAICompatClient:
             parse_ms=parse_ms,
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
+            is_truncated=parsed.is_truncated,
         )
 
     async def probe_provider(self, provider: ProviderRuntimeConfig) -> dict[str, Any]:

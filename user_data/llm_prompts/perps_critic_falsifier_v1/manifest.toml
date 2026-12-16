@@ -1,0 +1,20 @@
+profile = "perps_critic_falsifier_v1"
+role = "critic"
+prompt_version = "1.0.0"
+system_file = "system.md"
+user_file = "user.md"
+required_vars = [
+  "pair",
+  "timeframe",
+  "close",
+  "rsi",
+  "adx",
+  "atr_pct",
+  "funding_rate",
+  "open_interest_change_pct",
+  "candidate_side",
+]
+temperature = 0.0
+max_tokens = 512
+allow_thinking = false
+output_schema_version = "critic_v1"

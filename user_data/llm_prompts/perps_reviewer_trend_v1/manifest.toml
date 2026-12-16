@@ -1,0 +1,21 @@
+profile = "perps_reviewer_trend_v1"
+role = "reviewer"
+prompt_version = "1.0.0"
+system_file = "system.md"
+user_file = "user.md"
+required_vars = [
+  "pair",
+  "timeframe",
+  "close",
+  "ema_fast",
+  "ema_slow",
+  "rsi",
+  "adx",
+  "atr_pct",
+  "funding_rate",
+  "candidate_side",
+]
+temperature = 0.0
+max_tokens = 512
+allow_thinking = false
+output_schema_version = "v1"

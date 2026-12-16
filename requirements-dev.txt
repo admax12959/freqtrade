@@ -16,6 +16,7 @@ pytest-mock==3.17.0
 pytest-random-order==1.2.0
 pytest-timeout==2.4.0
 pytest-xdist==3.8.0
+hypothesis==6.177.0
 # For datetime mocking
 time-machine==3.6.0
 httpx2==2.18.0

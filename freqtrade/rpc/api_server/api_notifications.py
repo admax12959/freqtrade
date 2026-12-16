@@ -1,0 +1,739 @@
+"""FastAPI REST endpoints for Notification Configuration & Testing (/api/v1/notifications/*).
+
+Works in BOTH trading mode (with live hot-reload) and webserver mode (persists encrypted store).
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
+
+import httpx
+from fastapi import APIRouter, Body, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from freqtrade.constants import Config
+from freqtrade.llm.ssrf import PinnedAsyncHTTPTransport, SSRFBlockedError
+from freqtrade.rpc.api_server.deps import get_config, get_rpc_optional
+from freqtrade.rpc.discord import DISCORD_API_V10_BASE, DISCORD_USER_AGENT
+from freqtrade.rpc.notifications_store import (
+    build_webhook_ssrf_policy,
+    get_effective_runtime,
+    runtime_to_public,
+    save_discord_config,
+    save_telegram_config,
+    save_webhook_config,
+    validate_discord_snowflake,
+    validate_discord_webhook_url,
+    validate_generic_webhook_url,
+    validate_telegram_token,
+)
+from freqtrade.rpc.rpc_manager import NOTIFICATION_MODULE_NAMES, RPCManager
+
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/notifications", tags=["Notifications"])
+
+TelegramSettingValue = Literal["on", "silent", "off"]
+
+
+# --- Pydantic Schemas ---
+
+
+class DiscordEventsModel(BaseModel):
+    entry_fill: bool = True
+    exit_fill: bool = True
+    protection_trigger: bool = True
+    liquidation_warning: bool = True
+    warning: bool = True
+    exception: bool = True
+    startup: bool = True
+    strategy_msg: bool = True
+
+
+class DiscordNotificationOut(BaseModel):
+    enabled: bool
+    mode: Literal["bot_app", "webhook"]
+    application_id: str
+    has_bot_token: bool
+    bot_token_masked: str
+    guild_id: str
+    channel_id: str
+    alert_channel_id: str
+    owner_id: str
+    has_webhook_url: bool
+    webhook_url_masked: str
+    has_alert_webhook_url: bool
+    alert_webhook_url_masked: str
+    timeout: int
+    allow_custom_messages: bool
+    events: DiscordEventsModel
+
+
+class DiscordNotificationUpdate(BaseModel):
+    enabled: bool
+    mode: Literal["bot_app", "webhook"] = "webhook"
+    application_id: str = ""
+    bot_token: str | None = None
+    clear_bot_token: bool = False
+    guild_id: str = ""
+    channel_id: str = ""
+    alert_channel_id: str = ""
+    owner_id: str = ""
+    webhook_url: str | None = None
+    clear_webhook_url: bool = False
+    alert_webhook_url: str | None = None
+    clear_alert_webhook_url: bool = False
+    timeout: int = Field(default=10, ge=1, le=60)
+    allow_custom_messages: bool = True
+    events: DiscordEventsModel = Field(default_factory=DiscordEventsModel)
+
+
+class TelegramNotificationSettingsModel(BaseModel):
+    status: TelegramSettingValue = "on"
+    warning: TelegramSettingValue = "on"
+    startup: TelegramSettingValue = "on"
+    entry: TelegramSettingValue = "on"
+    entry_fill: TelegramSettingValue = "on"
+    entry_cancel: TelegramSettingValue = "on"
+    exit: TelegramSettingValue = "on"
+    exit_fill: TelegramSettingValue = "on"
+    exit_cancel: TelegramSettingValue = "on"
+    protection_trigger: TelegramSettingValue = "on"
+    protection_trigger_global: TelegramSettingValue = "on"
+    liquidation_warning: TelegramSettingValue = "on"
+
+
+class TelegramNotificationOut(BaseModel):
+    enabled: bool
+    has_token: bool
+    token_masked: str
+    chat_id: str
+    topic_id: str
+    authorized_users: list[str]
+    allow_custom_messages: bool
+    balance_dust_level: float
+    reload: bool
+    notification_settings: TelegramNotificationSettingsModel
+
+
+class TelegramNotificationUpdate(BaseModel):
+    enabled: bool
+    token: str | None = None
+    clear_token: bool = False
+    chat_id: str = ""
+    topic_id: str = ""
+    authorized_users: list[str] = Field(default_factory=list)
+    allow_custom_messages: bool = True
+    balance_dust_level: float = Field(default=0.01, ge=0.0)
+    reload: bool = True
+    notification_settings: TelegramNotificationSettingsModel = Field(
+        default_factory=TelegramNotificationSettingsModel
+    )
+
+
+class WebhookEventsModel(BaseModel):
+    entry_fill: bool = True
+    exit_fill: bool = True
+    warning: bool = True
+    exception: bool = True
+    startup: bool = False
+
+
+class WebhookNotificationOut(BaseModel):
+    enabled: bool
+    has_url: bool
+    url_masked: str
+    format: Literal["json", "form", "raw"]
+    retries: int
+    retry_delay: float
+    timeout: int
+    allow_custom_messages: bool
+    events: WebhookEventsModel
+
+
+class WebhookNotificationUpdate(BaseModel):
+    enabled: bool
+    url: str | None = None
+    clear_url: bool = False
+    format: Literal["json", "form", "raw"] = "json"
+    retries: int = Field(default=1, ge=0, le=10)
+    retry_delay: float = Field(default=0.1, ge=0.0, le=60.0)
+    timeout: int = Field(default=10, ge=1, le=60)
+    allow_custom_messages: bool = False
+    events: WebhookEventsModel = Field(default_factory=WebhookEventsModel)
+
+
+class NotificationsConfigOut(BaseModel):
+    can_hot_reload: bool
+    active_channels: list[str]
+    discord: DiscordNotificationOut
+    telegram: TelegramNotificationOut
+    webhook: WebhookNotificationOut
+
+
+class NotificationsUpdateOut(NotificationsConfigOut):
+    reloaded: bool
+
+
+class NotificationTestRequest(BaseModel):
+    target: Literal["primary", "alert"] = "primary"
+    message: str | None = None
+
+
+class NotificationTestOut(BaseModel):
+    ok: bool
+    channel: str
+    mode: str
+    target: str
+    http_status: int | None = None
+    latency_ms: float
+    detail: str
+
+
+# --- Helpers ---
+
+
+def _get_live_rpc_manager() -> RPCManager | Any | None:
+    rpc = get_rpc_optional()
+    if rpc is None:
+        return None
+    ft = getattr(rpc, "_freqtrade", None)
+    if ft is None:
+        return None
+    mgr = getattr(ft, "rpc", None)
+    if mgr is None:
+        return None
+    if isinstance(mgr, RPCManager):
+        return mgr
+    if callable(getattr(mgr, "reload_notifications", None)) and isinstance(
+        getattr(mgr, "registered_modules", None), list
+    ):
+        return mgr
+    return None
+
+
+def _active_channels_for_response(
+    mgr: Any | None,
+    effective: dict[str, dict[str, Any]],
+) -> list[str]:
+    if mgr is not None:
+        if callable(getattr(mgr, "get_active_notification_channels", None)):
+            channels = mgr.get_active_notification_channels()
+            if isinstance(channels, list):
+                return [str(ch) for ch in channels if ch in NOTIFICATION_MODULE_NAMES]
+        mods = getattr(mgr, "registered_modules", None)
+        if isinstance(mods, list):
+            return [
+                mod.name
+                for mod in mods
+                if getattr(mod, "name", None) in NOTIFICATION_MODULE_NAMES
+            ]
+    return [ch for ch in ("discord", "telegram", "webhook") if effective[ch]["enabled"]]
+
+
+def _build_config_response(
+    effective: dict[str, dict[str, Any]],
+    *,
+    mgr: Any | None,
+    active_channels: list[str] | None = None,
+) -> NotificationsConfigOut:
+    public = runtime_to_public(effective)
+    return NotificationsConfigOut(
+        can_hot_reload=mgr is not None,
+        active_channels=(
+            active_channels
+            if active_channels is not None
+            else _active_channels_for_response(mgr, effective)
+        ),
+        discord=DiscordNotificationOut(**public["discord"]),
+        telegram=TelegramNotificationOut(**public["telegram"]),
+        webhook=WebhookNotificationOut(**public["webhook"]),
+    )
+
+
+def _apply_and_build_update(
+    config: Config,
+    effective: dict[str, dict[str, Any]],
+) -> NotificationsUpdateOut:
+    mgr = _get_live_rpc_manager()
+    reloaded = False
+    active_channels: list[str] | None = None
+    if mgr is not None:
+        reloaded_channels = mgr.reload_notifications(config)
+        reloaded = True
+        if isinstance(reloaded_channels, list):
+            active_channels = [str(ch) for ch in reloaded_channels]
+
+    base = _build_config_response(effective, mgr=mgr, active_channels=active_channels)
+    return NotificationsUpdateOut(
+        reloaded=reloaded,
+        **base.model_dump(),
+    )
+
+
+def _sanitize_detail(detail: str, secrets: Iterable[str]) -> str:
+    needles: list[str] = []
+    for secret in secrets:
+        s = (secret or "").strip()
+        if not s or len(s) < 4:
+            continue
+        needles.append(s)
+        if "://" in s:
+            parsed = urlparse(s)
+            if parsed.path and parsed.path != "/" and len(parsed.path) >= 4:
+                needles.append(parsed.path)
+            if parsed.query and len(parsed.query) >= 4:
+                needles.append(parsed.query)
+    sanitized = detail
+    for needle in sorted(set(needles), key=len, reverse=True):
+        sanitized = sanitized.replace(needle, "[REDACTED]")
+    return sanitized[:500]
+
+
+def _build_discord_test_embed(target: str, message: str | None, bot_name: str) -> dict[str, Any]:
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    is_alert = target == "alert"
+    title = "Freqtrade Alert Channel Test" if is_alert else "Freqtrade Notification Test"
+    text = (message or "").strip() or (
+        "Alert channel connectivity test succeeded."
+        if is_alert
+        else "Primary channel connectivity test succeeded."
+    )
+    fields = [
+        {"name": "Target", "value": target, "inline": True},
+        {"name": "Time", "value": now_iso, "inline": True},
+    ]
+    if bot_name:
+        fields.insert(0, {"name": "Bot", "value": bot_name, "inline": True})
+    return {
+        "embeds": [
+            {
+                "title": title,
+                "description": text[:2048],
+                "color": 0xF59E0B if is_alert else 0x22C55E,
+                "fields": fields,
+            }
+        ]
+    }
+
+
+# --- Routes ---
+
+
+@router.get("", response_model=NotificationsConfigOut)
+def get_notifications(config: Config = Depends(get_config)) -> NotificationsConfigOut:
+    effective = get_effective_runtime(config)
+    mgr = _get_live_rpc_manager()
+    return _build_config_response(effective, mgr=mgr)
+
+
+@router.put("/discord", response_model=NotificationsUpdateOut)
+def update_discord_notifications(
+    payload: DiscordNotificationUpdate,
+    config: Config = Depends(get_config),
+) -> NotificationsUpdateOut:
+    try:
+        effective = save_discord_config(config, payload.model_dump())
+    except (SSRFBlockedError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _apply_and_build_update(config, effective)
+
+
+@router.put("/telegram", response_model=NotificationsUpdateOut)
+def update_telegram_notifications(
+    payload: TelegramNotificationUpdate,
+    config: Config = Depends(get_config),
+) -> NotificationsUpdateOut:
+    try:
+        effective = save_telegram_config(config, payload.model_dump())
+    except (SSRFBlockedError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _apply_and_build_update(config, effective)
+
+
+@router.put("/webhook", response_model=NotificationsUpdateOut)
+def update_webhook_notifications(
+    payload: WebhookNotificationUpdate,
+    config: Config = Depends(get_config),
+) -> NotificationsUpdateOut:
+    try:
+        effective = save_webhook_config(config, payload.model_dump())
+    except (SSRFBlockedError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _apply_and_build_update(config, effective)
+
+
+@router.post("/{channel}/test", response_model=NotificationTestOut)
+async def test_notification_channel(
+    channel: Literal["discord", "telegram", "webhook"],
+    payload: Annotated[NotificationTestRequest | None, Body()] = None,
+    config: Config = Depends(get_config),
+) -> NotificationTestOut:
+    req = payload or NotificationTestRequest()
+    target = req.target
+    custom_message = req.message
+    effective = get_effective_runtime(config)
+    bot_name = str(config.get("bot_name") or "")
+
+    if channel == "discord":
+        return await _test_discord(effective["discord"], target, custom_message, bot_name)
+    if channel == "telegram":
+        return await _test_telegram(effective["telegram"], target, custom_message, bot_name)
+    return await _test_webhook(effective["webhook"], config, target, custom_message, bot_name)
+
+
+async def _test_discord(
+    d: dict[str, Any],
+    target: str,
+    custom_message: str | None,
+    bot_name: str,
+) -> NotificationTestOut:
+    mode = d["mode"]
+    timeout = float(d.get("timeout", 10))
+    secrets = (d.get("bot_token", ""), d.get("webhook_url", ""), d.get("alert_webhook_url", ""))
+    embed_payload = _build_discord_test_embed(target, custom_message, bot_name)
+
+    if mode == "bot_app":
+        bot_token = d.get("bot_token", "")
+        channel_id = d.get("alert_channel_id", "") if target == "alert" else d.get("channel_id", "")
+        if not bot_token:
+            return NotificationTestOut(
+                ok=False,
+                channel="discord",
+                mode=mode,
+                target=target,
+                http_status=None,
+                latency_ms=0.0,
+                detail="Discord Bot Token is not configured.",
+            )
+        if not channel_id:
+            return NotificationTestOut(
+                ok=False,
+                channel="discord",
+                mode=mode,
+                target=target,
+                http_status=None,
+                latency_ms=0.0,
+                detail=f"Discord {target} channel_id is not configured.",
+            )
+        try:
+            channel_id = validate_discord_snowflake(channel_id, "channel_id")
+        except ValueError as exc:
+            return NotificationTestOut(
+                ok=False,
+                channel="discord",
+                mode=mode,
+                target=target,
+                http_status=None,
+                latency_ms=0.0,
+                detail=str(exc),
+            )
+
+        url = f"{DISCORD_API_V10_BASE}/channels/{channel_id}/messages"
+        headers = {
+            "Authorization": f"Bot {bot_token}",
+            "User-Agent": DISCORD_USER_AGENT,
+            "Content-Type": "application/json",
+        }
+        t0 = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                resp = await client.post(url, json=embed_payload, headers=headers)
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            ok = 200 <= resp.status_code < 300
+            if ok:
+                detail = f"Discord Bot App message delivered to channel {channel_id}."
+            else:
+                err_msg = ""
+                try:
+                    err_msg = str(resp.json().get("message") or "")
+                except Exception:
+                    err_msg = ""
+                detail = _sanitize_detail(
+                    f"Discord API returned HTTP {resp.status_code}"
+                    + (f": {err_msg}" if err_msg else "."),
+                    secrets,
+                )
+            return NotificationTestOut(
+                ok=ok,
+                channel="discord",
+                mode=mode,
+                target=target,
+                http_status=resp.status_code,
+                latency_ms=latency_ms,
+                detail=detail,
+            )
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return NotificationTestOut(
+                ok=False,
+                channel="discord",
+                mode=mode,
+                target=target,
+                http_status=None,
+                latency_ms=latency_ms,
+                detail=_sanitize_detail(f"Discord request failed: {type(exc).__name__}", secrets),
+            )
+
+    # Discord webhook mode
+    webhook_url = d.get("alert_webhook_url", "") if target == "alert" else d.get("webhook_url", "")
+    if not webhook_url:
+        return NotificationTestOut(
+            ok=False,
+            channel="discord",
+            mode=mode,
+            target=target,
+            http_status=None,
+            latency_ms=0.0,
+            detail=f"Discord {target} webhook URL is not configured.",
+        )
+    try:
+        webhook_url = validate_discord_webhook_url(webhook_url, "webhook_url")
+    except SSRFBlockedError as exc:
+        return NotificationTestOut(
+            ok=False,
+            channel="discord",
+            mode=mode,
+            target=target,
+            http_status=None,
+            latency_ms=0.0,
+            detail=_sanitize_detail(str(exc), secrets),
+        )
+
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            resp = await client.post(webhook_url, json=embed_payload)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        ok = 200 <= resp.status_code < 300
+        detail = (
+            f"Discord {target} webhook delivered."
+            if ok
+            else f"Discord webhook returned HTTP {resp.status_code}."
+        )
+        return NotificationTestOut(
+            ok=ok,
+            channel="discord",
+            mode=mode,
+            target=target,
+            http_status=resp.status_code,
+            latency_ms=latency_ms,
+            detail=_sanitize_detail(detail, secrets),
+        )
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return NotificationTestOut(
+            ok=False,
+            channel="discord",
+            mode=mode,
+            target=target,
+            http_status=None,
+            latency_ms=latency_ms,
+            detail=_sanitize_detail(
+                f"Discord webhook request failed: {type(exc).__name__}", secrets
+            ),
+        )
+
+
+async def _test_telegram(
+    t: dict[str, Any],
+    target: str,
+    custom_message: str | None,
+    bot_name: str,
+) -> NotificationTestOut:
+    token = t.get("token", "")
+    chat_id = t.get("chat_id", "")
+    topic_id = t.get("topic_id", "")
+    secrets = (token,)
+
+    if not token or not chat_id:
+        return NotificationTestOut(
+            ok=False,
+            channel="telegram",
+            mode="bot_api",
+            target=target,
+            http_status=None,
+            latency_ms=0.0,
+            detail="Telegram Bot Token or Chat ID is not configured.",
+        )
+
+    try:
+        token = validate_telegram_token(token)
+    except ValueError as exc:
+        return NotificationTestOut(
+            ok=False,
+            channel="telegram",
+            mode="bot_api",
+            target=target,
+            http_status=None,
+            latency_ms=0.0,
+            detail=_sanitize_detail(str(exc), secrets),
+        )
+
+    prefix = f"[{bot_name}] " if bot_name else ""
+    text = (custom_message or "").strip() or (
+        f"{prefix}Freqtrade Telegram notification test succeeded."
+    )
+    body: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text,
+    }
+    if topic_id:
+        try:
+            body["message_thread_id"] = int(topic_id)
+        except ValueError:
+            body["message_thread_id"] = topic_id
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            resp = await client.post(url, json=body)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        api_ok = False
+        api_desc = ""
+        try:
+            data = resp.json()
+            if isinstance(data, dict):
+                api_ok = bool(data.get("ok"))
+                api_desc = str(data.get("description") or "")
+        except Exception:
+            api_ok = 200 <= resp.status_code < 300
+        ok = (200 <= resp.status_code < 300) and api_ok
+        detail = (
+            "Telegram test message delivered."
+            if ok
+            else _sanitize_detail(
+                f"Telegram API error (HTTP {resp.status_code})"
+                + (f": {api_desc}" if api_desc else "."),
+                secrets,
+            )
+        )
+        return NotificationTestOut(
+            ok=ok,
+            channel="telegram",
+            mode="bot_api",
+            target=target,
+            http_status=resp.status_code,
+            latency_ms=latency_ms,
+            detail=detail,
+        )
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return NotificationTestOut(
+            ok=False,
+            channel="telegram",
+            mode="bot_api",
+            target=target,
+            http_status=None,
+            latency_ms=latency_ms,
+            detail=_sanitize_detail(f"Telegram request failed: {type(exc).__name__}", secrets),
+        )
+
+
+async def _test_webhook(
+    w: dict[str, Any],
+    config: Config,
+    target: str,
+    custom_message: str | None,
+    bot_name: str,
+) -> NotificationTestOut:
+    fmt = w.get("format", "json")
+    url = w.get("url", "")
+    timeout = float(w.get("timeout", 10))
+    secrets = (url,)
+
+    if not url:
+        return NotificationTestOut(
+            ok=False,
+            channel="webhook",
+            mode=fmt,
+            target=target,
+            http_status=None,
+            latency_ms=0.0,
+            detail="Webhook URL is not configured.",
+        )
+
+    try:
+        validated_url = validate_generic_webhook_url(url, config)
+    except SSRFBlockedError as exc:
+        return NotificationTestOut(
+            ok=False,
+            channel="webhook",
+            mode=fmt,
+            target=target,
+            http_status=None,
+            latency_ms=0.0,
+            detail=_sanitize_detail(str(exc), secrets),
+        )
+
+    text = (custom_message or "").strip() or "Freqtrade webhook notification test."
+    payload_dict = {
+        "type": "test",
+        "target": target,
+        "bot_name": bot_name,
+        "message": text,
+    }
+    policy = build_webhook_ssrf_policy(config)
+    transport = PinnedAsyncHTTPTransport(policy)
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            timeout=timeout,
+            follow_redirects=False,
+        ) as client:
+            if fmt == "form":
+                resp = await client.post(validated_url, data=payload_dict)
+            elif fmt == "raw":
+                resp = await client.post(
+                    validated_url,
+                    content=text.encode("utf-8"),
+                    headers={"Content-Type": "text/plain"},
+                )
+            else:
+                resp = await client.post(validated_url, json=payload_dict)
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        ok = 200 <= resp.status_code < 300
+        detail = (
+            f"Webhook test delivered ({fmt})."
+            if ok
+            else f"Webhook endpoint returned HTTP {resp.status_code}."
+        )
+        return NotificationTestOut(
+            ok=ok,
+            channel="webhook",
+            mode=fmt,
+            target=target,
+            http_status=resp.status_code,
+            latency_ms=latency_ms,
+            detail=_sanitize_detail(detail, secrets),
+        )
+    except SSRFBlockedError as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return NotificationTestOut(
+            ok=False,
+            channel="webhook",
+            mode=fmt,
+            target=target,
+            http_status=None,
+            latency_ms=latency_ms,
+            detail=_sanitize_detail(str(exc), secrets),
+        )
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return NotificationTestOut(
+            ok=False,
+            channel="webhook",
+            mode=fmt,
+            target=target,
+            http_status=None,
+            latency_ms=latency_ms,
+            detail=_sanitize_detail(f"Webhook request failed: {type(exc).__name__}", secrets),
+        )

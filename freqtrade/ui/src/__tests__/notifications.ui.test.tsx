@@ -1,0 +1,259 @@
+import type { ReactNode } from 'react';
+import { MantineProvider } from '@mantine/core';
+import { Notifications } from '@mantine/notifications';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { notificationsApi } from '@/core/api/notificationsApi';
+import type { NotificationsConfigResponse } from '@/core/api/types';
+import { BotCapabilityGuard } from '@/core/capability/BotCapabilityGuard';
+import { initI18n } from '@/i18n';
+import { NotificationsPage } from '@/pages/notifications';
+import { useBotStore } from '@/store/botStore';
+
+function TestWrapper({ children }: { children: ReactNode }) {
+  return (
+    <MantineProvider defaultColorScheme="dark">
+      <Notifications position="top-right" />
+      <MemoryRouter>{children}</MemoryRouter>
+    </MantineProvider>
+  );
+}
+
+function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): NotificationsConfigResponse {
+  return {
+    can_hot_reload: true,
+    active_channels: ['discord'],
+    discord: {
+      enabled: true,
+      mode: 'bot_app',
+      application_id: 'app-123',
+      has_bot_token: true,
+      bot_token_masked: '****abcd',
+      guild_id: 'guild-1',
+      channel_id: 'chan-1',
+      alert_channel_id: 'alert-1',
+      owner_id: 'owner-1',
+      has_webhook_url: false,
+      webhook_url_masked: '',
+      has_alert_webhook_url: false,
+      alert_webhook_url_masked: '',
+      timeout: 10,
+      allow_custom_messages: true,
+      events: {
+        entry_fill: true,
+        exit_fill: true,
+        protection_trigger: true,
+        liquidation_warning: true,
+        warning: true,
+        exception: true,
+        startup: true,
+        strategy_msg: true,
+      },
+    },
+    telegram: {
+      enabled: false,
+      has_token: true,
+      token_masked: '****tg99',
+      chat_id: '12345',
+      topic_id: '',
+      authorized_users: ['111'],
+      allow_custom_messages: true,
+      balance_dust_level: 0.0001,
+      reload: false,
+      notification_settings: {
+        status: 'on',
+        warning: 'on',
+        startup: 'on',
+        entry: 'on',
+        entry_fill: 'on',
+        entry_cancel: 'off',
+        exit: 'on',
+        exit_fill: 'on',
+        exit_cancel: 'off',
+        protection_trigger: 'silent',
+        protection_trigger_global: 'on',
+        liquidation_warning: 'on',
+      },
+    },
+    webhook: {
+      enabled: false,
+      has_url: false,
+      url_masked: '',
+      format: 'json',
+      retries: 1,
+      retry_delay: 0.5,
+      timeout: 10,
+      allow_custom_messages: true,
+      events: {
+        entry_fill: true,
+        exit_fill: true,
+        warning: true,
+        exception: true,
+        startup: true,
+      },
+    },
+    ...overrides,
+  };
+}
+
+describe('NotificationsPage & BotCapabilityGuard Polish', () => {
+  const initialBotState = useBotStore.getState();
+
+  beforeAll(() => {
+    initI18n('en');
+  });
+
+  beforeEach(() => {
+    useBotStore.setState({
+      ...initialBotState,
+      bots: [
+        {
+          id: 'bot-1',
+          name: 'DryBot',
+          baseUrl: 'http://127.0.0.1:8080',
+          authMode: 'jwt',
+          username: 'freqtrader',
+          accessToken: 'tok',
+          autoConnectWs: false,
+        },
+      ],
+      activeBotId: 'bot-1',
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    useBotStore.setState(initialBotState, true);
+  });
+
+  it('loads notification config, preserves secret when blank, clears when requested, and runs channel test', async () => {
+    const cfg = makeConfig({ can_hot_reload: false });
+    const getSpy = vi.spyOn(notificationsApi, 'getConfig').mockResolvedValue(cfg);
+    const putDiscordSpy = vi.spyOn(notificationsApi, 'updateDiscord').mockResolvedValue({
+      ...cfg,
+      reloaded: false,
+    });
+    const testSpy = vi.spyOn(notificationsApi, 'testChannel').mockResolvedValue({
+      ok: true,
+      channel: 'discord',
+      mode: 'bot_app',
+      target: 'alert',
+      http_status: 200,
+      latency_ms: 42,
+      detail: 'Sent',
+    });
+
+    render(
+      <TestWrapper>
+        <NotificationsPage />
+      </TestWrapper>,
+    );
+
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith('bot-1', expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    });
+
+    expect(screen.getByTestId('notifications-webserver-alert')).toBeInTheDocument();
+    expect(screen.getByTestId('notifications-active-badge')).toHaveTextContent('1 Active');
+    expect(screen.getByTestId('tab-discord')).toHaveTextContent('Enabled');
+    expect(screen.getByTestId('discord-test-primary-btn')).toBeEnabled();
+    expect(screen.getByTestId('discord-test-alert-btn')).toBeEnabled();
+
+    // Toggling enabled switch unsaved does not drift tab badge and disables test buttons while dirty
+    fireEvent.click(screen.getByTestId('discord-enabled-switch'));
+    expect(screen.getByTestId('tab-discord')).toHaveTextContent('Enabled');
+    expect(screen.getByTestId('discord-test-primary-btn')).toBeDisabled();
+    expect(screen.getByTestId('discord-test-alert-btn')).toBeDisabled();
+
+    // Toggle back -> clean again, test buttons re-enabled
+    fireEvent.click(screen.getByTestId('discord-enabled-switch'));
+    expect(screen.getByTestId('discord-test-primary-btn')).toBeEnabled();
+    expect(screen.getByTestId('discord-test-alert-btn')).toBeEnabled();
+
+    // Save without touching secret preserves existing secret (neither bot_token nor clear_bot_token sent)
+    fireEvent.click(screen.getByTestId('discord-save-btn'));
+    await waitFor(() => {
+      expect(putDiscordSpy).toHaveBeenCalledTimes(1);
+    });
+    const firstPayload = putDiscordSpy.mock.calls[0][1];
+    expect(firstPayload.bot_token).toBeUndefined();
+    expect(firstPayload.clear_bot_token).toBeUndefined();
+    expect(firstPayload.timeout).toBe(10);
+
+    // Toggle clear button -> form becomes dirty (test buttons disabled), save -> clear_bot_token: true & clean again
+    fireEvent.click(screen.getByTestId('discord-bot-token-clear'));
+    expect(screen.getByTestId('discord-test-primary-btn')).toBeDisabled();
+    expect(screen.getByTestId('discord-test-alert-btn')).toBeDisabled();
+
+    fireEvent.click(screen.getByTestId('discord-save-btn'));
+    await waitFor(() => {
+      expect(putDiscordSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(putDiscordSpy.mock.calls[1][1].clear_bot_token).toBe(true);
+    expect(putDiscordSpy.mock.calls[1][1].bot_token).toBeUndefined();
+    await waitFor(() => {
+      expect(screen.getByTestId('discord-test-alert-btn')).toBeEnabled();
+    });
+
+    // Test alert channel
+    fireEvent.click(screen.getByTestId('discord-test-alert-btn'));
+    await waitFor(() => {
+      expect(testSpy).toHaveBeenCalledWith('bot-1', 'discord', { target: 'alert' });
+    });
+  });
+
+  it('clamps out-of-range numeric inputs to backend Pydantic bounds on save', async () => {
+    const cfg = makeConfig();
+    vi.spyOn(notificationsApi, 'getConfig').mockResolvedValue(cfg);
+    const putWebhookSpy = vi.spyOn(notificationsApi, 'updateWebhook').mockResolvedValue({
+      ...cfg,
+      reloaded: true,
+    });
+
+    render(
+      <TestWrapper>
+        <NotificationsPage />
+      </TestWrapper>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tab-webhook')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('tab-webhook'));
+    const retriesInput = await screen.findByLabelText('Retries');
+    const retryDelayInput = screen.getByLabelText('Retry Delay (s)');
+    const timeoutInputs = screen.getAllByLabelText('Timeout (s)');
+    const webhookTimeoutInput = timeoutInputs[timeoutInputs.length - 1];
+
+    fireEvent.change(retriesInput, { target: { value: '99' } });
+    fireEvent.change(retryDelayInput, { target: { value: '120' } });
+    fireEvent.change(webhookTimeoutInput, { target: { value: '0' } });
+
+    fireEvent.click(screen.getByTestId('webhook-save-btn'));
+    await waitFor(() => {
+      expect(putWebhookSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(putWebhookSpy.mock.calls[0][1]).toMatchObject({
+      retries: 10,
+      retry_delay: 60,
+      timeout: 1,
+    });
+  });
+
+  it('renders interpolated runMode in BotCapabilityGuard title instead of literal {{mode}}', () => {
+    render(
+      <TestWrapper>
+        <BotCapabilityGuard required="webserver" runMode="dry_run">
+          <div>Hidden</div>
+        </BotCapabilityGuard>
+      </TestWrapper>,
+    );
+
+    const alert = screen.getByTestId('capability-degraded-alert');
+    expect(alert.textContent).not.toContain('{{mode}}');
+    expect(alert.textContent).toContain('(dry_run)');
+  });
+});

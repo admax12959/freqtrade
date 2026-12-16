@@ -4,6 +4,7 @@ import { Spotlight, type SpotlightActionGroupData } from '@mantine/spotlight';
 import {
   IconActivity,
   IconAdjustments,
+  IconBell,
   IconBrain,
   IconChartCandle,
   IconChartLine,
@@ -111,6 +112,13 @@ export function CommandSpotlight() {
             description: '/logs',
             leftSection: <IconTerminal2 size={18} />,
             onClick: () => navigate('/logs'),
+          },
+          {
+            id: 'nav-notifications',
+            label: t('nav.notifications'),
+            description: '/notifications',
+            leftSection: <IconBell size={18} />,
+            onClick: () => navigate('/notifications'),
           },
           {
             id: 'nav-settings',

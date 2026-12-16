@@ -19,6 +19,8 @@ _SENSITIVE_KEYS = [
     "telegram.token",
     "telegram.chat_id",
     "discord.webhook_url",
+    "discord.bot_token",
+    "discord.alert_webhook_url",
     "api_server.password",
     "api_server.jwt_secret_key",
     "api_server.ws_token",

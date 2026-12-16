@@ -131,6 +131,7 @@ docker-compose-*.yml
 *.pem
 *.p12
 user_data/.llm_master.key
+user_data/notifications.enc.json
 user_data/llm_audit.sqlite*
 user_data/tradesv3*.sqlite*
 user_data/logs/

@@ -3,6 +3,7 @@
 import logging
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from requests import RequestException, post
 
@@ -109,6 +110,23 @@ class Webhook(RPCHandler):
                 exc,
             )
 
+    def _redact_error(self, exc: Exception) -> str:
+        text = str(exc)
+        if not text:
+            return ""
+        url = str(self._url or "").strip()
+        if not url:
+            return text
+        needles: list[str] = [url]
+        parsed = urlparse(url)
+        if parsed.path and parsed.path != "/" and len(parsed.path) >= 4:
+            needles.append(parsed.path)
+        if parsed.query and len(parsed.query) >= 4:
+            needles.append(parsed.query)
+        for needle in sorted(set(needles), key=len, reverse=True):
+            text = text.replace(needle, "[REDACTED]")
+        return text
+
     def _send_msg(self, payload: dict) -> None:
         """do the actual call to the webhook"""
 
@@ -142,4 +160,4 @@ class Webhook(RPCHandler):
                 success = True
 
             except RequestException as exc:
-                logger.warning("Could not call webhook url. Exception: %s", exc)
+                logger.warning("Could not call webhook url. Exception: %s", self._redact_error(exc))

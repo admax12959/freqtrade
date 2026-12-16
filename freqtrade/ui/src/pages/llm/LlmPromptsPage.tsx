@@ -486,7 +486,7 @@ export function LlmPromptsPage() {
                   {t('prompts.empty')}
                 </Text>
               ) : (
-                <Table.ScrollContainer minWidth={420}>
+                <Table.ScrollContainer minWidth={320}>
                   <Table striped highlightOnHover verticalSpacing="xs">
                     <Table.Thead>
                       <Table.Tr>
@@ -497,9 +497,6 @@ export function LlmPromptsPage() {
                           {t('prompts.columns.hash')}
                         </Table.Th>
                         <Table.Th style={{ whiteSpace: 'nowrap' }}>
-                          {t('prompts.columns.status')}
-                        </Table.Th>
-                        <Table.Th style={{ whiteSpace: 'nowrap' }}>
                           {t('prompts.columns.actions')}
                         </Table.Th>
                       </Table.Tr>
@@ -508,13 +505,25 @@ export function LlmPromptsPage() {
                       {prompts.map((prompt) => (
                         <Table.Tr key={prompt.id} data-testid={`prompt-row-${prompt.id}`}>
                           <Table.Td>
-                            <Tooltip
-                              label={`${prompt.profile}@${prompt.version} · T=${prompt.temperature} · ${prompt.max_tokens} tok · ${formatUtcTimestamp(prompt.created_at)}`}
-                            >
-                              <Text size="xs" fw={600} truncate="end" maw={140}>
-                                {prompt.profile}@{prompt.version}
-                              </Text>
-                            </Tooltip>
+                            <Group gap={6} wrap="nowrap" miw={0}>
+                              <Tooltip
+                                label={`${prompt.profile}@${prompt.version} · T=${prompt.temperature} · ${prompt.max_tokens} tok · ${formatUtcTimestamp(prompt.created_at)}`}
+                              >
+                                <Text size="xs" fw={600} truncate="end">
+                                  {prompt.profile}@{prompt.version}
+                                </Text>
+                              </Tooltip>
+                              {prompt.is_active ? (
+                                <Badge
+                                  size="xs"
+                                  color="teal"
+                                  variant="filled"
+                                  style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                                >
+                                  {t('common.active')}
+                                </Badge>
+                              ) : null}
+                            </Group>
                           </Table.Td>
                           <Table.Td>
                             <Group gap={4} wrap="nowrap">
@@ -534,22 +543,6 @@ export function LlmPromptsPage() {
                                 )}
                               </CopyButton>
                             </Group>
-                          </Table.Td>
-                          <Table.Td>
-                            {prompt.is_active ? (
-                              <Badge
-                                size="xs"
-                                color="teal"
-                                variant="filled"
-                                style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
-                              >
-                                {t('common.active')}
-                              </Badge>
-                            ) : (
-                              <Text size="xs" c="dimmed">
-                                —
-                              </Text>
-                            )}
                           </Table.Td>
                           <Table.Td>
                             <Group gap={4} wrap="nowrap">

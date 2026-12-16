@@ -756,6 +756,9 @@ CONF_SCHEMA = {
                 "format": {"type": "string", "enum": WEBHOOK_FORMAT_OPTIONS, "default": "form"},
                 "retries": {"type": "integer", "minimum": 0},
                 "retry_delay": {"type": "number", "minimum": 0},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 60, "default": 10},
+                "allow_custom_messages": {"type": "boolean", "default": False},
+                "allow_private_urls": {"type": "boolean", "default": False},
                 **__MESSAGE_TYPE_DICT,
             },
         },
@@ -764,14 +767,63 @@ CONF_SCHEMA = {
             "type": "object",
             "properties": {
                 "enabled": {"type": "boolean"},
+                "mode": {
+                    "description": "Discord delivery mode ('webhook' or 'bot_app').",
+                    "type": "string",
+                    "enum": ["webhook", "bot_app"],
+                },
+                "application_id": {
+                    "description": f"Discord Application ID. {__VIA_ENV} DISCORD_APPLICATION_ID",
+                    "type": "string",
+                },
+                "bot_token": {
+                    "description": f"Discord Bot Token. {__VIA_ENV} DISCORD_BOT_TOKEN",
+                    "type": "string",
+                },
+                "guild_id": {
+                    "description": f"Discord Guild (Server) ID. {__VIA_ENV} DISCORD_GUILD_ID",
+                    "type": "string",
+                },
+                "channel_id": {
+                    "description": f"Discord primary Channel ID. {__VIA_ENV} DISCORD_CHANNEL_ID",
+                    "type": "string",
+                },
+                "alert_channel_id": {
+                    "description": (
+                        f"Discord alert Channel ID. {__VIA_ENV} DISCORD_ALERT_CHANNEL_ID"
+                    ),
+                    "type": "string",
+                },
+                "owner_id": {
+                    "description": f"Discord Owner User ID. {__VIA_ENV} DISCORD_OWNER_ID",
+                    "type": "string",
+                },
                 "webhook_url": {
                     "description": (
                         f"Discord webhook URL. {__VIA_ENV} FREQTRADE__DISCORD__WEBHOOK_URL"
                     ),
                     "type": "string",
                 },
+                "alert_webhook_url": {
+                    "description": (
+                        f"Discord alert webhook URL. {__VIA_ENV} DISCORD_ALERT_WEBHOOK_URL"
+                    ),
+                    "type": "string",
+                },
+                "timeout": {
+                    "description": "HTTP request timeout in seconds.",
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 60,
+                    "default": 10,
+                },
+                "allow_custom_messages": {
+                    "description": "Allow sending custom strategy messages to Discord.",
+                    "type": "boolean",
+                    "default": True,
+                },
                 "exit_fill": {
-                    "type": "array",
+                    "type": ["array", "boolean"],
                     "items": {"type": "object"},
                     "default": [
                         {"Trade ID": "{trade_id}"},
@@ -792,7 +844,7 @@ CONF_SCHEMA = {
                     ],
                 },
                 "entry_fill": {
-                    "type": "array",
+                    "type": ["array", "boolean"],
                     "items": {"type": "object"},
                     "default": [
                         {"Trade ID": "{trade_id}"},
@@ -805,6 +857,34 @@ CONF_SCHEMA = {
                         {"Enter tag": "{enter_tag}"},
                         {"Strategy": "{strategy} {timeframe}"},
                     ],
+                },
+                "protection_trigger": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
+                },
+                "protection_trigger_global": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
+                },
+                "liquidation_warning": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
+                },
+                "warning": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
+                },
+                "exception": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
+                },
+                "startup": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
+                },
+                "strategy_msg": {
+                    "type": ["boolean", "array"],
+                    "items": {"type": "object"},
                 },
             },
         },

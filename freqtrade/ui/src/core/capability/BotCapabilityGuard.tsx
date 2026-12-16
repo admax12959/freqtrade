@@ -48,8 +48,8 @@ export function BotCapabilityGuard({
 
   const title =
     required === 'webserver'
-      ? t('capability.webserverRequiredTitle')
-      : t('capability.tradingRequiredTitle');
+      ? t('capability.webserverRequiredTitle', { mode: runMode })
+      : t('capability.tradingRequiredTitle', { mode: runMode });
   const message =
     required === 'webserver'
       ? t('capability.webserverRequiredDesc', { mode: runMode })

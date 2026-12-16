@@ -22,6 +22,7 @@ import { useDisclosure } from '@mantine/hooks';
 import { spotlight } from '@mantine/spotlight';
 import {
   IconActivity,
+  IconBell,
   IconBrain,
   IconChartCandle,
   IconChartLine,
@@ -302,6 +303,12 @@ export function AppShellLayout() {
               leftSection={<IconTerminal2 size={16} />}
               active={location.pathname === '/logs'}
               onClick={() => handleNav('/logs')}
+            />
+            <NavLink
+              label={t('nav.notifications')}
+              leftSection={<IconBell size={16} />}
+              active={location.pathname === '/notifications'}
+              onClick={() => handleNav('/notifications')}
             />
             <NavLink
               label={t('nav.settings')}

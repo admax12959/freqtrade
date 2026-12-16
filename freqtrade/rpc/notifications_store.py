@@ -1,0 +1,859 @@
+"""Encrypted persistence, secret masking, validation, and runtime config merge for notifications."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import os
+import re
+import socket
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from freqtrade.constants import Config
+from freqtrade.llm.crypto import SecretBox, mask_secret
+from freqtrade.llm.ssrf import SSRFBlockedError, SSRFPolicy, is_ip_allowed, validate_url_static
+
+
+logger = logging.getLogger(__name__)
+
+NOTIFICATIONS_STORE_FILENAME = "notifications.enc.json"
+_STORE_VERSION = 1
+_STORE_LOCK = threading.RLock()
+
+DISCORD_SNOWFLAKE_RE = re.compile(r"^\d{15,22}$")
+DISCORD_WEBHOOK_HOSTS = frozenset(
+    {
+        "discord.com",
+        "discordapp.com",
+        "canary.discord.com",
+        "ptb.discord.com",
+    }
+)
+DISCORD_WEBHOOK_PATH_RE = re.compile(r"^/api/webhooks/[^/\s]+/[^/\s]+/?$")
+TELEGRAM_TOKEN_FORBIDDEN_RE = re.compile(r"[\s/?#@\\]")
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+DISCORD_EVENT_KEYS: tuple[str, ...] = (
+    "entry_fill",
+    "exit_fill",
+    "protection_trigger",
+    "liquidation_warning",
+    "warning",
+    "exception",
+    "startup",
+    "strategy_msg",
+)
+
+TELEGRAM_SETTING_KEYS: tuple[str, ...] = (
+    "status",
+    "warning",
+    "startup",
+    "entry",
+    "entry_fill",
+    "entry_cancel",
+    "exit",
+    "exit_fill",
+    "exit_cancel",
+    "protection_trigger",
+    "protection_trigger_global",
+    "liquidation_warning",
+)
+
+WEBHOOK_EVENT_KEYS: tuple[str, ...] = (
+    "entry_fill",
+    "exit_fill",
+    "warning",
+    "exception",
+    "startup",
+)
+
+DEFAULT_WEBHOOK_EVENT_TEMPLATES: dict[str, dict[str, str]] = {
+    "entry_fill": {
+        "type": "{type}",
+        "pair": "{pair}",
+        "direction": "{direction}",
+        "open_rate": "{open_rate}",
+        "amount": "{amount}",
+    },
+    "exit_fill": {
+        "type": "{type}",
+        "pair": "{pair}",
+        "direction": "{direction}",
+        "close_rate": "{close_rate}",
+        "profit_ratio": "{profit_ratio}",
+    },
+    "warning": {"type": "{type}", "status": "{status}"},
+    "exception": {"type": "{type}", "status": "{status}"},
+    "startup": {"type": "{type}", "status": "{status}"},
+}
+
+DEFAULT_WEBHOOK_RAW_TEMPLATES: dict[str, dict[str, str]] = {
+    "entry_fill": {"data": "[{type}] {pair} {direction} @ {open_rate}"},
+    "exit_fill": {"data": "[{type}] {pair} {direction} @ {close_rate} ({profit_ratio})"},
+    "warning": {"data": "[{type}] {status}"},
+    "exception": {"data": "[{type}] {status}"},
+    "startup": {"data": "[{type}] {status}"},
+}
+
+
+def resolve_notifications_paths(config: Config) -> tuple[Path, Path, str]:
+    user_data_dir = Path(config.get("user_data_dir") or "user_data")
+    llm_cfg = config.get("llm", {})
+    store_path = user_data_dir / NOTIFICATIONS_STORE_FILENAME
+    key_path = Path(llm_cfg.get("master_key_path") or (user_data_dir / ".llm_master.key"))
+    master_key_env = str(llm_cfg.get("master_key_env") or "FREQTRADE_LLM_MASTER_KEY")
+    return store_path, key_path, master_key_env
+
+
+def _get_secret_box(config: Config) -> SecretBox:
+    _, key_path, master_key_env = resolve_notifications_paths(config)
+    return SecretBox(key_file=key_path, master_key_env=master_key_env)
+
+
+def _env_first(*names: str) -> str:
+    for name in names:
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _cfg_or_env(cfg: dict[str, Any], key: str, *env_names: str) -> str:
+    raw = cfg.get(key)
+    if raw is not None:
+        text = str(raw).strip()
+        if text:
+            return text
+    return _env_first(*env_names)
+
+
+def validate_discord_snowflake(value: str | None, field_name: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return ""
+    if not DISCORD_SNOWFLAKE_RE.match(cleaned):
+        raise ValueError(f"{field_name} must be a numeric Discord snowflake (15-22 digits).")
+    return cleaned
+
+
+def validate_telegram_token(token: str | None) -> str:
+    cleaned = str(token or "").strip()
+    if not cleaned:
+        return ""
+    if TELEGRAM_TOKEN_FORBIDDEN_RE.search(cleaned):
+        raise ValueError("Telegram bot token contains invalid URL control characters.")
+    return cleaned
+
+
+def validate_discord_webhook_url(url: str | None, field_name: str = "webhook_url") -> str:
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme != "https":
+        raise SSRFBlockedError(f"{field_name} must use https://.")
+    if parsed.username or parsed.password:
+        raise SSRFBlockedError(f"{field_name} must not contain embedded credentials.")
+    if host not in DISCORD_WEBHOOK_HOSTS:
+        raise SSRFBlockedError(
+            f"{field_name} must target an official Discord webhook host "
+            "(discord.com, discordapp.com, canary.discord.com, or ptb.discord.com)."
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise SSRFBlockedError(f"{field_name} contains an invalid port.") from exc
+    if port is not None and port != 443:
+        raise SSRFBlockedError(f"{field_name} must use standard HTTPS port 443.")
+    if not DISCORD_WEBHOOK_PATH_RE.match(parsed.path or ""):
+        raise SSRFBlockedError(f"{field_name} must be a valid /api/webhooks/<id>/<token> URL.")
+    return cleaned
+
+
+def build_webhook_ssrf_policy(config: Config) -> SSRFPolicy:
+    allow_private = bool(
+        config.get("webhook", {}).get("allow_private_urls", False)
+        or config.get("llm", {}).get("allow_private_urls", False)
+    )
+    return SSRFPolicy(allowed_url_patterns=(), allow_private_urls=allow_private)
+
+
+def _check_non_public_ip_literal(host: str) -> None:
+    """Reject standard and non-standard (decimal/octal/hex/shorthand) non-public IP literals."""
+    normalized: str | None = None
+    try:
+        ipaddress.ip_address(host)
+        normalized = host
+    except ValueError:
+        try:
+            packed = socket.inet_aton(host)
+        except OSError:
+            return
+        normalized = str(ipaddress.IPv4Address(packed))
+
+    if not is_ip_allowed(normalized, allow_private_urls=False, allow_loopback=False):
+        raise SSRFBlockedError(f"Webhook IP address blocked by SSRF policy: {host}.")
+
+
+def validate_generic_webhook_url(url: str | None, config: Config) -> str:
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return ""
+    policy = build_webhook_ssrf_policy(config)
+    scheme, host, _port = validate_url_static(cleaned, policy)
+    if not policy.allow_private_urls:
+        if scheme != "https":
+            raise SSRFBlockedError(
+                "Webhook URL must use https:// unless allow_private_urls is explicitly enabled."
+            )
+        if host in _LOOPBACK_HOSTS or host.endswith(".localhost"):
+            raise SSRFBlockedError(f"Webhook loopback host blocked by SSRF policy: {host}.")
+        _check_non_public_ip_literal(host)
+    return cleaned
+
+
+def _normalize_telegram_setting(raw: Any, default: str = "on") -> str:
+    if isinstance(raw, str) and raw in ("on", "silent", "off"):
+        return raw
+    if isinstance(raw, dict):
+        vals = {str(v) for v in raw.values()}
+        if "on" in vals:
+            return "on"
+        if "silent" in vals:
+            return "silent"
+        if "off" in vals:
+            return "off"
+    return default
+
+
+def _read_raw_store(store_path: Path) -> dict[str, Any]:
+    if not store_path.exists():
+        return {}
+    try:
+        data = json.loads(store_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        logger.warning("Failed to parse encrypted notifications store; falling back to defaults.")
+    return {}
+
+
+def _atomic_write_json(store_path: Path, data: dict[str, Any]) -> None:
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2, sort_keys=True).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".notifications.",
+        suffix=".tmp",
+        dir=str(store_path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.chmod(0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_path.replace(store_path)
+        store_path.chmod(0o600)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _seed_discord_runtime(config: Config) -> dict[str, Any]:
+    cfg = config.get("discord", {}) if isinstance(config.get("discord"), dict) else {}
+    application_id = _cfg_or_env(cfg, "application_id", "DISCORD_APPLICATION_ID")
+    bot_token = _cfg_or_env(cfg, "bot_token", "DISCORD_BOT_TOKEN")
+    guild_id = _cfg_or_env(cfg, "guild_id", "DISCORD_GUILD_ID")
+    channel_id = _cfg_or_env(cfg, "channel_id", "DISCORD_CHANNEL_ID")
+    alert_channel_id = _cfg_or_env(cfg, "alert_channel_id", "DISCORD_ALERT_CHANNEL_ID")
+    owner_id = _cfg_or_env(cfg, "owner_id", "DISCORD_OWNER_ID")
+    webhook_url = _cfg_or_env(
+        cfg, "webhook_url", "DISCORD_WEBHOOK_URL", "FREQTRADE__DISCORD__WEBHOOK_URL"
+    )
+    alert_webhook_url = _cfg_or_env(cfg, "alert_webhook_url", "DISCORD_ALERT_WEBHOOK_URL")
+
+    explicit_mode = str(cfg.get("mode") or "").strip().lower()
+    webhook_active = bool(cfg.get("enabled")) and bool(cfg.get("webhook_url"))
+    if explicit_mode in ("bot_app", "webhook"):
+        mode = explicit_mode
+    elif bot_token and channel_id and not webhook_active:
+        mode = "bot_app"
+    else:
+        mode = "webhook"
+
+    events = {key: bool(cfg.get(key, True)) for key in DISCORD_EVENT_KEYS}
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "mode": mode,
+        "application_id": application_id,
+        "bot_token": bot_token,
+        "guild_id": guild_id,
+        "channel_id": channel_id,
+        "alert_channel_id": alert_channel_id,
+        "owner_id": owner_id,
+        "webhook_url": webhook_url,
+        "alert_webhook_url": alert_webhook_url,
+        "timeout": max(1, min(60, int(cfg.get("timeout", 10)))),
+        "allow_custom_messages": bool(cfg.get("allow_custom_messages", True)),
+        "events": events,
+    }
+
+
+def _seed_telegram_runtime(config: Config) -> dict[str, Any]:
+    cfg = config.get("telegram", {}) if isinstance(config.get("telegram"), dict) else {}
+    raw_settings = (
+        cfg.get("notification_settings", {})
+        if isinstance(cfg.get("notification_settings"), dict)
+        else {}
+    )
+    notification_settings = {
+        key: _normalize_telegram_setting(raw_settings.get(key), "on")
+        for key in TELEGRAM_SETTING_KEYS
+    }
+    raw_users = cfg.get("authorized_users", [])
+    authorized_users = [str(u).strip() for u in raw_users if str(u).strip()]
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "token": _cfg_or_env(cfg, "token", "FREQTRADE__TELEGRAM__TOKEN"),
+        "chat_id": _cfg_or_env(cfg, "chat_id", "FREQTRADE__TELEGRAM__CHAT_ID"),
+        "topic_id": _cfg_or_env(cfg, "topic_id", "FREQTRADE__TELEGRAM__TOPIC_ID"),
+        "authorized_users": authorized_users,
+        "allow_custom_messages": bool(cfg.get("allow_custom_messages", True)),
+        "balance_dust_level": float(cfg.get("balance_dust_level", 0.01)),
+        "reload": bool(cfg.get("reload", True)),
+        "notification_settings": notification_settings,
+    }
+
+
+def _seed_webhook_runtime(config: Config) -> dict[str, Any]:
+    cfg = config.get("webhook", {}) if isinstance(config.get("webhook"), dict) else {}
+    fmt = str(cfg.get("format", "json") or "json").strip().lower()
+    if fmt not in ("json", "form", "raw"):
+        fmt = "json"
+    default_events = {
+        "entry_fill": True,
+        "exit_fill": True,
+        "warning": True,
+        "exception": True,
+        "startup": False,
+    }
+    events = {key: bool(cfg.get(key, default_events[key])) for key in WEBHOOK_EVENT_KEYS}
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "url": _cfg_or_env(cfg, "url", "FREQTRADE__WEBHOOK__URL"),
+        "format": fmt,
+        "retries": max(0, int(cfg.get("retries", 1))),
+        "retry_delay": max(0.0, float(cfg.get("retry_delay", 0.1))),
+        "timeout": max(1, min(60, int(cfg.get("timeout", 10)))),
+        "allow_custom_messages": bool(cfg.get("allow_custom_messages", False)),
+        "events": events,
+    }
+
+
+def _safe_decrypt(box: SecretBox, ciphertext: str | None) -> str:
+    """Decrypt secret safely so master-key rotation never bricks startup or API reads."""
+    try:
+        return box.decrypt(ciphertext)
+    except ValueError:
+        logger.warning(
+            "Failed to decrypt stored notification secret (master key mismatch or corrupted data); "
+            "treating secret as empty."
+        )
+        return ""
+
+
+def _decrypt_discord(stored: dict[str, Any], box: SecretBox) -> dict[str, Any]:
+    raw_events = stored.get("events", {}) if isinstance(stored.get("events"), dict) else {}
+    events = {key: bool(raw_events.get(key, True)) for key in DISCORD_EVENT_KEYS}
+    mode = str(stored.get("mode") or "webhook").strip().lower()
+    if mode not in ("bot_app", "webhook"):
+        mode = "webhook"
+    return {
+        "enabled": bool(stored.get("enabled", False)),
+        "mode": mode,
+        "application_id": str(stored.get("application_id") or ""),
+        "bot_token": _safe_decrypt(box, stored.get("bot_token_enc")),
+        "guild_id": str(stored.get("guild_id") or ""),
+        "channel_id": str(stored.get("channel_id") or ""),
+        "alert_channel_id": str(stored.get("alert_channel_id") or ""),
+        "owner_id": str(stored.get("owner_id") or ""),
+        "webhook_url": _safe_decrypt(box, stored.get("webhook_url_enc")),
+        "alert_webhook_url": _safe_decrypt(box, stored.get("alert_webhook_url_enc")),
+        "timeout": max(1, min(60, int(stored.get("timeout", 10)))),
+        "allow_custom_messages": bool(stored.get("allow_custom_messages", True)),
+        "events": events,
+    }
+
+
+def _decrypt_telegram(stored: dict[str, Any], box: SecretBox) -> dict[str, Any]:
+    raw_settings = (
+        stored.get("notification_settings", {})
+        if isinstance(stored.get("notification_settings"), dict)
+        else {}
+    )
+    notification_settings = {
+        key: _normalize_telegram_setting(raw_settings.get(key), "on")
+        for key in TELEGRAM_SETTING_KEYS
+    }
+    raw_users = stored.get("authorized_users", [])
+    authorized_users = [str(u).strip() for u in raw_users if str(u).strip()]
+    return {
+        "enabled": bool(stored.get("enabled", False)),
+        "token": _safe_decrypt(box, stored.get("token_enc")),
+        "chat_id": str(stored.get("chat_id") or ""),
+        "topic_id": str(stored.get("topic_id") or ""),
+        "authorized_users": authorized_users,
+        "allow_custom_messages": bool(stored.get("allow_custom_messages", True)),
+        "balance_dust_level": float(stored.get("balance_dust_level", 0.01)),
+        "reload": bool(stored.get("reload", True)),
+        "notification_settings": notification_settings,
+    }
+
+
+def _decrypt_webhook(stored: dict[str, Any], box: SecretBox) -> dict[str, Any]:
+    raw_events = stored.get("events", {}) if isinstance(stored.get("events"), dict) else {}
+    default_events = {
+        "entry_fill": True,
+        "exit_fill": True,
+        "warning": True,
+        "exception": True,
+        "startup": False,
+    }
+    events = {key: bool(raw_events.get(key, default_events[key])) for key in WEBHOOK_EVENT_KEYS}
+    fmt = str(stored.get("format") or "json").strip().lower()
+    if fmt not in ("json", "form", "raw"):
+        fmt = "json"
+    return {
+        "enabled": bool(stored.get("enabled", False)),
+        "url": _safe_decrypt(box, stored.get("url_enc")),
+        "format": fmt,
+        "retries": max(0, int(stored.get("retries", 1))),
+        "retry_delay": max(0.0, float(stored.get("retry_delay", 0.1))),
+        "timeout": max(1, min(60, int(stored.get("timeout", 10)))),
+        "allow_custom_messages": bool(stored.get("allow_custom_messages", False)),
+        "events": events,
+    }
+
+
+def get_effective_runtime(config: Config) -> dict[str, dict[str, Any]]:
+    """Return decrypted effective config for discord, telegram, and webhook."""
+    with _STORE_LOCK:
+        store_path, _, _ = resolve_notifications_paths(config)
+        raw = _read_raw_store(store_path)
+        box = _get_secret_box(config) if raw else None
+
+        if box is not None and isinstance(raw.get("discord"), dict):
+            discord = _decrypt_discord(raw["discord"], box)
+        else:
+            discord = _seed_discord_runtime(config)
+
+        if box is not None and isinstance(raw.get("telegram"), dict):
+            telegram = _decrypt_telegram(raw["telegram"], box)
+        else:
+            telegram = _seed_telegram_runtime(config)
+
+        if box is not None and isinstance(raw.get("webhook"), dict):
+            webhook = _decrypt_webhook(raw["webhook"], box)
+        else:
+            webhook = _seed_webhook_runtime(config)
+
+        return {"discord": discord, "telegram": telegram, "webhook": webhook}
+
+
+def runtime_to_public(effective: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Convert decrypted runtime dicts to secret-masked API contract dicts."""
+    d = effective["discord"]
+    t = effective["telegram"]
+    w = effective["webhook"]
+
+    return {
+        "discord": {
+            "enabled": bool(d["enabled"]),
+            "mode": d["mode"],
+            "application_id": d["application_id"],
+            "has_bot_token": bool(d["bot_token"]),
+            "bot_token_masked": mask_secret(d["bot_token"]),
+            "guild_id": d["guild_id"],
+            "channel_id": d["channel_id"],
+            "alert_channel_id": d["alert_channel_id"],
+            "owner_id": d["owner_id"],
+            "has_webhook_url": bool(d["webhook_url"]),
+            "webhook_url_masked": mask_secret(d["webhook_url"]),
+            "has_alert_webhook_url": bool(d["alert_webhook_url"]),
+            "alert_webhook_url_masked": mask_secret(d["alert_webhook_url"]),
+            "timeout": int(d["timeout"]),
+            "allow_custom_messages": bool(d["allow_custom_messages"]),
+            "events": {k: bool(d["events"].get(k, True)) for k in DISCORD_EVENT_KEYS},
+        },
+        "telegram": {
+            "enabled": bool(t["enabled"]),
+            "has_token": bool(t["token"]),
+            "token_masked": mask_secret(t["token"]),
+            "chat_id": t["chat_id"],
+            "topic_id": t["topic_id"],
+            "authorized_users": list(t["authorized_users"]),
+            "allow_custom_messages": bool(t["allow_custom_messages"]),
+            "balance_dust_level": float(t["balance_dust_level"]),
+            "reload": bool(t["reload"]),
+            "notification_settings": {
+                k: _normalize_telegram_setting(t["notification_settings"].get(k), "on")
+                for k in TELEGRAM_SETTING_KEYS
+            },
+        },
+        "webhook": {
+            "enabled": bool(w["enabled"]),
+            "has_url": bool(w["url"]),
+            "url_masked": mask_secret(w["url"]),
+            "format": w["format"],
+            "retries": int(w["retries"]),
+            "retry_delay": float(w["retry_delay"]),
+            "timeout": int(w["timeout"]),
+            "allow_custom_messages": bool(w["allow_custom_messages"]),
+            "events": {k: bool(w["events"].get(k, False)) for k in WEBHOOK_EVENT_KEYS},
+        },
+    }
+
+
+def _apply_discord_to_config(config: Config, discord: dict[str, Any]) -> None:
+    target = config.setdefault("discord", {})
+    target["enabled"] = bool(discord["enabled"])
+    target["mode"] = discord["mode"]
+    target["application_id"] = discord["application_id"]
+    target["bot_token"] = discord["bot_token"]
+    target["guild_id"] = discord["guild_id"]
+    target["channel_id"] = discord["channel_id"]
+    target["alert_channel_id"] = discord["alert_channel_id"]
+    target["owner_id"] = discord["owner_id"]
+    target["webhook_url"] = discord["webhook_url"]
+    target["alert_webhook_url"] = discord["alert_webhook_url"]
+    target["timeout"] = int(discord["timeout"])
+    target["allow_custom_messages"] = bool(discord["allow_custom_messages"])
+
+    events = discord["events"]
+    for key in DISCORD_EVENT_KEYS:
+        enabled = bool(events.get(key, True))
+        if enabled:
+            existing = target.get(key)
+            if not (isinstance(existing, list) and existing):
+                target[key] = True
+        else:
+            target[key] = False
+
+    # Mirror protection_trigger to protection_trigger_global unless customized as a list
+    if bool(events.get("protection_trigger", True)):
+        existing_global = target.get("protection_trigger_global")
+        if not (isinstance(existing_global, list) and existing_global):
+            target["protection_trigger_global"] = True
+    else:
+        target["protection_trigger_global"] = False
+
+
+def _apply_telegram_to_config(config: Config, telegram: dict[str, Any]) -> None:
+    target = config.setdefault("telegram", {})
+    target["enabled"] = bool(telegram["enabled"])
+    target["token"] = telegram["token"]
+    target["chat_id"] = telegram["chat_id"]
+    if telegram["topic_id"]:
+        target["topic_id"] = telegram["topic_id"]
+    else:
+        target.pop("topic_id", None)
+    if telegram["authorized_users"]:
+        target["authorized_users"] = list(telegram["authorized_users"])
+    else:
+        target.pop("authorized_users", None)
+    target["allow_custom_messages"] = bool(telegram["allow_custom_messages"])
+    target["balance_dust_level"] = float(telegram["balance_dust_level"])
+    target["reload"] = bool(telegram["reload"])
+    target["notification_settings"] = dict(telegram["notification_settings"])
+
+
+def _apply_webhook_to_config(config: Config, webhook: dict[str, Any]) -> None:
+    target = config.setdefault("webhook", {})
+    target["enabled"] = bool(webhook["enabled"])
+    target["url"] = webhook["url"]
+    target["format"] = webhook["format"]
+    target["retries"] = int(webhook["retries"])
+    target["retry_delay"] = float(webhook["retry_delay"])
+    target["timeout"] = int(webhook["timeout"])
+    target["allow_custom_messages"] = bool(webhook["allow_custom_messages"])
+
+    templates = (
+        DEFAULT_WEBHOOK_RAW_TEMPLATES
+        if webhook["format"] == "raw"
+        else DEFAULT_WEBHOOK_EVENT_TEMPLATES
+    )
+    events = webhook["events"]
+    for key in WEBHOOK_EVENT_KEYS:
+        if bool(events.get(key, False)):
+            existing = target.get(key)
+            if not (isinstance(existing, dict) and existing):
+                target[key] = dict(templates[key])
+        else:
+            target.pop(key, None)
+
+
+def _fill_discord_env_defaults(config: Config) -> None:
+    """Fill missing Discord env secrets only when Discord is already explicitly enabled."""
+    discord_cfg = config.get("discord")
+    if not (isinstance(discord_cfg, dict) and discord_cfg.get("enabled", False)):
+        return
+    for key, env_names in (
+        ("bot_token", ("DISCORD_BOT_TOKEN",)),
+        ("channel_id", ("DISCORD_CHANNEL_ID",)),
+        ("alert_channel_id", ("DISCORD_ALERT_CHANNEL_ID",)),
+        ("webhook_url", ("DISCORD_WEBHOOK_URL", "FREQTRADE__DISCORD__WEBHOOK_URL")),
+        ("alert_webhook_url", ("DISCORD_ALERT_WEBHOOK_URL",)),
+    ):
+        if not discord_cfg.get(key):
+            env_val = _env_first(*env_names)
+            if env_val:
+                discord_cfg[key] = env_val
+
+
+def apply_stored_notifications_to_config(config: Config) -> None:
+    """Apply persisted encrypted notification overrides to runtime config at RPCManager startup."""
+    with _STORE_LOCK:
+        store_path, _, _ = resolve_notifications_paths(config)
+        if not store_path.exists():
+            _fill_discord_env_defaults(config)
+            return
+
+        raw = _read_raw_store(store_path)
+        if not raw:
+            return
+        box = _get_secret_box(config)
+
+        if isinstance(raw.get("discord"), dict):
+            _apply_discord_to_config(config, _decrypt_discord(raw["discord"], box))
+        if isinstance(raw.get("telegram"), dict):
+            _apply_telegram_to_config(config, _decrypt_telegram(raw["telegram"], box))
+        if isinstance(raw.get("webhook"), dict):
+            _apply_webhook_to_config(config, _decrypt_webhook(raw["webhook"], box))
+
+
+def _resolve_secret(
+    new_val: str | None,
+    clear: bool,
+    existing_val: str,
+) -> str:
+    if clear:
+        return ""
+    if new_val is not None:
+        stripped = new_val.strip()
+        if stripped:
+            return stripped
+    return existing_val
+
+
+def save_discord_config(config: Config, payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Validate, encrypt, persist, and apply Discord notification settings."""
+    with _STORE_LOCK:
+        effective = get_effective_runtime(config)
+        cur = effective["discord"]
+
+        application_id = validate_discord_snowflake(
+            payload.get("application_id", ""), "application_id"
+        )
+        guild_id = validate_discord_snowflake(payload.get("guild_id", ""), "guild_id")
+        channel_id = validate_discord_snowflake(payload.get("channel_id", ""), "channel_id")
+        alert_channel_id = validate_discord_snowflake(
+            payload.get("alert_channel_id", ""), "alert_channel_id"
+        )
+        owner_id = validate_discord_snowflake(payload.get("owner_id", ""), "owner_id")
+
+        bot_token = _resolve_secret(
+            payload.get("bot_token"),
+            bool(payload.get("clear_bot_token", False)),
+            cur["bot_token"],
+        )
+
+        raw_webhook = payload.get("webhook_url")
+        if raw_webhook is not None and raw_webhook.strip() and not payload.get("clear_webhook_url"):
+            validate_discord_webhook_url(raw_webhook, "webhook_url")
+        webhook_url = _resolve_secret(
+            raw_webhook,
+            bool(payload.get("clear_webhook_url", False)),
+            cur["webhook_url"],
+        )
+
+        raw_alert_webhook = payload.get("alert_webhook_url")
+        if (
+            raw_alert_webhook is not None
+            and raw_alert_webhook.strip()
+            and not payload.get("clear_alert_webhook_url")
+        ):
+            validate_discord_webhook_url(raw_alert_webhook, "alert_webhook_url")
+        alert_webhook_url = _resolve_secret(
+            raw_alert_webhook,
+            bool(payload.get("clear_alert_webhook_url", False)),
+            cur["alert_webhook_url"],
+        )
+
+        mode = str(payload.get("mode") or "webhook").strip().lower()
+        if mode not in ("bot_app", "webhook"):
+            raise ValueError("Discord mode must be 'bot_app' or 'webhook'.")
+
+        raw_events = payload.get("events") or {}
+        events = {key: bool(raw_events.get(key, True)) for key in DISCORD_EVENT_KEYS}
+
+        updated_runtime = {
+            "enabled": bool(payload.get("enabled", False)),
+            "mode": mode,
+            "application_id": application_id,
+            "bot_token": bot_token,
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "alert_channel_id": alert_channel_id,
+            "owner_id": owner_id,
+            "webhook_url": webhook_url,
+            "alert_webhook_url": alert_webhook_url,
+            "timeout": max(1, min(60, int(payload.get("timeout", 10)))),
+            "allow_custom_messages": bool(payload.get("allow_custom_messages", True)),
+            "events": events,
+        }
+
+        store_path, _, _ = resolve_notifications_paths(config)
+        box = _get_secret_box(config)
+        raw_store = _read_raw_store(store_path)
+        raw_store["version"] = _STORE_VERSION
+        raw_store["discord"] = {
+            "enabled": updated_runtime["enabled"],
+            "mode": updated_runtime["mode"],
+            "application_id": updated_runtime["application_id"],
+            "bot_token_enc": box.encrypt(updated_runtime["bot_token"]),
+            "guild_id": updated_runtime["guild_id"],
+            "channel_id": updated_runtime["channel_id"],
+            "alert_channel_id": updated_runtime["alert_channel_id"],
+            "owner_id": updated_runtime["owner_id"],
+            "webhook_url_enc": box.encrypt(updated_runtime["webhook_url"]),
+            "alert_webhook_url_enc": box.encrypt(updated_runtime["alert_webhook_url"]),
+            "timeout": updated_runtime["timeout"],
+            "allow_custom_messages": updated_runtime["allow_custom_messages"],
+            "events": updated_runtime["events"],
+        }
+        _atomic_write_json(store_path, raw_store)
+        _apply_discord_to_config(config, updated_runtime)
+
+        effective["discord"] = updated_runtime
+        return effective
+
+
+def save_telegram_config(config: Config, payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Validate, encrypt, persist, and apply Telegram notification settings."""
+    with _STORE_LOCK:
+        effective = get_effective_runtime(config)
+        cur = effective["telegram"]
+
+        raw_token = payload.get("token")
+        if raw_token is not None and raw_token.strip() and not payload.get("clear_token"):
+            validate_telegram_token(raw_token)
+        token = _resolve_secret(
+            raw_token,
+            bool(payload.get("clear_token", False)),
+            cur["token"],
+        )
+        raw_settings = payload.get("notification_settings") or {}
+        notification_settings = {
+            key: _normalize_telegram_setting(raw_settings.get(key), "on")
+            for key in TELEGRAM_SETTING_KEYS
+        }
+        raw_users = payload.get("authorized_users") or []
+        authorized_users = list(dict.fromkeys(str(u).strip() for u in raw_users if str(u).strip()))
+
+        updated_runtime = {
+            "enabled": bool(payload.get("enabled", False)),
+            "token": token,
+            "chat_id": str(payload.get("chat_id") or "").strip(),
+            "topic_id": str(payload.get("topic_id") or "").strip(),
+            "authorized_users": authorized_users,
+            "allow_custom_messages": bool(payload.get("allow_custom_messages", True)),
+            "balance_dust_level": max(0.0, float(payload.get("balance_dust_level", 0.01))),
+            "reload": bool(payload.get("reload", True)),
+            "notification_settings": notification_settings,
+        }
+
+        store_path, _, _ = resolve_notifications_paths(config)
+        box = _get_secret_box(config)
+        raw_store = _read_raw_store(store_path)
+        raw_store["version"] = _STORE_VERSION
+        raw_store["telegram"] = {
+            "enabled": updated_runtime["enabled"],
+            "token_enc": box.encrypt(updated_runtime["token"]),
+            "chat_id": updated_runtime["chat_id"],
+            "topic_id": updated_runtime["topic_id"],
+            "authorized_users": updated_runtime["authorized_users"],
+            "allow_custom_messages": updated_runtime["allow_custom_messages"],
+            "balance_dust_level": updated_runtime["balance_dust_level"],
+            "reload": updated_runtime["reload"],
+            "notification_settings": updated_runtime["notification_settings"],
+        }
+        _atomic_write_json(store_path, raw_store)
+        _apply_telegram_to_config(config, updated_runtime)
+
+        effective["telegram"] = updated_runtime
+        return effective
+
+
+def save_webhook_config(config: Config, payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Validate, encrypt, persist, and apply Webhook notification settings."""
+    with _STORE_LOCK:
+        effective = get_effective_runtime(config)
+        cur = effective["webhook"]
+
+        raw_url = payload.get("url")
+        if raw_url is not None and raw_url.strip() and not payload.get("clear_url"):
+            validate_generic_webhook_url(raw_url, config)
+        url = _resolve_secret(
+            raw_url,
+            bool(payload.get("clear_url", False)),
+            cur["url"],
+        )
+
+        fmt = str(payload.get("format") or "json").strip().lower()
+        if fmt not in ("json", "form", "raw"):
+            raise ValueError("Webhook format must be 'json', 'form', or 'raw'.")
+
+        raw_events = payload.get("events") or {}
+        events = {key: bool(raw_events.get(key, False)) for key in WEBHOOK_EVENT_KEYS}
+
+        updated_runtime = {
+            "enabled": bool(payload.get("enabled", False)),
+            "url": url,
+            "format": fmt,
+            "retries": max(0, int(payload.get("retries", 1))),
+            "retry_delay": max(0.0, float(payload.get("retry_delay", 0.1))),
+            "timeout": max(1, min(60, int(payload.get("timeout", 10)))),
+            "allow_custom_messages": bool(payload.get("allow_custom_messages", False)),
+            "events": events,
+        }
+
+        store_path, _, _ = resolve_notifications_paths(config)
+        box = _get_secret_box(config)
+        raw_store = _read_raw_store(store_path)
+        raw_store["version"] = _STORE_VERSION
+        raw_store["webhook"] = {
+            "enabled": updated_runtime["enabled"],
+            "url_enc": box.encrypt(updated_runtime["url"]),
+            "format": updated_runtime["format"],
+            "retries": updated_runtime["retries"],
+            "retry_delay": updated_runtime["retry_delay"],
+            "timeout": updated_runtime["timeout"],
+            "allow_custom_messages": updated_runtime["allow_custom_messages"],
+            "events": updated_runtime["events"],
+        }
+        _atomic_write_json(store_path, raw_store)
+        _apply_webhook_to_config(config, updated_runtime)
+
+        effective["webhook"] = updated_runtime
+        return effective

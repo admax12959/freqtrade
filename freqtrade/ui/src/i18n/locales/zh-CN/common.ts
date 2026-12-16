@@ -34,6 +34,7 @@ export const commonZhCN = {
     llmLogs: '请求记录与诊断',
     llmEval: '效果测评',
     logs: '系统日志',
+    notifications: '通知配置',
     settings: '设置与节点管理',
   },
   ws: {

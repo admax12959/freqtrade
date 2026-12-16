@@ -114,6 +114,14 @@ export const REWRITE_CHECKLIST = {
       status: 'wave1_ready',
     },
     {
+      id: 'page-9-notifications',
+      route: '/notifications',
+      owner: 'sonnet-ops',
+      entrypoint: 'src/pages/notifications/index.tsx',
+      localeNamespace: 'ops',
+      status: 'done',
+    },
+    {
       id: 'page-9-settings',
       route: '/settings',
       owner: 'sonnet-ops',

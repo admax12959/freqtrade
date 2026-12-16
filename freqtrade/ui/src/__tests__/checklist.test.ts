@@ -55,6 +55,7 @@ describe('REWRITE_CHECKLIST & Zero-Legacy Hygiene Verification', () => {
       '/llm/logs',
       '/llm/eval',
       '/logs',
+      '/notifications',
       '/settings',
     ];
     const checklistRoutes = REWRITE_CHECKLIST.pages.map((p) => p.route);

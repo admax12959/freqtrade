@@ -34,6 +34,7 @@ export const commonEn = {
     llmLogs: 'Request Logs',
     llmEval: 'Evaluation',
     logs: 'System Logs',
+    notifications: 'Notifications',
     settings: 'Settings & Bots',
   },
   ws: {

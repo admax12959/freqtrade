@@ -1192,3 +1192,164 @@ export interface WsServerMessage {
   data?: unknown;
   [key: string]: unknown;
 }
+
+// --- Notification Configuration API Types ---
+
+export type NotificationChannelName = 'discord' | 'telegram' | 'webhook';
+export type DiscordNotificationMode = 'bot_app' | 'webhook';
+export type TelegramNotificationSetting = 'on' | 'silent' | 'off';
+export type WebhookFormat = 'json' | 'form' | 'raw';
+export type NotificationTestTarget = 'primary' | 'alert';
+
+export interface DiscordNotificationEvents {
+  entry_fill: boolean;
+  exit_fill: boolean;
+  protection_trigger: boolean;
+  liquidation_warning: boolean;
+  warning: boolean;
+  exception: boolean;
+  startup: boolean;
+  strategy_msg: boolean;
+}
+
+export interface DiscordNotificationConfig {
+  enabled: boolean;
+  mode: DiscordNotificationMode;
+  application_id: string;
+  has_bot_token: boolean;
+  bot_token_masked: string;
+  guild_id: string;
+  channel_id: string;
+  alert_channel_id: string;
+  owner_id: string;
+  has_webhook_url: boolean;
+  webhook_url_masked: string;
+  has_alert_webhook_url: boolean;
+  alert_webhook_url_masked: string;
+  timeout: number;
+  allow_custom_messages: boolean;
+  events: DiscordNotificationEvents;
+}
+
+export interface DiscordNotificationUpdatePayload {
+  enabled: boolean;
+  mode: DiscordNotificationMode;
+  application_id: string;
+  bot_token?: string;
+  clear_bot_token?: boolean;
+  guild_id: string;
+  channel_id: string;
+  alert_channel_id: string;
+  owner_id: string;
+  webhook_url?: string;
+  clear_webhook_url?: boolean;
+  alert_webhook_url?: string;
+  clear_alert_webhook_url?: boolean;
+  timeout: number;
+  allow_custom_messages: boolean;
+  events: DiscordNotificationEvents;
+}
+
+export type TelegramNotificationSettingKey =
+  | 'status'
+  | 'warning'
+  | 'startup'
+  | 'entry'
+  | 'entry_fill'
+  | 'entry_cancel'
+  | 'exit'
+  | 'exit_fill'
+  | 'exit_cancel'
+  | 'protection_trigger'
+  | 'protection_trigger_global'
+  | 'liquidation_warning';
+
+export type TelegramNotificationSettings = Record<
+  TelegramNotificationSettingKey,
+  TelegramNotificationSetting
+>;
+
+export interface TelegramNotificationConfig {
+  enabled: boolean;
+  has_token: boolean;
+  token_masked: string;
+  chat_id: string;
+  topic_id: string;
+  authorized_users: string[];
+  allow_custom_messages: boolean;
+  balance_dust_level: number;
+  reload: boolean;
+  notification_settings: TelegramNotificationSettings;
+}
+
+export interface TelegramNotificationUpdatePayload {
+  enabled: boolean;
+  token?: string;
+  clear_token?: boolean;
+  chat_id: string;
+  topic_id: string;
+  authorized_users: string[];
+  allow_custom_messages: boolean;
+  balance_dust_level: number;
+  reload: boolean;
+  notification_settings: TelegramNotificationSettings;
+}
+
+export interface WebhookNotificationEvents {
+  entry_fill: boolean;
+  exit_fill: boolean;
+  warning: boolean;
+  exception: boolean;
+  startup: boolean;
+}
+
+export interface WebhookNotificationConfig {
+  enabled: boolean;
+  has_url: boolean;
+  url_masked: string;
+  format: WebhookFormat;
+  retries: number;
+  retry_delay: number;
+  timeout: number;
+  allow_custom_messages: boolean;
+  events: WebhookNotificationEvents;
+}
+
+export interface WebhookNotificationUpdatePayload {
+  enabled: boolean;
+  url?: string;
+  clear_url?: boolean;
+  format: WebhookFormat;
+  retries: number;
+  retry_delay: number;
+  timeout: number;
+  allow_custom_messages: boolean;
+  events: WebhookNotificationEvents;
+}
+
+export interface NotificationsConfigResponse {
+  can_hot_reload: boolean;
+  active_channels: string[];
+  discord: DiscordNotificationConfig;
+  telegram: TelegramNotificationConfig;
+  webhook: WebhookNotificationConfig;
+}
+
+export interface NotificationsUpdateResponse extends NotificationsConfigResponse {
+  reloaded: boolean;
+}
+
+export interface NotificationTestPayload {
+  target?: NotificationTestTarget;
+  message?: string;
+}
+
+export interface NotificationTestResponse {
+  ok: boolean;
+  channel: string;
+  mode: string;
+  target: string;
+  http_status: number | null;
+  latency_ms: number;
+  detail: string;
+}

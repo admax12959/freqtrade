@@ -7,6 +7,7 @@ import { ChartsPage } from '@/pages/charts';
 import { DashboardPage } from '@/pages/dashboard';
 import { LlmEvalPage, LlmLogsPage, LlmPromptsPage, LlmProvidersPage } from '@/pages/llm';
 import { LogsPage } from '@/pages/logs';
+import { NotificationsPage } from '@/pages/notifications';
 import { SettingsPage } from '@/pages/settings';
 import { TradePage } from '@/pages/trade';
 import { isBotAuthenticated, useBotStore } from '@/store/botStore';
@@ -43,6 +44,7 @@ export function AppRoutes() {
         <Route path="/llm/logs" element={<LlmLogsPage />} />
         <Route path="/llm/eval" element={<LlmEvalPage />} />
         <Route path="/logs" element={<LogsPage />} />
+        <Route path="/notifications" element={<NotificationsPage />} />
         <Route path="/settings" element={<SettingsPage />} />
 
         {/* Legacy route redirects */}

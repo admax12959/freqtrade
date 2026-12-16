@@ -87,6 +87,10 @@ _OPENAPI_TAGS = [
         "name": "Webserver",
         "description": (f"Webserver related endpoints - {_WEBSERVER_MODE_ONLY}."),
     },
+    {
+        "name": "Notifications",
+        "description": "Notification channel configuration and testing.",
+    },
 ]
 
 
@@ -207,6 +211,7 @@ class ApiServer(RPCHandler):
         from freqtrade.rpc.api_server.api_backtest import router as api_backtest
         from freqtrade.rpc.api_server.api_download_data import router as api_download_data
         from freqtrade.rpc.api_server.api_llm import router as api_llm
+        from freqtrade.rpc.api_server.api_notifications import router as api_notifications
         from freqtrade.rpc.api_server.api_pair_history import router as api_pair_history
         from freqtrade.rpc.api_server.api_pairlists import router as api_pairlists
         from freqtrade.rpc.api_server.api_trading import router as api_trading
@@ -227,6 +232,11 @@ class ApiServer(RPCHandler):
         )
         app.include_router(
             api_llm,
+            prefix="/api/v1",
+            dependencies=[Depends(http_basic_or_jwt_token)],
+        )
+        app.include_router(
+            api_notifications,
             prefix="/api/v1",
             dependencies=[Depends(http_basic_or_jwt_token)],
         )

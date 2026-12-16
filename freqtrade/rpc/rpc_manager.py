@@ -4,7 +4,7 @@ import logging
 import time
 from collections import deque
 from queue import Empty, Queue
-from threading import Thread
+from threading import RLock, Thread
 
 from freqtrade.constants import Config
 from freqtrade.enums import NO_ECHO_MESSAGES, RPCMessageType
@@ -14,37 +14,26 @@ from freqtrade.rpc.rpc_types import RPCSendMsg
 
 logger = logging.getLogger(__name__)
 
+NOTIFICATION_MODULE_NAMES: frozenset[str] = frozenset({"telegram", "discord", "webhook"})
+
 
 class RPCManager:
     """Class to manage RPC objects (Telegram, API, ...)"""
 
     def __init__(self, freqtrade) -> None:
         """Initializes all enabled rpc modules"""
+        self._reload_lock = RLock()
+        self._lock = RLock()
         self.registered_modules: list[RPCHandler] = []
         self._queues: dict[str, Queue[RPCSendMsg | None]] = {}
         self._workers: dict[str, Thread] = {}
         self._rpc = RPC(freqtrade)
         config = freqtrade.config
-        # Enable telegram
-        if config.get("telegram", {}).get("enabled", False):
-            logger.info("Enabling rpc.telegram ...")
-            from freqtrade.rpc.telegram import Telegram
 
-            self._register(Telegram(self._rpc, config))
+        from freqtrade.rpc.notifications_store import apply_stored_notifications_to_config
 
-        # Enable discord
-        if config.get("discord", {}).get("enabled", False):
-            logger.info("Enabling rpc.discord ...")
-            from freqtrade.rpc.discord import Discord
-
-            self._register(Discord(self._rpc, config))
-
-        # Enable Webhook
-        if config.get("webhook", {}).get("enabled", False):
-            logger.info("Enabling rpc.webhook ...")
-            from freqtrade.rpc.webhook import Webhook
-
-            self._register(Webhook(self._rpc, config))
+        apply_stored_notifications_to_config(config)
+        self._register_notification_modules(config)
 
         # Enable local rest api server for cmd line control
         if config.get("api_server", {}).get("enabled", False):
@@ -55,21 +44,112 @@ class RPCManager:
             apiserver.add_rpc_handler(self._rpc)
             self._register(apiserver)
 
+    def _build_notification_module(self, channel: str, config: Config) -> RPCHandler | None:
+        """Instantiate an enabled notification module, skipping incomplete Telegram config."""
+        channel_cfg = config.get(channel, {})
+        if not channel_cfg.get("enabled", False):
+            return None
+        if channel == "telegram":
+            token = str(channel_cfg.get("token") or "").strip()
+            chat_id = str(channel_cfg.get("chat_id") or "").strip()
+            if not token or not chat_id:
+                logger.warning(
+                    "rpc.telegram is enabled but token or chat_id is missing; skipping."
+                )
+                return None
+            logger.info("Enabling rpc.telegram ...")
+            from freqtrade.rpc.telegram import Telegram
+
+            return Telegram(self._rpc, config)
+        if channel == "discord":
+            logger.info("Enabling rpc.discord ...")
+            from freqtrade.rpc.discord import Discord
+
+            return Discord(self._rpc, config)
+        if channel == "webhook":
+            logger.info("Enabling rpc.webhook ...")
+            from freqtrade.rpc.webhook import Webhook
+
+            return Webhook(self._rpc, config)
+        return None
+
+    def _register_notification_modules(self, config: Config) -> None:
+        """Register enabled notification RPC modules (telegram, discord, webhook)."""
+        for channel in ("telegram", "discord", "webhook"):
+            if mod := self._build_notification_module(channel, config):
+                self._register(mod)
+
+    def get_active_notification_channels(self) -> list[str]:
+        """Return the names of currently active notification RPC modules."""
+        with self._lock:
+            return [
+                mod.name
+                for mod in self.registered_modules
+                if mod.name in NOTIFICATION_MODULE_NAMES
+            ]
+
+    def _register_single_notification_channel(self, channel: str, config: Config) -> None:
+        try:
+            if mod := self._build_notification_module(channel, config):
+                self._register(mod)
+        except Exception:
+            logger.exception(f"Failed to reload rpc.{channel}")
+
+    def reload_notifications(self, config: Config) -> list[str]:
+        """
+        Thread-safely reload ONLY notification RPC modules (telegram, discord, webhook)
+        without disturbing api_server or other non-notification modules.
+        """
+        with self._reload_lock:
+            with self._lock:
+                old_mods = [
+                    mod for mod in self.registered_modules if mod.name in NOTIFICATION_MODULE_NAMES
+                ]
+                self.registered_modules = [
+                    mod
+                    for mod in self.registered_modules
+                    if mod.name not in NOTIFICATION_MODULE_NAMES
+                ]
+                old_queues = {
+                    mod.name: self._queues.pop(mod.name)
+                    for mod in old_mods
+                    if mod.name in self._queues
+                }
+                old_workers = {
+                    mod.name: self._workers.pop(mod.name)
+                    for mod in old_mods
+                    if mod.name in self._workers
+                }
+
+            self._stop_selected_workers(old_queues, old_workers)
+            for mod in old_mods:
+                logger.info(f"Cleaning up rpc.{mod.name} ...")
+                try:
+                    mod.cleanup()
+                except Exception:
+                    logger.exception(f"Exception while cleaning up rpc.{mod.name}")
+
+            for channel in ("telegram", "discord", "webhook"):
+                self._register_single_notification_channel(channel, config)
+
+            return self.get_active_notification_channels()
+
     def _register(self, mod: RPCHandler) -> None:
         """
         Register a rpc module.
         Modules using a queue get a dedicated worker thread, so slow handlers
         (e.g. a slow webhook endpoint) don't block the bot.
         """
-        self.registered_modules.append(mod)
-        if mod._use_queue:
-            q: Queue[RPCSendMsg | None] = Queue()
-            worker = Thread(
-                target=self._worker, args=(mod, q), name=f"FTRPC-{mod.name}", daemon=True
-            )
-            self._queues[mod.name] = q
-            self._workers[mod.name] = worker
-            worker.start()
+        with self._lock:
+            if mod._use_queue:
+                q: Queue[RPCSendMsg | None] = Queue()
+                worker = Thread(
+                    target=self._worker, args=(mod, q), name=f"FTRPC-{mod.name}", daemon=True
+                )
+                self._queues[mod.name] = q
+                self._workers[mod.name] = worker
+                worker.start()
+            self.registered_modules.append(mod)
 
     def _worker(self, mod: RPCHandler, q: "Queue[RPCSendMsg | None]") -> None:
         """Deliver queued messages to the given module until the stop sentinel (None) is received"""
@@ -91,9 +171,17 @@ class RPCManager:
         except Exception:
             logger.exception(f"Exception occurred within RPC module {mod.name}")
 
-    def _dispatch(self, mod: RPCHandler, msg: RPCSendMsg) -> None:
-        """Send a message to a module - either queued or directly."""
-        if q := self._queues.get(mod.name):
+    def _dispatch_snapshot(
+        self,
+        mod: RPCHandler,
+        q: "Queue[RPCSendMsg | None] | None",
+        msg: RPCSendMsg,
+    ) -> None:
+        """Send a message to a module using an atomically snapshotted queue reference."""
+        if mod._use_queue:
+            if q is None:
+                logger.debug("Skipping message for detached queued RPC module %s", mod.name)
+                return
             # Shallow copy - handlers may modify the message, and it's shared across threads.
             q.put(msg.copy())
             if (size := q.qsize()) > 0 and size % 100 == 0:
@@ -102,12 +190,24 @@ class RPCManager:
         else:
             self._deliver(mod, msg)
 
+    def _dispatch(self, mod: RPCHandler, msg: RPCSendMsg) -> None:
+        """Send a message to a module - either queued or directly."""
+        with self._lock:
+            q = self._queues.get(mod.name)
+        self._dispatch_snapshot(mod, q, msg)
+
+    def _snapshot_modules(self) -> list[tuple[RPCHandler, "Queue[RPCSendMsg | None] | None"]]:
+        with self._lock:
+            return [(mod, self._queues.get(mod.name)) for mod in self.registered_modules]
+
     def flush(self) -> None:
         """
         Block until all queued messages have been processed.
         Only used in tests.
         """
-        for q in self._queues.values():
+        with self._lock:
+            queues = list(self._queues.values())
+        for q in queues:
             q.join()
 
     @staticmethod
@@ -127,19 +227,23 @@ class RPCManager:
         q.put(None)
         return discarded
 
-    def _stop_workers(self) -> None:
+    def _stop_selected_workers(
+        self,
+        queues: dict[str, Queue[RPCSendMsg | None]],
+        workers: dict[str, Thread],
+    ) -> None:
         """
-        Stop all worker threads after delivering pending messages.
+        Stop selected worker threads after delivering pending messages.
         Waits at most 10 seconds in total for pending messages - afterwards, remaining
         messages are discarded and the message currently being sent gets another 10 seconds.
         """
-        for q in self._queues.values():
+        for q in queues.values():
             q.put(None)
         deadline = time.monotonic() + 10
-        for name, worker in self._workers.items():
+        for name, worker in workers.items():
             worker.join(timeout=max(deadline - time.monotonic(), 0))
             if worker.is_alive():
-                discarded = self._discard_pending(self._queues[name])
+                discarded = self._discard_pending(queues[name])
                 logger.warning(
                     f"RPC module {name} did not finish sending pending messages - "
                     f"discarding {discarded} messages."
@@ -148,18 +252,35 @@ class RPCManager:
                 worker.join(timeout=10)
                 if worker.is_alive():
                     logger.warning(f"RPC module {name} is still sending - cleaning up anyway.")
-        self._queues = {}
-        self._workers = {}
+
+    def _stop_workers(self) -> None:
+        """Stop all worker threads after delivering pending messages."""
+        with self._lock:
+            queues = self._queues
+            workers = self._workers
+            self._queues = {}
+            self._workers = {}
+        self._stop_selected_workers(queues, workers)
 
     def cleanup(self) -> None:
         """Stops all enabled rpc modules"""
         logger.info("Cleaning up rpc modules ...")
-        self._stop_workers()
-        while self.registered_modules:
-            mod = self.registered_modules.pop()
-            logger.info(f"Cleaning up rpc.{mod.name} ...")
-            mod.cleanup()
-            del mod
+        with self._reload_lock:
+            with self._lock:
+                old_queues = self._queues
+                old_workers = self._workers
+                old_mods = list(reversed(self.registered_modules))
+                self._queues = {}
+                self._workers = {}
+                self.registered_modules = []
+            self._stop_selected_workers(old_queues, old_workers)
+            for mod in old_mods:
+                logger.info(f"Cleaning up rpc.{mod.name} ...")
+                try:
+                    mod.cleanup()
+                except Exception:
+                    logger.exception(f"Exception while cleaning up rpc.{mod.name}")
+                del mod
 
     def send_msg(self, msg: RPCSendMsg) -> None:
         """
@@ -172,19 +293,20 @@ class RPCManager:
         """
         if msg.get("type") not in NO_ECHO_MESSAGES:
             logger.info(f"Sending rpc message: {msg}")
-        for mod in self.registered_modules:
+        for mod, q in self._snapshot_modules():
             logger.debug("Forwarding message to rpc.%s", mod.name)
-            self._dispatch(mod, msg)
+            self._dispatch_snapshot(mod, q, msg)
 
     def process_msg_queue(self, queue: deque) -> None:
         """Process all messages in the queue."""
         while queue:
             msg = queue.popleft()
             logger.info(f"Sending rpc strategy_msg: {msg}")
-            for mod in self.registered_modules:
+            for mod, q in self._snapshot_modules():
                 if mod._config.get(mod.name, {}).get("allow_custom_messages", False):
-                    self._dispatch(
+                    self._dispatch_snapshot(
                         mod,
+                        q,
                         {
                             "type": RPCMessageType.STRATEGY_MSG,
                             "msg": msg,

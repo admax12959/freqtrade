@@ -122,9 +122,20 @@ target/
 
 docker-compose-*.yml
 
-# Local LLM master key and audit sqlite
+# Local secrets, environment files, LLM master key, and audit/runtime data
+.env
+.env.*
+*.env
+!*.env.example
+*.key
+*.pem
+*.p12
 user_data/.llm_master.key
 user_data/llm_audit.sqlite*
+user_data/tradesv3*.sqlite*
+user_data/logs/
+user_data/data/
+user_data/config*.json
 
 # Track LLM UI dist and default Binance Perps prompt/strategy/example config
 !freqtrade/llm/ui/dist/

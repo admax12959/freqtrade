@@ -24,6 +24,8 @@ from pandas import DataFrame
 
 from freqtrade.enums import CandleType, RunMode
 from freqtrade.exchange import timeframe_to_seconds
+from freqtrade.llm.council import DEFAULT_MAX_ENTRY_DRIFT_BPS, check_entry_drift_bps
+from freqtrade.llm.types import CouncilDecision
 from freqtrade.persistence import Trade
 from freqtrade.rpc.approval import resolve_pair_min_notional, resolve_tradable_margin
 from freqtrade.rpc.brief_protocol import (
@@ -80,7 +82,7 @@ class QwenBinancePerpsStrategy(IStrategy):
 
     @property
     def protections(self) -> list[dict[str, Any]]:
-        """Conservative per-pair and global circuit breakers for 5m perpetuals."""
+        """Per-pair protections (global account drawdown is owned solely by LLM HaltEvaluator)."""
         return [
             {
                 "method": "CooldownPeriod",
@@ -93,14 +95,12 @@ class QwenBinancePerpsStrategy(IStrategy):
                 "stop_duration_candles": 12,
                 "only_per_pair": True,
             },
-            {
-                "method": "MaxDrawdown",
-                "lookback_period_candles": 48,
-                "trade_limit": 2,
-                "stop_duration_candles": 24,
-                "max_allowed_drawdown": 0.08,
-            },
         ]
+
+    def bot_loop_start(self, current_time: datetime, **kwargs) -> None:
+        """Clear per-tick immutable decision cache on every bot loop iteration."""
+        self._tick_cache_active = True
+        self._tick_decision_cache: dict[str, tuple[Any, CouncilDecision | None, int | None]] = {}
 
     def _log_once(self, key: tuple[Any, ...], level: int, msg: str, *args: Any) -> None:
         """Emit a log entry once per unique key (bounded FIFO dict) to prevent 5s tick log spam."""
@@ -433,13 +433,61 @@ class QwenBinancePerpsStrategy(IStrategy):
             return None
         return _df_last_candle_ts(df)
 
-    def _get_llm_decision(self, pair: str) -> tuple[Any, int | None]:
+    def _is_llm_in_flight(self, pair: str, candle_ts: int | None) -> bool:
+        if not self.dp or candle_ts is None:
+            return False
+        checker = getattr(self.dp, "is_llm_in_flight", None)
+        return bool(callable(checker) and checker(pair, candle_ts) is True)
+
+    def _is_llm_entry_halted(self) -> bool:
+        if not self.dp:
+            return False
+        checker = getattr(self.dp, "is_llm_entry_halted", None)
+        return bool(callable(checker) and checker() is True)
+
+    def _get_tick_council_decision(
+        self, pair: str
+    ) -> tuple[Any, CouncilDecision | None, int | None]:
+        """Return (LLMDecision, CouncilDecision | None, candle_ts) cached per tick.
+
+        NEVER caches PENDING_IN_FLIGHT so fresh results are visible immediately on the next tick.
+        """
+        use_cache = bool(getattr(self, "_tick_cache_active", False))
+        cache: dict[str, tuple[Any, CouncilDecision | None, int | None]] | None = getattr(
+            self, "_tick_decision_cache", None
+        )
+        if use_cache and cache is not None and pair in cache:
+            return cache[pair]
+
         candle_ts = self._latest_candle_ts(pair)
+        in_flight = self._is_llm_in_flight(pair, candle_ts)
         if candle_ts is not None:
             dec = self.dp.get_llm_decision(pair, expected_candle_ts=candle_ts)
         else:
             dec = self.dp.get_llm_decision(pair)
+
+        raw_council = (
+            self.dp.get_llm_council_decision(pair)
+            if self.dp and hasattr(self.dp, "get_llm_council_decision")
+            else None
+        )
+        council_dec = raw_council if isinstance(raw_council, CouncilDecision) else None
+        result = (dec, council_dec, candle_ts)
+        if use_cache and cache is not None and not in_flight:
+            cache[pair] = result
+        return result
+
+    def _get_llm_decision(self, pair: str) -> tuple[Any, int | None]:
+        dec, _council_dec, candle_ts = self._get_tick_council_decision(pair)
         return dec, candle_ts
+
+    def _max_entry_drift_bps(self) -> float:
+        raw = self.config.get("llm", {}).get("max_entry_drift_bps", DEFAULT_MAX_ENTRY_DRIFT_BPS)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_MAX_ENTRY_DRIFT_BPS
+        return val if math.isfinite(val) and val >= 0.0 else DEFAULT_MAX_ENTRY_DRIFT_BPS
 
     def _exchange_floors_leverage(self) -> bool:
         exchange = getattr(self.dp, "_exchange", None) if self.dp else None
@@ -715,10 +763,14 @@ class QwenBinancePerpsStrategy(IStrategy):
             return False
 
         dec: Any | None = None
+        council_dec: CouncilDecision | None = None
         candle_ts = self._latest_candle_ts(pair)
         if self.config.get("llm", {}).get("enabled", False):
-            dec, candle_ts = self._get_llm_decision(pair)
+            dec, council_dec, candle_ts = self._get_tick_council_decision(pair)
             if not dec.is_actionable:
+                if self._is_llm_in_flight(pair, candle_ts):
+                    # First-tick silent defer while inference is still running
+                    return False
                 self._log_once(
                     ("entry_degraded", pair, side, candle_ts, dec.candle_ts, dec.error_class.value),
                     logging.INFO,
@@ -762,6 +814,32 @@ class QwenBinancePerpsStrategy(IStrategy):
                     ref_price=rate,
                 )
                 return False
+            if council_dec is not None and council_dec.ref_price is not None:
+                max_drift = self._max_entry_drift_bps()
+                drift_ok, drift_bps = check_entry_drift_bps(
+                    rate, council_dec.ref_price, max_drift
+                )
+                if not drift_ok:
+                    self._log_once(
+                        ("entry_drift_blocked", pair, side, candle_ts, dec.trace_id),
+                        logging.INFO,
+                        "Entry gate blocked by price drift: pair=%s side=%s rate=%s ref_price=%s "
+                        "drift_bps=%s max_drift_bps=%.1f",
+                        pair,
+                        side,
+                        rate,
+                        council_dec.ref_price,
+                        drift_bps,
+                        max_drift,
+                    )
+                    self._record_gate_once(
+                        dec.trace_id,
+                        gate_outcome="blocked",
+                        was_entry_candidate=True,
+                        candidate_side=side,
+                        ref_price=rate,
+                    )
+                    return False
 
         sig, created = self._submit_manual_entry_brief(
             pair=pair,
@@ -770,6 +848,7 @@ class QwenBinancePerpsStrategy(IStrategy):
             tag_str=tag_str,
             side=side,
             dec=dec,
+            council_dec=council_dec,
             candle_ts=candle_ts,
         )
         if created and dec is not None and dec.trace_id:
@@ -801,6 +880,7 @@ class QwenBinancePerpsStrategy(IStrategy):
         tag_str: str,
         side: str,
         dec: Any | None,
+        council_dec: CouncilDecision | None = None,
         candle_ts: int | None = None,
     ) -> tuple[Any | None, bool]:
         mgr = self.dp.get_approval_manager() if self.dp else None
@@ -865,29 +945,33 @@ class QwenBinancePerpsStrategy(IStrategy):
             f"硬止损 {self.stoploss:.1%} (交易所 STOP_MARKET)",
         ]
         try:
-            return mgr.submit_signal(
-                kind="entry",
-                pair=pair,
-                side=side,
-                ref_price=rate,
-                stake_amount=est_stake,
-                leverage=est_lev,
-                notional=notional,
-                stoploss_price=sl_price,
-                take_profit_price=tp_price,
-                timeframe=self.timeframe,
-                entry_tag=tag_str,
-                confidence=dec.confidence if dec is not None else None,
-                risk_scale=dec.risk_scale if dec is not None else None,
-                trace_id=dec.trace_id if dec is not None else "",
-                available_margin=brief_avail,
-                min_notional=min_notional,
-                strategy_name=type(self).__name__,
-                situation_metrics=self._build_situation_metrics(pair),
-                assessment_points=assess_points,
-                risk_warnings=risk_warnings,
-                retreat_plan=retreat_plan,
-            )
+            submit_kwargs: dict[str, Any] = {
+                "kind": "entry",
+                "pair": pair,
+                "side": side,
+                "ref_price": rate,
+                "stake_amount": est_stake,
+                "leverage": est_lev,
+                "notional": notional,
+                "stoploss_price": sl_price,
+                "take_profit_price": tp_price,
+                "timeframe": self.timeframe,
+                "entry_tag": tag_str,
+                "confidence": dec.confidence if dec is not None else None,
+                "risk_scale": dec.risk_scale if dec is not None else None,
+                "trace_id": dec.trace_id if dec is not None else "",
+                "available_margin": brief_avail,
+                "min_notional": min_notional,
+                "strategy_name": type(self).__name__,
+                "situation_metrics": self._build_situation_metrics(pair),
+                "assessment_points": assess_points,
+                "risk_warnings": risk_warnings,
+                "retreat_plan": retreat_plan,
+            }
+            if council_dec is not None:
+                submit_kwargs["run_id"] = council_dec.run_id
+                submit_kwargs["binding_epoch"] = council_dec.binding_epoch
+            return mgr.submit_signal(**submit_kwargs)
         except Exception:
             logger.exception("Failed to submit entry signal for manual approval")
             return None, False
@@ -909,6 +993,17 @@ class QwenBinancePerpsStrategy(IStrategy):
         if runmode_val is not None and runmode_val not in ("live", "dry_run"):
             return True
 
+        # Fast early-exit optimization when persistent LLM entry halt latch is active
+        if self._is_llm_entry_halted():
+            self._log_once(
+                ("entry_halted", pair, side),
+                logging.WARNING,
+                "Entry gate fast-rejected by persistent LLM halt latch: pair=%s side=%s",
+                pair,
+                side,
+            )
+            return False
+
         if self.config.get("manual_approval_required", False):
             return self._confirm_manual_entry(
                 pair=pair,
@@ -921,8 +1016,11 @@ class QwenBinancePerpsStrategy(IStrategy):
         if not self.dp or not self.config.get("llm", {}).get("enabled", False):
             return True
 
-        dec, candle_ts = self._get_llm_decision(pair)
+        dec, council_dec, candle_ts = self._get_tick_council_decision(pair)
         if not dec.is_actionable:
+            if self._is_llm_in_flight(pair, candle_ts):
+                # First-tick silent defer while inference is still in-flight
+                return False
             self._log_once(
                 ("auto_degraded", pair, side, candle_ts, dec.candle_ts, dec.error_class.value),
                 logging.INFO,
@@ -946,6 +1044,23 @@ class QwenBinancePerpsStrategy(IStrategy):
 
         expected_action = "long" if side == "long" else "short"
         approved = dec.action == expected_action and dec.confidence >= self.min_llm_confidence
+        if approved and council_dec is not None and council_dec.ref_price is not None:
+            max_drift = self._max_entry_drift_bps()
+            drift_ok, drift_bps = check_entry_drift_bps(rate, council_dec.ref_price, max_drift)
+            if not drift_ok:
+                self._log_once(
+                    ("auto_drift_blocked", pair, side, candle_ts, dec.trace_id),
+                    logging.INFO,
+                    "Auto entry gate blocked by price drift: pair=%s side=%s rate=%s "
+                    "ref_price=%s drift_bps=%s max_drift_bps=%.1f",
+                    pair,
+                    side,
+                    rate,
+                    council_dec.ref_price,
+                    drift_bps,
+                    max_drift,
+                )
+                approved = False
         self._log_once(
             ("auto_gate", pair, side, candle_ts, dec.trace_id, approved),
             logging.INFO,
@@ -1017,7 +1132,10 @@ class QwenBinancePerpsStrategy(IStrategy):
                 else round(stake_amount * lev, 4)
             )
             llm_on = bool(self.dp and self.config.get("llm", {}).get("enabled", False))
-            dec = self._get_llm_decision(pair)[0] if llm_on else None
+            dec, exit_council_dec, _ = (
+                self._get_tick_council_decision(pair) if llm_on else (None, None, None)
+            )
+            is_llm_exit = reason_str == "llm_risk_exit"
             assess_points = [
                 dec.reason
                 if dec is not None and dec.is_actionable and dec.reason
@@ -1039,28 +1157,32 @@ class QwenBinancePerpsStrategy(IStrategy):
                 expires_at=est_expires,
             )
             try:
-                sig, created = mgr.submit_signal(
-                    kind="exit",
-                    pair=pair,
-                    side=side,
-                    trade_id=int(trade_id) if trade_id is not None else None,
-                    ref_price=rate,
-                    stake_amount=stake_amount,
-                    leverage=lev,
-                    notional=notional,
-                    stoploss_price=getattr(trade, "stop_loss", None),
-                    timeframe=self.timeframe,
-                    entry_tag=reason_str or "auto_exit",
-                    confidence=dec.confidence if dec is not None and dec.is_actionable else None,
-                    risk_scale=dec.risk_scale if dec is not None and dec.is_actionable else None,
-                    trace_id=dec.trace_id if dec is not None else "",
-                    available_margin=self._get_free_margin(),
-                    strategy_name=type(self).__name__,
-                    situation_metrics=self._build_situation_metrics(pair),
-                    assessment_points=assess_points,
-                    risk_warnings=risk_warnings,
-                    retreat_plan=exit_retreat,
-                )
+                exit_submit_kwargs: dict[str, Any] = {
+                    "kind": "exit",
+                    "pair": pair,
+                    "side": side,
+                    "trade_id": int(trade_id) if trade_id is not None else None,
+                    "ref_price": rate,
+                    "stake_amount": stake_amount,
+                    "leverage": lev,
+                    "notional": notional,
+                    "stoploss_price": getattr(trade, "stop_loss", None),
+                    "timeframe": self.timeframe,
+                    "entry_tag": reason_str or "auto_exit",
+                    "confidence": dec.confidence if dec is not None and dec.is_actionable else None,
+                    "risk_scale": dec.risk_scale if dec is not None and dec.is_actionable else None,
+                    "trace_id": (dec.trace_id if is_llm_exit and dec is not None else ""),
+                    "available_margin": self._get_free_margin(),
+                    "strategy_name": type(self).__name__,
+                    "situation_metrics": self._build_situation_metrics(pair),
+                    "assessment_points": assess_points,
+                    "risk_warnings": risk_warnings,
+                    "retreat_plan": exit_retreat,
+                }
+                if is_llm_exit and exit_council_dec is not None:
+                    exit_submit_kwargs["run_id"] = exit_council_dec.run_id
+                    exit_submit_kwargs["binding_epoch"] = exit_council_dec.binding_epoch
+                sig, created = mgr.submit_signal(**exit_submit_kwargs)
                 if created:
                     logger.info(
                         "Auto exit intercepted for manual approval: pair=%s trade_id=%s "

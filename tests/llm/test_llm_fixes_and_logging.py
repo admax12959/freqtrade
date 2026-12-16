@@ -1429,3 +1429,131 @@ def test_exchange_set_leverage_rounding_and_bot_link_trade_uses_signal_trace(
     )
     bot._link_llm_trade("BNB/USDT:USDT", trade_no_trace, pos_adjust=False)  # type: ignore[arg-type]
     bot.llm.link_trade.assert_not_called()
+
+
+def test_dataprovider_in_flight_cas_halt_and_cloudpickle_roundtrip():
+    import cloudpickle
+
+    cfg = {
+        "runmode": RunMode.LIVE,
+        "timeframe": "5m",
+        "candle_type_def": CandleType.FUTURES,
+        "llm": {"enabled": True, "decision_ttl_secs": 300},
+    }
+    dp = DataProvider(cfg, exchange=None)
+
+    # Job-id Compare-And-Delete prevents older job from clearing newer job's marker
+    dp.mark_llm_in_flight("BTC/USDT:USDT", 1000, "job-1", binding_epoch=1, deadline=9e12)
+    assert dp.is_llm_in_flight("BTC/USDT:USDT", 1000) is True
+    dp.mark_llm_in_flight("BTC/USDT:USDT", 1000, "job-2", binding_epoch=2, deadline=9e12)
+    assert dp.clear_llm_in_flight("BTC/USDT:USDT", 1000, "job-1") is False
+    assert dp.is_llm_in_flight("BTC/USDT:USDT", 1000) is True
+    assert dp.clear_llm_in_flight("BTC/USDT:USDT", 1000, "job-2") is True
+    assert dp.is_llm_in_flight("BTC/USDT:USDT", 1000) is False
+
+    # Halt checker with non-picklable lock closure still survives cloudpickle.dumps/loads
+    import threading
+
+    non_picklable_lock = threading.Lock()
+    dp.set_llm_halt_checker(lambda: non_picklable_lock.locked() or True)
+    assert dp.is_llm_entry_halted() is True
+
+    raw = cloudpickle.dumps(dp)
+    restored = cloudpickle.loads(raw)
+    assert restored.is_llm_entry_halted() is False
+    restored.mark_llm_in_flight("ETH/USDT:USDT", 2000, "job-3", binding_epoch=1, deadline=9e12)
+    assert restored.is_llm_in_flight("ETH/USDT:USDT", 2000) is True
+
+
+def test_strategy_protections_tick_cache_in_flight_halt_and_drift_guard():
+    from freqtrade.llm.types import AgentMode, CouncilDecision, LLMAction
+
+    StrategyCls = _load_strategy_cls()
+    cfg = {
+        "exchange": {"name": "binance"},
+        "trading_mode": "futures",
+        "timeframe": "5m",
+        "stake_currency": "USDT",
+        "llm": {"enabled": True, "max_entry_drift_bps": 35.0},
+    }
+    strat = StrategyCls(cfg)
+
+    # Native MaxDrawdown (8%) removed; CooldownPeriod & StoplossGuard retained
+    methods = [p["method"] for p in strat.protections]
+    assert "MaxDrawdown" not in methods
+    assert "CooldownPeriod" in methods
+    assert "StoplossGuard" in methods
+
+    now = datetime.now(UTC)
+    df = _make_ohlcv(now)
+    candle_ts = int(df.iloc[-1]["date"].timestamp())
+    dp = MagicMock()
+    dp.runmode = RunMode.LIVE
+    dp._exchange = SimpleNamespace(_ft_has={"floor_leverage": True}, markets={})
+    dp.get_analyzed_dataframe.return_value = (df, now)
+    dp.is_llm_entry_halted.return_value = False
+    dp.is_llm_in_flight.return_value = False
+    strat.dp = dp
+
+    # Halt early-exit skips LLM reads entirely
+    dp.is_llm_entry_halted.return_value = True
+    assert (
+        strat.confirm_trade_entry(
+            "BTC/USDT:USDT", "limit", 0.01, 43700.0, "GTC", now, "ta", "short"
+        )
+        is False
+    )
+    assert dp.get_llm_decision.call_count == 0
+    dp.is_llm_entry_halted.return_value = False
+
+    # PENDING_IN_FLIGHT silently defers without recording degraded or caching
+    strat.bot_loop_start(now)
+    dp.is_llm_in_flight.return_value = True
+    dp.get_llm_decision.return_value = _make_decision(
+        candle_ts=candle_ts, is_actionable=False, error_class=ErrorClass.UNAVAILABLE
+    )
+    dp.get_llm_council_decision.return_value = None
+    assert (
+        strat.confirm_trade_entry(
+            "BTC/USDT:USDT", "limit", 0.01, 43700.0, "GTC", now, "ta", "short"
+        )
+        is False
+    )
+    assert dp.record_llm_gate_outcome.call_count == 0
+
+    # Once inference finishes in same tick, NOT cached as PENDING_IN_FLIGHT -> sees fresh decision
+    dp.is_llm_in_flight.return_value = False
+    dp.get_llm_decision.return_value = _make_decision(
+        candle_ts=candle_ts, action="short", confidence=0.8, risk_scale=0.7
+    )
+    dp.get_llm_council_decision.return_value = CouncilDecision(
+        run_id="run-1",
+        agent_mode=AgentMode.MULTI,
+        binding_epoch=3,
+        machine_verdict=LLMAction.SHORT,
+        final_confidence=0.8,
+        final_risk_scale=0.7,
+        reason_code="APPROVED",
+        reviewer_trace_id="trace-abc",
+        ref_price=43700.0,
+    )
+    # Drift > 35 bps (44000 vs 43700 = ~68.6 bps) -> blocked
+    assert (
+        strat.confirm_trade_entry(
+            "BTC/USDT:USDT", "limit", 0.01, 44000.0, "GTC", now, "ta", "short"
+        )
+        is False
+    )
+    # Within 35 bps -> approved, and tick cache serves same decision to leverage()
+    dp.get_llm_decision.reset_mock()
+    assert (
+        strat.confirm_trade_entry(
+            "BTC/USDT:USDT", "limit", 0.01, 43710.0, "GTC", now, "ta", "short"
+        )
+        is True
+    )
+    assert dp.get_llm_decision.call_count == 0
+    # Next tick clears cache
+    strat.bot_loop_start(now + timedelta(seconds=5))
+    strat.leverage("BTC/USDT:USDT", now, 43710.0, 1.0, 20.0, "ta", "short")
+    assert dp.get_llm_decision.call_count == 1

@@ -6,6 +6,8 @@ Common Interface for bot and strategy to access data.
 """
 
 import logging
+import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -26,7 +28,7 @@ from freqtrade.enums import CandleType, MarginMode, RPCMessageType, RunMode, Tra
 from freqtrade.exceptions import ExchangeError, OperationalException
 from freqtrade.exchange import Exchange, timeframe_to_prev_date, timeframe_to_seconds
 from freqtrade.exchange.exchange_types import FundingRate, OrderBook
-from freqtrade.llm.types import ErrorClass, LLMDecision
+from freqtrade.llm.types import CouncilDecision, ErrorClass, LLMDecision
 from freqtrade.misc import append_candles_to_dataframe
 from freqtrade.rpc import RPCManager
 from freqtrade.rpc.rpc_types import RPCAnalyzedDFMsg
@@ -82,10 +84,14 @@ class DataProvider:
         self.external_data_enabled = len(self.producers) > 0
         # Lock-free copy-on-write snapshot store (pickle-safe for Hyperopt/Backtesting).
         self.__llm_decisions: dict[str, LLMDecision] = {}
+        self.__llm_council_decisions: dict[str, CouncilDecision] = {}
         self.__llm_ttl_secs: float = float(
             self._config.get("llm", {}).get("decision_ttl_secs", 300.0)
         )
         self.__llm_gate_recorder: Callable[..., None] | None = None
+        self.__llm_halt_checker: Callable[[], bool] | None = None
+        self._llm_in_flight: dict[tuple[str, int], tuple[str, int, float]] = {}
+        self._llm_in_flight_lock = threading.Lock()
         self.__approval_manager: Any | None = None
 
     def _set_dataframe_max_index(self, pair: str, limit_index: int):
@@ -848,11 +854,24 @@ class DataProvider:
     # --- Native LLM Snapshot Seam (O(1) lock-free CoW, pickle-safe) ---
 
     def __getstate__(self) -> dict[str, Any]:
-        """Strip non-picklable live LLM/approval callbacks when DataProvider is serialized."""
+        """Strip non-picklable live LLM/approval callbacks and locks when serialized."""
         state = self.__dict__.copy()
         state["_DataProvider__llm_gate_recorder"] = None
+        state["_DataProvider__llm_halt_checker"] = None
         state["_DataProvider__approval_manager"] = None
+        state["_llm_in_flight_lock"] = None
         return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        if self.__dict__.get("_llm_in_flight_lock") is None:
+            self._llm_in_flight_lock = threading.Lock()
+        if self.__dict__.get("_llm_in_flight") is None:
+            self._llm_in_flight = {}
+        if "_DataProvider__llm_council_decisions" not in self.__dict__:
+            self.__llm_council_decisions = {}
+        if "_DataProvider__llm_halt_checker" not in self.__dict__:
+            self.__llm_halt_checker = None
 
     def _set_approval_manager(self, manager: Any | None) -> None:
         self.__approval_manager = manager
@@ -866,6 +885,93 @@ class DataProvider:
 
     def _set_llm_gate_recorder(self, recorder: Callable[..., None] | None) -> None:
         self.__llm_gate_recorder = recorder
+
+    def set_llm_halt_checker(self, checker: Callable[[], bool] | None) -> None:
+        """Attach runtime halt-latch checker callback (stripped on pickle/cloudpickle)."""
+        self.__llm_halt_checker = checker
+
+    def _set_llm_halt_checker(self, checker: Callable[[], bool] | None) -> None:
+        self.set_llm_halt_checker(checker)
+
+    def is_llm_entry_halted(self) -> bool:
+        """Return True if persistent LLM entry halt latch is active (fail-closed on error)."""
+        checker = self.__llm_halt_checker
+        if checker is None:
+            return False
+        try:
+            return bool(checker())
+        except Exception:
+            logger.warning("LLM halt checker raised exception; failing closed.", exc_info=True)
+            return True
+
+    def mark_llm_in_flight(
+        self,
+        pair: str,
+        candle_ts: int | None,
+        job_id: str,
+        binding_epoch: int,
+        deadline: float | None = None,
+    ) -> None:
+        """Register an in-flight inference job for (pair, candle_ts)."""
+        if candle_ts is None:
+            return
+        eff_deadline = (
+            float(deadline) if deadline is not None else (time.monotonic() + self.__llm_ttl_secs)
+        )
+        with self._llm_in_flight_lock:
+            self._llm_in_flight[(pair, int(candle_ts))] = (
+                str(job_id),
+                int(binding_epoch),
+                eff_deadline,
+            )
+
+    def clear_llm_in_flight(
+        self,
+        pair: str,
+        candle_ts: int | None,
+        job_id: str,
+    ) -> bool:
+        """Compare-And-Delete in-flight marker only when stored job_id matches."""
+        if candle_ts is None:
+            return False
+        key = (pair, int(candle_ts))
+        with self._llm_in_flight_lock:
+            cur = self._llm_in_flight.get(key)
+            if cur is not None and cur[0] == str(job_id):
+                self._llm_in_flight.pop(key, None)
+                return True
+            return False
+
+    def is_llm_in_flight(
+        self,
+        pair: str,
+        candle_ts: int | None,
+        *,
+        now_mono: float | None = None,
+    ) -> bool:
+        """Return True iff an unexpired inference job is active for (pair, candle_ts)."""
+        if candle_ts is None:
+            return False
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        key = (pair, int(candle_ts))
+        with self._llm_in_flight_lock:
+            cur = self._llm_in_flight.get(key)
+            if cur is None:
+                return False
+            if now > cur[2]:
+                self._llm_in_flight.pop(key, None)
+                return False
+            return True
+
+    def _set_llm_council_decision(self, pair: str, decision: CouncilDecision) -> None:
+        """Atomically replace council decision snapshot map (CoW, lock-free read)."""
+        self.__llm_council_decisions = {**self.__llm_council_decisions, pair: decision}
+
+    def get_llm_council_decision(self, pair: str) -> CouncilDecision | None:
+        """Return latest immutable CouncilDecision for `pair` in O(1)."""
+        if self.runmode not in (RunMode.LIVE, RunMode.DRY_RUN):
+            return None
+        return self.__llm_council_decisions.get(pair)
 
     def _set_llm_decision(self, pair: str, decision: LLMDecision) -> None:
         """Atomically replace snapshot map so readers and picklers never need a Lock."""

@@ -1,15 +1,18 @@
 """Freqtrade is the main module of this bot. It contains the FreqtradeBot class."""
 
+import json
 import logging
+import math
 import traceback
 from copy import deepcopy
 from datetime import UTC, datetime, time, timedelta
 from math import floor, isclose
 from threading import Lock
-from time import sleep
+from time import monotonic, sleep
 from typing import Any, NamedTuple
 
 from cachetools import TTLCache
+from sqlalchemy import select
 
 from freqtrade import constants
 from freqtrade.configuration import remove_exchange_credentials, validate_config_consistency
@@ -43,7 +46,13 @@ from freqtrade.exchange import (
 )
 from freqtrade.exchange.exchange_types import CcxtOrder
 from freqtrade.leverage.liquidation_price import update_liquidation_prices
+from freqtrade.llm.halt import resolve_baseline_capital
 from freqtrade.llm.manager import LLMManager
+from freqtrade.llm.types import (
+    AccountPnLSnapshot,
+    ReconciliationBatchDTO,
+    TradeOutcomeRecord,
+)
 from freqtrade.misc import safe_value_fallback, safe_value_fallback2
 from freqtrade.mixins import LoggingMixin
 from freqtrade.persistence import Order, PairLocks, Trade, init_db
@@ -153,6 +162,8 @@ class FreqtradeBot(LoggingMixin):
 
             # Pre-initialize optional subsystems before RPCManager starts API/Telegram threads
             self.llm: LLMManager | None = None
+            self._llm_last_snapshot_mono: float = 0.0
+            self._llm_last_reconcile_mono: float = 0.0
             self.approval_manager: SignalApprovalManager = SignalApprovalManager(self.config)
 
             # RPC runs in separate threads, can start handling external commands just after
@@ -187,6 +198,14 @@ class FreqtradeBot(LoggingMixin):
                 and self.config.get("runmode") in TRADE_MODES
             ):
                 self.llm = LLMManager(self.config, self.dataprovider, rpc=self.rpc)
+                self.dataprovider.set_llm_halt_checker(self.llm.is_entry_halted)
+                self.llm.set_void_entries_callback(
+                    self.approval_manager.void_pending_entries_on_halt
+                )
+                self.approval_manager.attach_decision_run_callbacks(
+                    on_submitted=self._on_approval_signal_submitted,
+                    on_terminal=self._on_approval_signal_terminal,
+                )
 
             logger.info("Starting initial pairlist refresh")
             with MeasureTime(
@@ -252,6 +271,628 @@ class FreqtradeBot(LoggingMixin):
             # Graceful shutdown in case of failed initialization.
             self.cleanup()
             raise e from e
+
+    def _on_approval_signal_submitted(self, run_id: str, signal_id: str) -> None:
+        if self.llm is not None and run_id:
+            self.llm.store.update_decision_run_approval(
+                run_id,
+                signal_id,
+                human_decision="pending",
+            )
+
+    def _on_approval_signal_terminal(
+        self, run_id: str, human_decision: str, signal_id: str | None
+    ) -> None:
+        if self.llm is not None and (run_id or signal_id):
+            self.llm.store.update_decision_run_human_decision(
+                run_id,
+                human_decision,
+                approval_signal_id=signal_id,
+            )
+
+    @staticmethod
+    def _extract_positive_ticker_price(ticker: dict[str, Any]) -> float | None:
+        info = ticker.get("info")
+        candidates: list[Any] = [
+            info.get("markPrice") if isinstance(info, dict) else None,
+            ticker.get("mark"),
+            ticker.get("last"),
+            ticker.get("close"),
+            info.get("lastPrice") if isinstance(info, dict) else None,
+        ]
+        for cand in candidates:
+            if cand is None or isinstance(cand, bool):
+                continue
+            try:
+                px = float(cand)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(px) and px > 0.0:
+                return px
+        return None
+
+    def _resolve_open_trade_mark_price(self, pair: str, now_ms: float) -> tuple[float | None, str]:
+        """Resolve fresh (<= 60s) mark/ticker price for conservative MtM accounting."""
+        ticker: dict[str, Any] | None = None
+        try:
+            fetch_ticker = getattr(self.exchange, "fetch_ticker", None)
+            if callable(fetch_ticker):
+                raw = fetch_ticker(pair)
+                if isinstance(raw, dict):
+                    ticker = raw
+        except Exception as exc:
+            logger.debug("LLM MtM snapshot fetch_ticker failed for %s: %s", pair, exc)
+            return None, f"ticker_error:{pair}"
+
+        if not ticker:
+            return None, f"ticker_missing:{pair}"
+
+        raw_ts = ticker.get("timestamp")
+        if raw_ts is not None and not isinstance(raw_ts, bool):
+            try:
+                ts_ms = float(raw_ts)
+                if math.isfinite(ts_ms) and ts_ms > 0 and (now_ms - ts_ms) > 60_000.0:
+                    return None, f"mark_price_stale:{pair}"
+            except (TypeError, ValueError):
+                logger.debug("Non-numeric ticker timestamp for %s", pair)
+
+        px = self._extract_positive_ticker_price(ticker)
+        if px is not None:
+            return px, ""
+        return None, f"mark_price_missing:{pair}"
+
+    def _compute_open_trades_mtm(
+        self, open_trades: list[Trade], now_ms: float
+    ) -> tuple[float, bool, str]:
+        open_total_profit = 0.0
+        is_degraded = False
+        degraded_reason = ""
+        for ot in open_trades:
+            mark_price, reason = self._resolve_open_trade_mark_price(ot.pair, now_ms)
+            if mark_price is None:
+                is_degraded = True
+                degraded_reason = degraded_reason or reason
+                continue
+            try:
+                tp = float(ot.calculate_profit(mark_price).total_profit)
+                if math.isfinite(tp):
+                    open_total_profit += tp
+                else:
+                    is_degraded = True
+                    degraded_reason = degraded_reason or f"non_finite_profit:{ot.pair}"
+            except Exception as exc:
+                logger.debug("LLM MtM calculate_profit failed for %s: %s", ot.pair, exc)
+                is_degraded = True
+                degraded_reason = degraded_reason or f"profit_calc_error:{ot.pair}"
+        return open_total_profit, is_degraded, degraded_reason
+
+    def _query_closed_trades_since_active_epoch(
+        self, closed_trades_all: list[Trade]
+    ) -> list[dict[str, Any]]:
+        cutoff_utc: datetime | None = None
+        active_epoch = (
+            getattr(self.llm.halt_evaluator, "_active_epoch", None)
+            if self.llm is not None
+            else None
+        )
+        if active_epoch is not None and active_epoch.created_at:
+            try:
+                parsed = datetime.fromisoformat(str(active_epoch.created_at))
+                cutoff_utc = (
+                    parsed.replace(tzinfo=UTC)
+                    if parsed.tzinfo is None
+                    else parsed.astimezone(UTC)
+                )
+            except ValueError:
+                cutoff_utc = None
+
+        if cutoff_utc is not None:
+            epoch_closed = list(
+                Trade.session.scalars(
+                    select(Trade).where(
+                        Trade.is_open.is_(False),
+                        Trade.close_date >= cutoff_utc.replace(tzinfo=None),
+                    )
+                ).all()
+            )
+        else:
+            epoch_closed = list(closed_trades_all)
+
+        epoch_closed.sort(
+            key=lambda t: (
+                t.close_date_utc or datetime.min.replace(tzinfo=UTC),
+                int(t.id or 0),
+            )
+        )
+        return [
+            {
+                "trade_id": int(t.id),
+                "close_date_utc": t.close_date_utc.isoformat() if t.close_date_utc else None,
+                "close_profit_abs": (
+                    float(t.close_profit_abs) if t.close_profit_abs is not None else None
+                ),
+                "is_open": bool(t.is_open),
+            }
+            for t in epoch_closed
+            if t.id is not None
+        ]
+
+    def build_llm_account_snapshot(self) -> AccountPnLSnapshot:
+        """Build immutable conservative MtM AccountPnLSnapshot via main-thread Trade ORM."""
+        now_utc = datetime.now(UTC)
+        now_ms = now_utc.timestamp() * 1000.0
+
+        closed_trades_all = list(
+            Trade.session.scalars(select(Trade).where(Trade.is_open.is_(False))).all()
+        )
+        realized_cum_pnl = sum(
+            float(ct.close_profit_abs)
+            for ct in closed_trades_all
+            if ct.close_profit_abs is not None and math.isfinite(float(ct.close_profit_abs))
+        )
+
+        open_trades = list(
+            Trade.session.scalars(select(Trade).where(Trade.is_open.is_(True))).all()
+        )
+        open_total_profit, is_degraded, degraded_reason = self._compute_open_trades_mtm(
+            open_trades, now_ms
+        )
+        closed_payload = self._query_closed_trades_since_active_epoch(closed_trades_all)
+
+        wallets_total: float | None = None
+        try:
+            stake_currency = str(self.config.get("stake_currency") or "USDT")
+            raw_total = self.wallets.get_total(stake_currency)
+            if raw_total is not None and math.isfinite(float(raw_total)):
+                wallets_total = float(raw_total)
+        except Exception:
+            logger.debug("LLM snapshot wallets.get_total unavailable", exc_info=True)
+
+        baseline_cap = resolve_baseline_capital(
+            self.config,
+            wallets_total=wallets_total,
+        )
+        total_mtm_pnl = realized_cum_pnl + open_total_profit
+
+        return AccountPnLSnapshot(
+            ts_utc=now_utc.isoformat(),
+            is_degraded=is_degraded,
+            degraded_reason=degraded_reason,
+            realized_cum_pnl=round(realized_cum_pnl, 8),
+            open_total_profit=round(open_total_profit, 8),
+            total_mtm_pnl=round(total_mtm_pnl, 8),
+            closed_trades_since_epoch=closed_payload,
+            has_open_trades=bool(open_trades),
+            computed_baseline_capital=baseline_cap,
+        )
+
+    def _llm_push_account_snapshot(self, *, on_trade_close: bool = False) -> None:
+        if self.llm is None:
+            return
+        try:
+            snapshot = self.build_llm_account_snapshot()
+            self.llm.on_account_snapshot(snapshot, on_trade_close=on_trade_close)
+            self._llm_last_snapshot_mono = monotonic()
+        except Exception:
+            logger.warning("LLM main-thread AccountPnLSnapshot push failed.", exc_info=True)
+
+    @staticmethod
+    def _compute_trade_mfe_mae(trade: Trade) -> tuple[float | None, float | None]:
+        open_rate = float(trade.open_rate or 0.0)
+        if open_rate <= 0.0:
+            return None, None
+        max_r = float(trade.max_rate) if trade.max_rate is not None else open_rate
+        min_r = float(trade.min_rate) if trade.min_rate is not None else open_rate
+        if trade.is_short:
+            mfe = ((open_rate - min_r) / open_rate) * 100.0
+            mae = ((open_rate - max_r) / open_rate) * 100.0
+        else:
+            mfe = ((max_r - open_rate) / open_rate) * 100.0
+            mae = ((min_r - open_rate) / open_rate) * 100.0
+        return round(mfe, 4), round(mae, 4)
+
+    def _build_trade_outcome_record(
+        self,
+        trade: Trade,
+        custom_map: dict[int, dict[str, Any]],
+    ) -> TradeOutcomeRecord:
+        mfe_pct, mae_pct = self._compute_trade_mfe_mae(trade)
+        orders_payload: list[dict[str, Any]] = []
+        entry_seen = False
+        for order in trade.orders:
+            if not order.order_id:
+                continue
+            is_sl = bool(order.ft_order_side == "stoploss")
+            is_entry = bool(order.ft_order_side == trade.entry_side)
+            if is_sl:
+                ev_type = "stoploss"
+            elif is_entry:
+                ev_type = "pos_adjust" if entry_seen else "entry"
+                entry_seen = True
+            elif str(order.ft_order_tag or "") == "force_exit":
+                ev_type = "force_exit"
+            elif trade.is_open:
+                ev_type = "partial_exit"
+            else:
+                ev_type = "exit"
+            o_dt = getattr(order, "order_filled_utc", None) or getattr(
+                order, "order_date_utc", None
+            )
+            ts_str = o_dt.isoformat() if o_dt is not None else datetime.now(UTC).isoformat()
+            orders_payload.append(
+                {
+                    "order_id": str(order.order_id),
+                    "event_type": ev_type,
+                    "quant_enter_tag": str(order.ft_order_tag or trade.enter_tag or "")
+                    if is_entry
+                    else "",
+                    "exit_reason": str(order.ft_order_tag or trade.exit_reason or "")
+                    if not is_entry
+                    else "",
+                    "ts_utc": ts_str,
+                }
+            )
+        return TradeOutcomeRecord(
+            trade_id=int(trade.id),
+            quant_strategy=str(trade.strategy or self.strategy.get_strategy_name()),
+            is_open=bool(trade.is_open),
+            is_short=bool(trade.is_short),
+            close_profit_abs=(
+                float(trade.close_profit_abs) if trade.close_profit_abs is not None else None
+            ),
+            close_profit=float(trade.close_profit) if trade.close_profit is not None else None,
+            mfe_pct=mfe_pct,
+            mae_pct=mae_pct,
+            closed_at_utc=trade.close_date_utc.isoformat() if trade.close_date_utc else None,
+            orders=orders_payload,
+            custom_attribution=custom_map.get(int(trade.id)),
+        )
+
+    def _llm_run_reconciliation(self) -> None:
+        if self.llm is None:
+            return
+        try:
+            state = self.llm.store.get_runtime_state()
+            last_ts_raw = state.get("last_reconciled_close_ts")
+            open_trades = list(
+                Trade.session.scalars(select(Trade).where(Trade.is_open.is_(True))).all()
+            )
+            if last_ts_raw:
+                try:
+                    parsed = datetime.fromisoformat(str(last_ts_raw))
+                    cutoff_utc = (
+                        parsed.replace(tzinfo=UTC)
+                        if parsed.tzinfo is None
+                        else parsed.astimezone(UTC)
+                    )
+                    closed_trades = list(
+                        Trade.session.scalars(
+                            select(Trade).where(
+                                Trade.is_open.is_(False),
+                                Trade.close_date >= cutoff_utc.replace(tzinfo=None),
+                            )
+                        ).all()
+                    )
+                except ValueError:
+                    closed_trades = list(
+                        Trade.session.scalars(select(Trade).where(Trade.is_open.is_(False))).all()
+                    )
+            else:
+                closed_trades = list(
+                    Trade.session.scalars(select(Trade).where(Trade.is_open.is_(False))).all()
+                )
+
+            trade_ids = [int(t.id) for t in (*open_trades, *closed_trades) if t.id is not None]
+            custom_map: dict[int, dict[str, Any]] = {}
+            if trade_ids:
+                cd_rows = Trade.session.scalars(
+                    select(_CustomData).where(
+                        _CustomData.ft_trade_id.in_(trade_ids),
+                        _CustomData.cd_key == "llm_attribution",
+                    )
+                ).all()
+                for row in cd_rows:
+                    if row.ft_trade_id is None:
+                        continue
+                    try:
+                        loaded = json.loads(row.cd_value)
+                        if isinstance(loaded, dict):
+                            custom_map[int(row.ft_trade_id)] = loaded
+                    except Exception:
+                        logger.debug(
+                            "Failed decoding llm_attribution custom_data for trade_id=%s",
+                            row.ft_trade_id,
+                        )
+
+            open_records = [
+                self._build_trade_outcome_record(t, custom_map)
+                for t in open_trades
+                if t.id is not None
+            ]
+            closed_records = [
+                self._build_trade_outcome_record(t, custom_map)
+                for t in closed_trades
+                if t.id is not None
+            ]
+            max_closed_ts: str | None = None
+            for rec in closed_records:
+                if rec.closed_at_utc and (
+                    max_closed_ts is None or rec.closed_at_utc > max_closed_ts
+                ):
+                    max_closed_ts = rec.closed_at_utc
+
+            batch = ReconciliationBatchDTO(
+                open_trades=open_records,
+                closed_trades=closed_records,
+                max_closed_ts_utc=max_closed_ts,
+            )
+            self.llm.reconcile_order_attributions(batch)
+            self._llm_last_reconcile_mono = monotonic()
+        except Exception:
+            logger.warning("LLM main-thread segmented reconciliation failed.", exc_info=True)
+
+    def _resolve_approved_entry_ids(self, tag_str: str) -> tuple[str | None, str | None]:
+        mgr = getattr(self, "approval_manager", None)
+        sig = (
+            mgr.get_signal_for_token(tag_str)
+            if mgr is not None and hasattr(mgr, "get_signal_for_token")
+            else None
+        )
+        run_id = sig.run_id if sig is not None else None
+        trace_id = (sig.trace_id or None) if sig is not None else None
+        if not run_id and self.llm is not None:
+            sig_id = tag_str.split(":", 1)[1].strip().upper()
+            dr = self.llm.store.get_decision_run_by_approval(sig_id)
+            if dr is not None:
+                run_id = str(dr.get("run_id") or "") or None
+                trace_id = trace_id or (str(dr.get("reviewer_trace_id") or "") or None)
+        return run_id, trace_id
+
+    def _resolve_entry_llm_attribution(
+        self,
+        *,
+        pair: str,
+        enter_tag: str | None,
+        pos_adjust: bool,
+        llm_run_id: str | None,
+        llm_trigger_source: str | None,
+    ) -> tuple[str | None, str | None, str]:
+        """Resolve authoritative (run_id, trace_id, trigger_source) for entry/pos_adjust."""
+        tag_str = str(enter_tag or "").strip()
+        mode_val = (
+            self.llm.agent_mode.value
+            if self.llm is not None and hasattr(self.llm, "agent_mode")
+            else "single"
+        )
+        llm_src = "llm_council" if mode_val == "multi" else "llm_single"
+
+        if llm_run_id:
+            _, trace_id = (
+                self._resolve_approved_entry_ids(tag_str)
+                if tag_str.startswith("approved:")
+                else (None, None)
+            )
+            if not trace_id and hasattr(self.dataprovider, "get_llm_council_decision"):
+                c_dec = self.dataprovider.get_llm_council_decision(pair)
+                if c_dec is not None and c_dec.run_id == llm_run_id:
+                    trace_id = c_dec.reviewer_trace_id
+            return llm_run_id, trace_id, llm_trigger_source or llm_src
+
+        if tag_str.startswith("approved:"):
+            run_id, trace_id = self._resolve_approved_entry_ids(tag_str)
+            return run_id, trace_id, llm_trigger_source or "human_approval"
+
+        if pos_adjust:
+            return None, None, llm_trigger_source or "strategy_ta"
+
+        if llm_trigger_source == "human_force":
+            return None, None, "human_force"
+
+        if self.llm is not None:
+            c_dec = (
+                self.dataprovider.get_llm_council_decision(pair)
+                if hasattr(self.dataprovider, "get_llm_council_decision")
+                else None
+            )
+            l_dec = self.dataprovider._get_all_llm_decisions().get(pair)
+            run_id = c_dec.run_id if c_dec is not None else None
+            trace_id = (c_dec.reviewer_trace_id if c_dec is not None else None) or (
+                l_dec.trace_id if l_dec is not None else None
+            )
+            if run_id or trace_id:
+                c_mode = c_dec.agent_mode.value if c_dec is not None else mode_val
+                src = "llm_council" if c_mode == "multi" else "llm_single"
+                return run_id, trace_id, llm_trigger_source or src
+
+        return None, None, llm_trigger_source or "strategy_ta"
+
+    def _finalize_pos_adjust_entry(self, trade: Trade, order_status: str | None) -> Trade:
+        if order_status == "closed":
+            logger.info(f"DCA order closed, trade should be up to date: {trade}")
+            return self.cancel_stoploss_on_exchange(trade)
+        logger.info(f"DCA order {order_status}, will wait for resolution: {trade}")
+        return trade
+
+    def _is_entry_blocked_by_llm_halt(self, pair: str, mode: EntryExecuteMode) -> bool:
+        if self.llm is None or mode not in ("initial", "pos_adjust", "replace"):
+            return False
+        with self.llm.halt_lock:
+            halted = self.llm.is_entry_halted()
+        if halted:
+            logger.warning(
+                "Base execute_entry blocked by persistent LLM halt latch: pair=%s mode=%s",
+                pair,
+                mode,
+            )
+        return halted
+
+    def _prepare_and_commit_entry_with_llm_pointer(
+        self,
+        *,
+        pair: str,
+        trade: Trade,
+        order_obj: Order,
+        enter_tag: str | None,
+        pos_adjust: bool,
+        llm_run_id: str | None,
+        llm_trigger_source: str | None,
+    ) -> None:
+        resolved_run_id: str | None = None
+        resolved_trace_id: str | None = None
+        resolved_trigger_source: str = "strategy_ta"
+        if self.llm is not None:
+            (
+                resolved_run_id,
+                resolved_trace_id,
+                resolved_trigger_source,
+            ) = self._resolve_entry_llm_attribution(
+                pair=pair,
+                enter_tag=enter_tag,
+                pos_adjust=pos_adjust,
+                llm_run_id=llm_run_id,
+                llm_trigger_source=llm_trigger_source,
+            )
+            if resolved_run_id:
+                Trade.session.flush()
+                if trade.id is not None:
+                    self._upsert_trade_llm_custom_data_same_tx(
+                        trade_id=int(trade.id),
+                        order_id=str(order_obj.order_id),
+                        run_id=resolved_run_id,
+                        pos_adjust=pos_adjust,
+                    )
+
+        Trade.commit()
+
+        if self.llm is not None and trade.id is not None:
+            self.llm.record_order_attribution(
+                {
+                    "trade_id": int(trade.id),
+                    "order_id": str(order_obj.order_id),
+                    "event_type": "pos_adjust" if pos_adjust else "entry",
+                    "trigger_source": resolved_trigger_source,
+                    "run_id": resolved_run_id,
+                    "trace_id": resolved_trace_id,
+                    "quant_enter_tag": str(enter_tag or ""),
+                    "exit_reason": "",
+                    "ts_utc": datetime.now(UTC).isoformat(),
+                }
+            )
+
+    def _record_exit_llm_attribution(
+        self,
+        *,
+        trade: Trade,
+        order_obj: Order,
+        exit_check: ExitCheckTuple,
+        exit_reason: str | None,
+        sub_trade_amt: float | None,
+        llm_run_id: str | None,
+        llm_trace_id: str | None,
+        llm_trigger_source: str | None,
+    ) -> None:
+        if self.llm is None or trade.id is None:
+            return
+        if exit_check.exit_type in (
+            ExitType.STOP_LOSS,
+            ExitType.TRAILING_STOP_LOSS,
+            ExitType.STOPLOSS_ON_EXCHANGE,
+        ):
+            ev_type = "stoploss"
+            trig_src = llm_trigger_source or "exchange_stoploss"
+            attr_run_id: str | None = None
+            attr_trace_id: str | None = None
+        elif exit_check.exit_type == ExitType.FORCE_EXIT:
+            ev_type = "force_exit"
+            trig_src = llm_trigger_source or "human_force"
+            attr_run_id = llm_run_id
+            attr_trace_id = llm_trace_id
+        else:
+            ev_type = "partial_exit" if sub_trade_amt else "exit"
+            if llm_trigger_source:
+                trig_src = llm_trigger_source
+                attr_run_id = llm_run_id
+                attr_trace_id = llm_trace_id
+            elif str(exit_reason or "") == "llm_risk_exit":
+                c_dec = (
+                    self.dataprovider.get_llm_council_decision(trade.pair)
+                    if hasattr(self.dataprovider, "get_llm_council_decision")
+                    else None
+                )
+                trig_src = "llm_single"
+                attr_run_id = c_dec.run_id if c_dec is not None else None
+                attr_trace_id = c_dec.reviewer_trace_id if c_dec is not None else None
+            else:
+                trig_src = "strategy_ta"
+                attr_run_id = None
+                attr_trace_id = None
+        self.llm.record_order_attribution(
+            {
+                "trade_id": int(trade.id),
+                "order_id": str(order_obj.order_id),
+                "event_type": ev_type,
+                "trigger_source": trig_src,
+                "run_id": attr_run_id,
+                "trace_id": attr_trace_id,
+                "quant_enter_tag": "",
+                "exit_reason": str(exit_reason or ""),
+                "ts_utc": datetime.now(UTC).isoformat(),
+            }
+        )
+        if not trade.is_open:
+            self._llm_push_account_snapshot(on_trade_close=True)
+
+    def _upsert_trade_llm_custom_data_same_tx(
+        self,
+        *,
+        trade_id: int,
+        order_id: str,
+        run_id: str,
+        pos_adjust: bool,
+    ) -> None:
+        """Upsert trade_custom_data['llm_attribution'] on Trade.session within the same tx."""
+        existing = Trade.session.scalars(
+            select(_CustomData).where(
+                _CustomData.ft_trade_id == trade_id,
+                _CustomData.cd_key == "llm_attribution",
+            )
+        ).first()
+        payload: dict[str, Any] = {}
+        if existing is not None:
+            try:
+                loaded = json.loads(existing.cd_value)
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except Exception:
+                payload = {}
+        order_runs = payload.get("llm_order_runs")
+        if not isinstance(order_runs, dict):
+            order_runs = {}
+        order_runs[str(order_id)] = run_id
+        if not pos_adjust or not payload.get("entry_run_id"):
+            payload["entry_run_id"] = run_id
+        payload["quant_strategy"] = self.strategy.get_strategy_name()
+        payload["agent_mode"] = (
+            self.llm.agent_mode.value
+            if self.llm is not None and hasattr(self.llm, "agent_mode")
+            else "single"
+        )
+        payload["llm_order_runs"] = order_runs
+        serialized = json.dumps(payload, sort_keys=True)
+        if existing is not None:
+            existing.cd_type = "dict"
+            existing.cd_value = serialized
+            existing.updated_at = dt_now()
+        else:
+            Trade.session.add(
+                _CustomData(
+                    ft_trade_id=trade_id,
+                    cd_key="llm_attribution",
+                    cd_type="dict",
+                    cd_value=serialized,
+                    created_at=dt_now(),
+                )
+            )
 
     def _link_llm_trade(self, pair: str, trade: Trade, pos_adjust: bool) -> None:
         if self.llm is not None and not pos_adjust and trade.id is not None:
@@ -346,6 +987,9 @@ class FreqtradeBot(LoggingMixin):
         self.startup_update_open_orders()
         self.update_all_liquidation_prices()
         self.update_funding_fees()
+        if self.llm is not None:
+            self._llm_run_reconciliation()
+            self._llm_push_account_snapshot(on_trade_close=False)
 
     def validate_informative_candle_types(self) -> None:
         """
@@ -436,6 +1080,12 @@ class FreqtradeBot(LoggingMixin):
             self.enter_positions(free_trade_slots)
         self._schedule.run_pending()
         Trade.commit()
+        if self.llm is not None:
+            now_mono = monotonic()
+            if (now_mono - self._llm_last_snapshot_mono) >= 5.0:
+                self._llm_push_account_snapshot(on_trade_close=False)
+            if (now_mono - self._llm_last_reconcile_mono) >= 60.0:
+                self._llm_run_reconciliation()
         # Custom data commits on every write - so ending a read session is safe.
         _CustomData.session.rollback()
         self.rpc.process_msg_queue(self.dataprovider._msg_queue)
@@ -1146,6 +1796,8 @@ class FreqtradeBot(LoggingMixin):
         trade: Trade | None = None,
         mode: EntryExecuteMode = "initial",
         leverage_: float | None = None,
+        llm_run_id: str | None = None,
+        llm_trigger_source: str | None = None,
     ) -> bool:
         """
         Executes an entry for the given pair
@@ -1205,6 +1857,9 @@ class FreqtradeBot(LoggingMixin):
             return False
 
         if trade and self.handle_similar_open_order(trade, enter_limit_requested, amount, side):
+            return False
+
+        if self._is_entry_blocked_by_llm_halt(pair, mode):
             return False
 
         order = self.exchange.create_order(
@@ -1312,7 +1967,15 @@ class FreqtradeBot(LoggingMixin):
         trade.orders.append(order_obj)
         trade.recalc_trade_from_orders()
         Trade.session.add(trade)
-        Trade.commit()
+        self._prepare_and_commit_entry_with_llm_pointer(
+            pair=pair,
+            trade=trade,
+            order_obj=order_obj,
+            enter_tag=enter_tag,
+            pos_adjust=pos_adjust,
+            llm_run_id=llm_run_id,
+            llm_trigger_source=llm_trigger_source,
+        )
 
         self._link_llm_trade(pair, trade, pos_adjust)
 
@@ -1322,11 +1985,7 @@ class FreqtradeBot(LoggingMixin):
         self._notify_enter(trade, order_obj, order_type, sub_trade=pos_adjust)
 
         if pos_adjust:
-            if order_status == "closed":
-                logger.info(f"DCA order closed, trade should be up to date: {trade}")
-                trade = self.cancel_stoploss_on_exchange(trade)
-            else:
-                logger.info(f"DCA order {order_status}, will wait for resolution: {trade}")
+            trade = self._finalize_pos_adjust_entry(trade, order_status)
 
         # Update fees if order is non-opened
         if order_status in constants.NON_OPEN_EXCHANGE_STATES:
@@ -1747,8 +2406,24 @@ class FreqtradeBot(LoggingMixin):
             # We check if stoploss order is fulfilled
             if stoploss_order and stoploss_order["status"] in ("closed", "triggered"):
                 trade.exit_reason = ExitType.STOPLOSS_ON_EXCHANGE.value
+                if self.llm is not None and trade.id is not None and slo.order_id:
+                    self.llm.record_order_attribution(
+                        {
+                            "trade_id": int(trade.id),
+                            "order_id": str(slo.order_id),
+                            "event_type": "stoploss",
+                            "trigger_source": "exchange_stoploss",
+                            "run_id": None,
+                            "trace_id": None,
+                            "quant_enter_tag": "",
+                            "exit_reason": ExitType.STOPLOSS_ON_EXCHANGE.value,
+                            "ts_utc": datetime.now(UTC).isoformat(),
+                        }
+                    )
                 self._notify_exit(trade, "stoploss", True)
                 self.handle_protections(trade.pair, trade.trade_direction)
+                if self.llm is not None and not trade.is_open:
+                    self._llm_push_account_snapshot(on_trade_close=True)
                 return True
 
         if (
@@ -2347,6 +3022,9 @@ class FreqtradeBot(LoggingMixin):
         ordertype: str | None = None,
         sub_trade_amt: float | None = None,
         skip_custom_exit_price: bool = False,
+        llm_run_id: str | None = None,
+        llm_trace_id: str | None = None,
+        llm_trigger_source: str | None = None,
     ) -> bool:
         """
         Executes a trade exit for the given trade and limit
@@ -2498,6 +3176,16 @@ class FreqtradeBot(LoggingMixin):
         if order.get("status", "unknown") in ("closed", "expired"):
             self.update_trade_state(trade, order_obj.order_id, order)
         Trade.commit()
+        self._record_exit_llm_attribution(
+            trade=trade,
+            order_obj=order_obj,
+            exit_check=exit_check,
+            exit_reason=exit_reason,
+            sub_trade_amt=sub_trade_amt,
+            llm_run_id=llm_run_id,
+            llm_trace_id=llm_trace_id,
+            llm_trigger_source=llm_trigger_source,
+        )
 
         return True
 
@@ -2677,6 +3365,47 @@ class FreqtradeBot(LoggingMixin):
 
         trade = self._update_trade_after_fill(trade, order_obj, send_msg)
         Trade.commit()
+
+        if self.llm is not None and trade.id is not None:
+            if stoploss_order and order_obj.status in ("closed", "triggered"):
+                self.llm.record_order_attribution(
+                    {
+                        "trade_id": int(trade.id),
+                        "order_id": str(order_obj.order_id),
+                        "event_type": "stoploss",
+                        "trigger_source": "exchange_stoploss",
+                        "run_id": None,
+                        "trace_id": None,
+                        "quant_enter_tag": "",
+                        "exit_reason": str(
+                            trade.exit_reason or ExitType.STOPLOSS_ON_EXCHANGE.value
+                        ),
+                        "ts_utc": datetime.now(UTC).isoformat(),
+                    }
+                )
+            elif (
+                order_obj.ft_order_side == trade.exit_side
+                and order_obj.status in constants.NON_OPEN_EXCHANGE_STATES
+                and order_obj.safe_filled > 0
+                and trade.is_open
+            ):
+                # Limit partial_exit fill (non-LLM exit keeps run_id=None)
+                tag = str(order_obj.ft_order_tag or "")
+                self.llm.record_order_attribution(
+                    {
+                        "trade_id": int(trade.id),
+                        "order_id": str(order_obj.order_id),
+                        "event_type": "partial_exit",
+                        "trigger_source": "human_force" if tag == "force_exit" else "strategy_ta",
+                        "run_id": None,
+                        "trace_id": None,
+                        "quant_enter_tag": "",
+                        "exit_reason": tag or str(trade.exit_reason or ""),
+                        "ts_utc": datetime.now(UTC).isoformat(),
+                    }
+                )
+            if not trade.is_open:
+                self._llm_push_account_snapshot(on_trade_close=True)
 
         self.order_close_notify(trade, order_obj, stoploss_order, send_msg)
 

@@ -1025,6 +1025,9 @@ class RPC:
         ordertype: str | None,
         amount: float | None = None,
         price: float | None = None,
+        *,
+        run_id: str | None = None,
+        trace_id: str | None = None,
     ) -> bool:
         # Check if there is there are open orders
         for oo in trade.open_orders:
@@ -1067,7 +1070,11 @@ class RPC:
 
         approval_mgr = getattr(self._freqtrade, "approval_manager", None)
         exit_permit = (
-            approval_mgr.authorize_force_exit(trade.id)
+            approval_mgr.authorize_force_exit(
+                trade.id,
+                run_id=run_id,
+                trace_id=trace_id,
+            )
             if approval_mgr is not None and trade.id is not None
             else None
         )
@@ -1079,6 +1086,9 @@ class RPC:
                 ordertype=order_type,
                 sub_trade_amt=sub_amount,
                 skip_custom_exit_price=price is not None and ordertype == "limit",
+                llm_run_id=run_id,
+                llm_trace_id=trace_id,
+                llm_trigger_source="human_approval" if (run_id or trace_id) else "human_force",
             )
         finally:
             if approval_mgr is not None and exit_permit is not None:
@@ -1093,6 +1103,8 @@ class RPC:
         *,
         amount: float | None = None,
         price: float | None = None,
+        run_id: str | None = None,
+        trace_id: str | None = None,
     ) -> dict[str, str]:
         """
         Handler for forceexit <id>.
@@ -1106,7 +1118,9 @@ class RPC:
             if trade_id == "all":
                 # Execute exit for all open orders
                 for trade in Trade.get_open_trades():
-                    self.__exec_force_exit(trade, ordertype)
+                    self.__exec_force_exit(
+                        trade, ordertype, run_id=run_id, trace_id=trace_id
+                    )
                 Trade.commit()
                 self._freqtrade.wallets.update()
                 return {"result": "Created exit orders for all open trades."}
@@ -1126,7 +1140,9 @@ class RPC:
                 logger.warning("force_exit: Invalid argument received")
                 raise RPCException("invalid argument")
 
-            result = self.__exec_force_exit(trade, ordertype, amount, price)
+            result = self.__exec_force_exit(
+                trade, ordertype, amount, price, run_id=run_id, trace_id=trace_id
+            )
             Trade.commit()
             self._freqtrade.wallets.update()
             if not result:
@@ -1167,6 +1183,31 @@ class RPC:
             raise RPCException(
                 f"Wrong pair selected. Only pairs with stake-currency {stake_currency} allowed."
             )
+
+        # Fast-fail precheck when persistent LLM entry halt latch is active
+        llm = getattr(self._freqtrade, "llm", None)
+        if llm is not None and llm.is_entry_halted():
+            raise RPCException(
+                "账户处于 LLM 持久化停机锁存状态, 禁止开仓或加仓, 请先人工审查恢复。"
+            )
+
+    def _prepare_force_entry_attribution(
+        self,
+        pair: str,
+        order_side: SignalDirection,
+        enter_tag: str | None,
+    ) -> tuple[Any | None, str | None, str | None, str]:
+        approval_mgr = getattr(self._freqtrade, "approval_manager", None)
+        force_permit: str | None = None
+        llm_run_id: str | None = None
+        llm_trigger_source = "human_force"
+        if enter_tag and enter_tag.startswith("approved:"):
+            llm_trigger_source = "human_approval"
+            if approval_mgr is not None and hasattr(approval_mgr, "get_run_id_for_token"):
+                llm_run_id = approval_mgr.get_run_id_for_token(enter_tag)
+        elif approval_mgr is not None:
+            force_permit = approval_mgr.authorize_force_entry(pair, order_side.value)
+        return approval_mgr, force_permit, llm_run_id, llm_trigger_source
 
     def _rpc_force_entry(
         self,
@@ -1218,10 +1259,9 @@ class RPC:
             order_type = self._freqtrade.strategy.order_types.get(
                 "force_entry", self._freqtrade.strategy.order_types["entry"]
             )
-        approval_mgr = getattr(self._freqtrade, "approval_manager", None)
-        force_permit: str | None = None
-        if approval_mgr is not None and not (enter_tag and enter_tag.startswith("approved:")):
-            force_permit = approval_mgr.authorize_force_entry(pair, order_side.value)
+        approval_mgr, force_permit, llm_run_id, llm_trigger_source = (
+            self._prepare_force_entry_attribution(pair, order_side, enter_tag)
+        )
         try:
             with self._freqtrade._exit_lock:
                 if self._freqtrade.execute_entry(
@@ -1234,6 +1274,8 @@ class RPC:
                     enter_tag=enter_tag,
                     leverage_=leverage,
                     mode="pos_adjust" if trade else "initial",
+                    llm_run_id=llm_run_id,
+                    llm_trigger_source=llm_trigger_source,
                 ):
                     Trade.commit()
                     trade = Trade.get_trades([Trade.is_open.is_(True), Trade.pair == pair]).first()
@@ -1865,16 +1907,55 @@ class RPC:
             raise RPCException("LLM 模块未启用或正在初始化中。")
         return llm.get_status().model_dump()
 
-    def _rpc_llm_health(self) -> dict[str, Any]:
+    def _rpc_llm_health(self, role: str | None = None) -> dict[str, Any]:
         llm = getattr(self._freqtrade, "llm", None)
         if llm is None:
             raise RPCException("LLM 模块未启用或正在初始化中。")
-        return llm.probe_active_provider_sync()
+        rev_res = llm.probe_active_provider_sync(role=role)
+        if role is None:
+            mode_val = getattr(getattr(llm, "agent_mode", None), "value", "single")
+            if mode_val == "multi":
+                cri_res = llm.probe_active_provider_sync(role="critic")
+                return {
+                    **rev_res,
+                    "ok": bool(rev_res.get("ok")) and bool(cri_res.get("ok")),
+                    "roles": {
+                        "reviewer": rev_res,
+                        "critic": cri_res,
+                    },
+                }
+        return rev_res
 
     def _rpc_llm_reload(self) -> dict[str, Any]:
         llm = getattr(self._freqtrade, "llm", None)
         if llm is None:
             raise RPCException("LLM 模块未启用或正在初始化中。")
+        if hasattr(llm, "reload_runtime_state"):
+            state = llm.reload_runtime_state()
+            bindings = state.get("bindings") or {}
+            rev = next(
+                (rb for r, rb in bindings.items() if getattr(r, "value", str(r)) == "reviewer"),
+                None,
+            )
+            mode_obj = state.get("agent_mode")
+            return {
+                "status": "ok",
+                "agent_mode": getattr(mode_obj, "value", str(mode_obj or "single")),
+                "binding_epoch": int(state.get("binding_epoch") or 1),
+                "active_provider": rev.provider.name if rev else None,
+                "active_model": rev.provider.model if rev else None,
+                "active_prompt": f"{rev.prompt.profile}@{rev.prompt.version}" if rev else None,
+                "prompt_hash": rev.prompt.prompt_hash if rev else None,
+                "bindings": {
+                    getattr(r, "value", str(r)): {
+                        "provider": rb.provider.name,
+                        "model": rb.provider.model,
+                        "prompt": f"{rb.prompt.profile}@{rb.prompt.version}",
+                        "prompt_hash": rb.prompt.prompt_hash,
+                    }
+                    for r, rb in bindings.items()
+                },
+            }
         prov, prompt = llm.reload_active_state()
         return {
             "status": "ok",

@@ -1903,3 +1903,128 @@ def test_unified_min_notional_resolver_all_pairs_and_min_stake_execution(
     assert strat_mgr.get_pending() == []
 
 
+def test_approval_halt_cas_epoch_drift_void_and_exit_propagation():
+    cfg = {
+        "manual_approval_required": True,
+        "approval_ttl_secs": 300,
+        "approval_cooldown_secs": 60,
+        "timeframe": "5m",
+        "llm": {"max_entry_drift_bps": 35.0},
+    }
+    mgr = SignalApprovalManager(cfg)
+    submitted_calls: list[tuple[str, str]] = []
+    terminal_calls: list[tuple[str, str, str | None]] = []
+    mgr.attach_decision_run_callbacks(
+        on_submitted=lambda r, s: submitted_calls.append((r, s)),
+        on_terminal=lambda r, d, s: terminal_calls.append((r, d, s)),
+    )
+
+    sig_entry, created = mgr.submit_signal(
+        kind="entry",
+        pair="BTC/USDT:USDT",
+        side="long",
+        ref_price=10000.0,
+        stake_amount=20.0,
+        leverage=2.0,
+        trace_id="tr-entry",
+        run_id="run-entry-1",
+        binding_epoch=2,
+    )
+    assert created is True and sig_entry is not None
+    assert submitted_calls == [("run-entry-1", sig_entry.id)]
+
+    sig_exit, created_ex = mgr.submit_signal(
+        kind="exit",
+        pair="BTC/USDT:USDT",
+        side="long",
+        trade_id=77,
+        ref_price=10050.0,
+        stake_amount=20.0,
+        leverage=2.0,
+        trace_id="tr-exit",
+        run_id="run-exit-1",
+        binding_epoch=2,
+    )
+    assert created_ex is True and sig_exit is not None
+
+    fake_llm = SimpleNamespace(
+        halt_lock=threading.RLock(),
+        current_binding_epoch=2,
+        is_entry_halted=lambda: True,
+    )
+    fake_rpc = MagicMock()
+    fake_rpc._freqtrade = SimpleNamespace(
+        llm=fake_llm,
+        wallets=SimpleNamespace(get_free=lambda _: 100.0),
+        exchange=SimpleNamespace(
+            markets={"BTC/USDT:USDT": {"limits": {"cost": {"min": 10.0}}}},
+            get_rate=lambda *a, **kw: 10005.0,
+        ),
+    )
+
+    # Entry approval blocked when halted
+    ok_halted, _, msg_halted = mgr.approve_and_execute(sig_entry.id, rpc=fake_rpc)
+    assert ok_halted is False
+    assert "停机锁存" in msg_halted
+    assert fake_rpc._rpc_force_entry.call_count == 0
+
+    # Exit approval STILL succeeds even while halted and propagates run_id/trace_id
+    ok_exit, done_exit, _ = mgr.approve_and_execute(sig_exit.id, rpc=fake_rpc)
+    assert ok_exit is True and done_exit is not None
+    fake_rpc._rpc_force_exit.assert_called_once_with(
+        "77", run_id="run-exit-1", trace_id="tr-exit"
+    )
+    assert ("run-exit-1", "approved", sig_exit.id) in terminal_calls
+
+    # Unhalt -> drift > 35 bps rejected
+    fake_llm.is_entry_halted = lambda: False
+    fake_rpc._freqtrade.exchange.get_rate = lambda *a, **kw: 10100.0  # 100 bps drift
+    ok_drift, _, msg_drift = mgr.approve_and_execute(sig_entry.id, rpc=fake_rpc)
+    assert ok_drift is False
+    assert "漂移" in msg_drift
+
+    # Epoch mismatch expires entry signal
+    fake_rpc._freqtrade.exchange.get_rate = lambda *a, **kw: 10005.0
+    fake_llm.current_binding_epoch = 3
+    ok_epoch, exp_sig, msg_epoch = mgr.approve_and_execute(sig_entry.id, rpc=fake_rpc)
+    assert ok_epoch is False and exp_sig is sig_entry and exp_sig.status == "expired"
+    assert "纪元" in msg_epoch
+    assert ("run-entry-1", "expired", sig_entry.id) in terminal_calls
+
+    # void_pending_entries_on_halt voids pending entries but preserves pending exits
+    sig_e2, _ = mgr.submit_signal(
+        kind="entry",
+        pair="ETH/USDT:USDT",
+        side="short",
+        ref_price=3000.0,
+        stake_amount=20.0,
+        leverage=2.0,
+        run_id="run-entry-2",
+        binding_epoch=3,
+    )
+    sig_x2, _ = mgr.submit_signal(
+        kind="exit",
+        pair="ETH/USDT:USDT",
+        side="short",
+        trade_id=88,
+        ref_price=2990.0,
+        stake_amount=20.0,
+        leverage=2.0,
+        run_id="run-exit-2",
+        binding_epoch=3,
+    )
+    assert sig_e2 is not None and sig_x2 is not None
+    voided = mgr.void_pending_entries_on_halt()
+    assert voided == [{"signal_id": sig_e2.id, "run_id": "run-entry-2"}]
+    assert ("run-entry-2", "voided_by_halt", sig_e2.id) in terminal_calls
+    remaining_ids = [s.id for s in mgr.get_pending()]
+    assert sig_x2.id in remaining_ids and sig_e2.id not in remaining_ids
+
+    # _ForceExitPermit preserves run_id/trace_id
+    pid = mgr.authorize_force_exit(99, run_id="run-fx", trace_id="tr-fx")
+    assert mgr.get_force_exit_context(99) == ("run-fx", "tr-fx")
+    mgr.revoke_force_exit(pid)
+    assert mgr.get_force_exit_context(99) == (None, None)
+
+
+

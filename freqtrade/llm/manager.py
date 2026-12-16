@@ -457,6 +457,16 @@ class LLMManager:
     def halt_evaluator(self) -> HaltEvaluator:
         return self._halt
 
+    @property
+    def current_binding_epoch(self) -> int:
+        with self._state_lock:
+            return self._binding_epoch
+
+    @property
+    def agent_mode(self) -> AgentMode:
+        with self._state_lock:
+            return self._agent_mode
+
     # --- Per-Provider Isolated Resource Accessors ---
 
     def _get_provider_client(self, provider_id: str) -> OpenAICompatClient:
@@ -1402,9 +1412,18 @@ class LLMManager:
             reviewer_trace_id=result.decision.reviewer_trace_id,
             critic_trace_id=result.decision.critic_trace_id,
         )
-        self._publish_decision(snapshot, result.llm_decision)
+        self._publish_decision(
+            snapshot,
+            result.llm_decision,
+            council_decision=result.decision,
+        )
 
-    def _publish_decision(self, snapshot: CouncilJobSnapshot, decision: LLMDecision) -> None:
+    def _publish_decision(
+        self,
+        snapshot: CouncilJobSnapshot,
+        decision: LLMDecision,
+        council_decision: Any | None = None,
+    ) -> None:
         """Publish to DataProvider only if binding_epoch matches and candle is not superseded."""
         with self._state_lock:
             cur_binding_epoch = self._binding_epoch
@@ -1452,6 +1471,10 @@ class LLMManager:
                 latest_ts,
                 decision.action,
             )
+        if council_decision is not None:
+            setter = getattr(self._dp, "_set_llm_council_decision", None)
+            if callable(setter):
+                setter(snapshot.pair, council_decision)
         self._dp._set_llm_decision(snapshot.pair, decision)
 
     # --- Preflight Invariants & Status / Probe ---

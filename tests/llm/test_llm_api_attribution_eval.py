@@ -158,17 +158,134 @@ def test_api_llm_full_contract_auth_and_ui_traversal_guard(tmp_path):
         assert prev_res.json()["missing_vars"] == []
         assert prev_res.json()["estimated_tokens"] > 0
 
-        act_res = client.post(f"/api/v1/llm/prompts/{pr2_id}/activate", headers=headers)
-        assert act_res.status_code == 200
-        assert act_res.json()["is_active"] is True
+        # Legacy /activate endpoints return 410 Gone with ENDPOINT_DEPRECATED
+        act_prompt = client.post(f"/api/v1/llm/prompts/{pr2_id}/activate", headers=headers)
+        assert act_prompt.status_code == 410
+        assert act_prompt.json()["detail"]["code"] == "ENDPOINT_DEPRECATED"
 
-        # Status & logs
-        st = client.get("/api/v1/llm/status", headers=headers)
+        prov_id = p_body["id"]
+        act_prov = client.post(f"/api/v1/llm/providers/{prov_id}/activate", headers=headers)
+        assert act_prov.status_code == 410
+        assert act_prov.json()["detail"]["code"] == "ENDPOINT_DEPRECATED"
+
+        # New providers/prompts do not auto-activate legacy is_active
+        assert p_body["is_active"] is False
+        assert pr1.json()["is_active"] is False
+
+        # Bind (QwenBinancePerpsStrategy, reviewer) via 2D bindings
+        bind_rev = client.put(
+            "/api/v1/llm/bindings/QwenBinancePerpsStrategy/reviewer",
+            headers=headers,
+            json={"prompt_version_id": pr2_id, "provider_id": prov_id, "enabled": True},
+        )
+        assert bind_rev.status_code == 200
+        assert bind_rev.json()["role"] == "reviewer"
+        assert bind_rev.json()["prompt_version_id"] == pr2_id
+
+        # Deleting a provider referenced by an enabled 2D binding fails with 409 PROVIDER_IN_USE
+        del_bound = client.delete(f"/api/v1/llm/providers/{prov_id}", headers=headers)
+        assert del_bound.status_code == 409
+        assert del_bound.json()["detail"]["code"] == "PROVIDER_IN_USE"
+
+        # Switching to multi without critic fails with 409 INCOMPLETE_COUNCIL_BINDINGS
+        bad_multi = client.put(
+            "/api/v1/llm/config",
+            params={"strategy": "QwenBinancePerpsStrategy"},
+            headers=headers,
+            json={"agent_mode": "multi"},
+        )
+        assert bad_multi.status_code == 409
+        assert bad_multi.json()["detail"]["code"] == "INCOMPLETE_COUNCIL_BINDINGS"
+
+        # Create Critic prompt & bind, then switch to multi -> 200
+        pr_critic = client.post(
+            "/api/v1/llm/prompts",
+            headers=headers,
+            json={
+                "profile": "critic_perps",
+                "role": "critic",
+                "system_template": "Critic 规则",
+                "user_template": "交易对={{ pair }} 收盘={{ close }}",
+            },
+        )
+        assert pr_critic.status_code == 200
+        bind_cri = client.put(
+            "/api/v1/llm/bindings/QwenBinancePerpsStrategy/critic",
+            headers=headers,
+            json={
+                "prompt_version_id": pr_critic.json()["id"],
+                "provider_id": prov_id,
+                "enabled": True,
+            },
+        )
+        assert bind_cri.status_code == 200
+        ok_multi = client.put(
+            "/api/v1/llm/config",
+            params={"strategy": "QwenBinancePerpsStrategy"},
+            headers=headers,
+            json={"agent_mode": "multi"},
+        )
+        assert ok_multi.status_code == 200
+        assert ok_multi.json()["agent_mode"] == "multi"
+        assert ok_multi.json()["heterogeneity_status"] == "same_model_diff_prompt"
+
+        # List 2D bindings & templates & trade attribution
+        blist = client.get(
+            "/api/v1/llm/bindings",
+            params={"strategy": "QwenBinancePerpsStrategy"},
+            headers=headers,
+        )
+        assert blist.status_code == 200
+        assert len(blist.json()["bindings"]) == 2
+        assert blist.json()["agent_mode"] == "multi"
+
+        tpls = client.get("/api/v1/llm/templates", headers=headers)
+        assert tpls.status_code == 200
+        assert isinstance(tpls.json()["templates"], list)
+
+        tattr = client.get("/api/v1/llm/trades/999/attribution", headers=headers)
+        assert tattr.status_code == 200
+        assert tattr.json() == {"trade_id": 999, "events": [], "runs": []}
+
+        # Offline webserver halt resume returns 409 RUNTIME_REQUIRED; blank reason returns 422
+        bad_resume = client.post(
+            "/api/v1/llm/halt/resume",
+            headers=headers,
+            json={"audit_reason": "   ", "confirmed_capital": 1000.0},
+        )
+        assert bad_resume.status_code == 422
+        assert bad_resume.json()["detail"]["code"] == "VALIDATION_ERROR"
+
+        offline_resume = client.post(
+            "/api/v1/llm/halt/resume",
+            headers=headers,
+            json={"audit_reason": "reviewed", "confirmed_capital": 1000.0},
+        )
+        assert offline_resume.status_code == 409
+        assert offline_resume.json()["detail"]["code"] == "RUNTIME_REQUIRED"
+
+        # Status & logs (with 4 new filters)
+        st = client.get(
+            "/api/v1/llm/status",
+            params={"strategy": "QwenBinancePerpsStrategy"},
+            headers=headers,
+        )
         assert st.status_code == 200
         assert st.json()["runtime_attached"] is False
+        assert st.json()["active_strategy"] == "QwenBinancePerpsStrategy"
         assert st.json()["active_prompt"]["id"] == pr2_id
+        assert len(st.json()["preflight_invariants"]) == 4
 
-        logs = client.get("/api/v1/llm/logs", headers=headers)
+        logs = client.get(
+            "/api/v1/llm/logs",
+            params={
+                "run_id": "missing-run",
+                "role": "reviewer",
+                "quant_strategy": "QwenBinancePerpsStrategy",
+                "human_decision": "none",
+            },
+            headers=headers,
+        )
         assert logs.status_code == 200
         assert logs.json() == {"total": 0, "items": []}
 

@@ -6,6 +6,8 @@ import logging
 import math
 import secrets
 from collections import deque
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import RLock
@@ -13,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from freqtrade.constants import Config
 from freqtrade.enums import RPCMessageType, SignalDirection
+from freqtrade.llm.council import DEFAULT_MAX_ENTRY_DRIFT_BPS, check_entry_drift_bps
 from freqtrade.persistence import Trade
 from freqtrade.rpc.brief_protocol import (
     DEFAULT_TRADABLE_SAFETY_RATIO,
@@ -420,6 +423,8 @@ class PendingSignal:
     status: str = "pending"
     decision_note: str = ""
     executed_trade_id: int | None = None
+    run_id: str | None = None
+    binding_epoch: int = 0
 
     def ttl_remaining_secs(self, now: datetime | None = None) -> int:
         if self.status != "pending":
@@ -511,6 +516,8 @@ class _ForceExitPermit:
     permit_id: str
     trade_id: int
     expires_at: datetime
+    run_id: str | None = None
+    trace_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -539,6 +546,62 @@ class SignalApprovalManager:
         self._authorized_exit_trades: dict[int, str] = {}
         self._force_entry_permits: dict[str, _ForceEntryPermit] = {}
         self._force_exit_permits: dict[str, _ForceExitPermit] = {}
+        self._on_signal_submitted: Callable[[str, str], None] | None = None
+        self._on_signal_terminal: Callable[[str, str, str | None], None] | None = None
+
+    @property
+    def max_entry_drift_bps(self) -> float:
+        raw = self._config.get("llm", {}).get("max_entry_drift_bps", DEFAULT_MAX_ENTRY_DRIFT_BPS)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return DEFAULT_MAX_ENTRY_DRIFT_BPS
+        return val if math.isfinite(val) and val >= 0.0 else DEFAULT_MAX_ENTRY_DRIFT_BPS
+
+    def attach_decision_run_callbacks(
+        self,
+        *,
+        on_submitted: Callable[[str, str], None] | None = None,
+        on_terminal: Callable[[str, str, str | None], None] | None = None,
+    ) -> None:
+        """Register callbacks syncing approval lifecycle into LLM decision_runs."""
+        with self._lock:
+            self._on_signal_submitted = on_submitted
+            self._on_signal_terminal = on_terminal
+
+    def _notify_submitted(self, signal: PendingSignal) -> None:
+        if not signal.run_id:
+            return
+        with self._lock:
+            cb = self._on_signal_submitted
+        if cb is None:
+            return
+        try:
+            cb(signal.run_id, signal.id)
+        except Exception:
+            logger.debug("Approval on_submitted callback failed for %s", signal.id, exc_info=True)
+
+    def _notify_terminal_many(
+        self, signals: list[PendingSignal], human_decision: str
+    ) -> None:
+        if not signals:
+            return
+        with self._lock:
+            cb = self._on_signal_terminal
+        if cb is None:
+            return
+        for sig in signals:
+            if not sig.run_id and not sig.id:
+                continue
+            try:
+                cb(sig.run_id or "", human_decision, sig.id)
+            except Exception:
+                logger.debug(
+                    "Approval on_terminal callback failed for %s (%s)",
+                    sig.id,
+                    human_decision,
+                    exc_info=True,
+                )
 
     @property
     def enabled(self) -> bool:
@@ -735,6 +798,8 @@ class SignalApprovalManager:
         brief: DecisionBriefPayload,
         *,
         min_notional: float = 0.0,
+        run_id: str | None = None,
+        binding_epoch: int = 0,
         now: datetime | None = None,
     ) -> tuple[PendingSignal | None, bool]:
         """Submit a strategy-agnostic `DecisionBriefPayload` directly to the approval queue."""
@@ -767,6 +832,8 @@ class SignalApprovalManager:
             risk_warnings=brief.risk_warnings,
             retreat_plan=brief.retreat_plan,
             bluf=brief.bluf,
+            run_id=run_id,
+            binding_epoch=binding_epoch,
             now=now,
         )
 
@@ -800,6 +867,8 @@ class SignalApprovalManager:
         risk_warnings: list[str] | None = None,
         retreat_plan: RetreatPlan | dict[str, Any] | None = None,
         bluf: str = "",
+        run_id: str | None = None,
+        binding_epoch: int = 0,
         now: datetime | None = None,
     ) -> tuple[PendingSignal | None, bool]:
         """Submit a candidate signal for human approval.
@@ -810,9 +879,10 @@ class SignalApprovalManager:
         ref = now or datetime.now(UTC)
         norm_side = side.lower()
         dedup_key = (kind, pair, norm_side)
+        expired: list[PendingSignal] = []
 
         with self._lock:
-            self._expire_stale_locked(ref)
+            expired = self._expire_stale_locked(ref)
 
             for existing in self._pending.values():
                 if (existing.kind, existing.pair, existing.side) == dedup_key:
@@ -825,180 +895,205 @@ class SignalApprovalManager:
                         norm_side,
                         existing.ttl_remaining_secs(ref),
                     )
-                    return existing, False
+                    res_existing: PendingSignal | None = existing
+                    break
+            else:
+                res_existing = None
 
-            for inflight in self._executing.values():
-                if (inflight.kind, inflight.pair, inflight.side) == dedup_key:
+            if res_existing is None:
+                for inflight in self._executing.values():
+                    if (inflight.kind, inflight.pair, inflight.side) == dedup_key:
+                        logger.debug(
+                            "Approval submit deduplicated (executing): existing=%s kind=%s pair=%s "
+                            "side=%s",
+                            inflight.id,
+                            kind,
+                            pair,
+                            norm_side,
+                        )
+                        res_existing = inflight
+                        break
+
+            if res_existing is not None:
+                result_signal: PendingSignal | None = res_existing
+                created = False
+                payload = None
+            else:
+                cooldown_until = self._cooldowns.get(dedup_key)
+                if cooldown_until is not None and ref < cooldown_until:
+                    rem = max(0, int((cooldown_until - ref).total_seconds()))
                     logger.debug(
-                        "Approval submit deduplicated (executing): existing=%s kind=%s pair=%s "
-                        "side=%s",
-                        inflight.id,
+                        "Approval submit suppressed (cooldown): kind=%s pair=%s side=%s "
+                        "cooldown_rem=%ds",
                         kind,
                         pair,
                         norm_side,
+                        rem,
                     )
-                    return inflight, False
+                    result_signal = None
+                    created = False
+                    payload = None
+                else:
+                    sig_id = self._generate_signal_id_locked()
+                    ttl = self.ttl_secs
+                    expires_at = ref + timedelta(seconds=ttl)
+                    raw_leverage = (
+                        max(1.0, float(leverage))
+                        if leverage and math.isfinite(leverage) and leverage > 0
+                        else 1.0
+                    )
+                    eff_leverage = self._normalize_leverage(raw_leverage)
+                    lev_changed = not math.isclose(
+                        eff_leverage, raw_leverage, rel_tol=0.0, abs_tol=1e-9
+                    )
+                    eff_stake = float(stake_amount) if stake_amount and stake_amount > 0 else 0.0
+                    eff_notional = (
+                        round(eff_stake * eff_leverage, 4)
+                        if (notional is None or (kind == "entry" and lev_changed and eff_stake > 0))
+                        else float(notional)
+                    )
+                    resolved_tf = timeframe or str(self._config.get("timeframe", ""))
+                    eff_retreat_plan = (
+                        self._rebuild_retreat_for_leverage(
+                            retreat_plan,
+                            kind=kind,
+                            side=norm_side,
+                            ref_price=float(ref_price),
+                            stoploss_price=stoploss_price,
+                            take_profit_price=take_profit_price,
+                            leverage=eff_leverage,
+                            timeframe=resolved_tf or "-",
+                            expires_at=expires_at,
+                        )
+                        if (lev_changed and retreat_plan is not None)
+                        else retreat_plan
+                    )
+                    eff_avail = (
+                        float(available_margin)
+                        if available_margin and available_margin > 0
+                        else eff_stake
+                    )
+                    eff_min_cost = max(0.0, float(min_notional or 0.0))
 
-            cooldown_until = self._cooldowns.get(dedup_key)
-            if cooldown_until is not None and ref < cooldown_until:
-                rem = max(0, int((cooldown_until - ref).total_seconds()))
-                logger.debug(
-                    "Approval submit suppressed (cooldown): kind=%s pair=%s side=%s "
-                    "cooldown_rem=%ds",
-                    kind,
-                    pair,
-                    norm_side,
-                    rem,
-                )
-                return None, False
+                    strat_label = strategy_name or str(self._config.get("strategy", "Strategy"))
+                    brief_payload = build_decision_brief(
+                        strategy_name=strat_label,
+                        signal_id=sig_id,
+                        kind=kind,
+                        pair=pair,
+                        side=norm_side,
+                        timeframe=resolved_tf,
+                        ref_price=float(ref_price),
+                        leverage=eff_leverage,
+                        stake_amount=eff_stake,
+                        notional=eff_notional,
+                        available_margin=eff_avail,
+                        min_notional=eff_min_cost,
+                        tradable_ratio=self.tradable_safety_ratio,
+                        stoploss_price=stoploss_price,
+                        take_profit_price=take_profit_price,
+                        ttl_secs=ttl,
+                        expires_at=expires_at,
+                        created_at=ref,
+                        trade_id=trade_id,
+                        entry_tag=entry_tag,
+                        confidence=confidence,
+                        risk_scale=risk_scale,
+                        trace_id=trace_id,
+                        bluf=bluf,
+                        situation_metrics=situation_metrics,
+                        assessment_points=assessment_points,
+                        risk_warnings=risk_warnings,
+                        retreat_plan=eff_retreat_plan,
+                    )
+                    syn = brief_payload.synthesize_legacy_summaries()
 
-            sig_id = self._generate_signal_id_locked()
-            ttl = self.ttl_secs
-            expires_at = ref + timedelta(seconds=ttl)
-            raw_leverage = (
-                max(1.0, float(leverage))
-                if leverage and math.isfinite(leverage) and leverage > 0
-                else 1.0
-            )
-            eff_leverage = self._normalize_leverage(raw_leverage)
-            lev_changed = not math.isclose(eff_leverage, raw_leverage, rel_tol=0.0, abs_tol=1e-9)
-            eff_stake = float(stake_amount) if stake_amount and stake_amount > 0 else 0.0
-            eff_notional = (
-                round(eff_stake * eff_leverage, 4)
-                if (notional is None or (kind == "entry" and lev_changed and eff_stake > 0))
-                else float(notional)
-            )
-            resolved_tf = timeframe or str(self._config.get("timeframe", ""))
-            eff_retreat_plan = (
-                self._rebuild_retreat_for_leverage(
-                    retreat_plan,
-                    kind=kind,
-                    side=norm_side,
-                    ref_price=float(ref_price),
-                    stoploss_price=stoploss_price,
-                    take_profit_price=take_profit_price,
-                    leverage=eff_leverage,
-                    timeframe=resolved_tf or "-",
-                    expires_at=expires_at,
-                )
-                if (lev_changed and retreat_plan is not None)
-                else retreat_plan
-            )
-            eff_avail = (
-                float(available_margin)
-                if available_margin and available_margin > 0
-                else eff_stake
-            )
-            eff_min_cost = max(0.0, float(min_notional or 0.0))
+                    signal = PendingSignal(
+                        id=sig_id,
+                        kind=kind,
+                        pair=brief_payload.pair,
+                        side=norm_side,
+                        trade_id=trade_id,
+                        ref_price=float(ref_price),
+                        stake_amount=eff_stake,
+                        leverage=eff_leverage,
+                        notional=eff_notional,
+                        stoploss_price=brief_payload.stoploss_price,
+                        take_profit_price=brief_payload.take_profit_price,
+                        timeframe=brief_payload.timeframe,
+                        entry_tag=brief_payload.entry_tag,
+                        confidence=brief_payload.confidence,
+                        risk_scale=brief_payload.risk_scale,
+                        reasoning=reasoning or syn["reasoning"],
+                        trace_id=brief_payload.trace_id,
+                        ta_summary=ta_summary or syn["ta_summary"],
+                        account_summary=account_summary or syn["account_summary"],
+                        risk_note=risk_note or syn["risk_note"],
+                        brief_text="",
+                        created_at=ref,
+                        expires_at=expires_at,
+                        available_margin=brief_payload.available_margin,
+                        min_notional=eff_min_cost,
+                        sizing_options=brief_payload.sizing_options,
+                        strategy_name=brief_payload.strategy_name,
+                        situation_metrics=brief_payload.situation_metrics,
+                        assessment_points=brief_payload.assessment_points,
+                        risk_warnings=brief_payload.risk_warnings,
+                        retreat_plan=brief_payload.retreat_plan,
+                        bluf=brief_payload.bluf,
+                        status="pending",
+                        run_id=str(run_id) if run_id else None,
+                        binding_epoch=int(binding_epoch or 0),
+                    )
+                    signal.brief_text = render_plain_brief(signal)
+                    self._pending[sig_id] = signal
+                    self._cooldowns[dedup_key] = ref + timedelta(seconds=self.cooldown_secs)
+                    sig_dict = signal.to_dict(ref)
+                    sig_dict["strategy_name"] = signal.strategy_name
+                    sig_dict["situation_metrics"] = [m.to_dict() for m in signal.situation_metrics]
+                    sig_dict["assessment_points"] = list(signal.assessment_points)
+                    sig_dict["risk_warnings"] = list(signal.risk_warnings)
+                    sig_dict["retreat_plan"] = (
+                        signal.retreat_plan.to_dict() if signal.retreat_plan is not None else None
+                    )
+                    sig_dict["bluf"] = signal.bluf
+                    payload = {
+                        "type": RPCMessageType.STRATEGY_MSG,
+                        "msg": signal.brief_text,
+                        "approval_signal": sig_dict,
+                    }
+                    result_signal = signal
+                    created = True
 
-            brief_payload = build_decision_brief(
-                strategy_name=strategy_name or str(self._config.get("strategy", "Strategy")),
-                signal_id=sig_id,
-                kind=kind,
-                pair=pair,
-                side=norm_side,
-                timeframe=resolved_tf,
-                ref_price=float(ref_price),
-                leverage=eff_leverage,
-                stake_amount=eff_stake,
-                notional=eff_notional,
-                available_margin=eff_avail,
-                min_notional=eff_min_cost,
-                tradable_ratio=self.tradable_safety_ratio,
-                stoploss_price=stoploss_price,
-                take_profit_price=take_profit_price,
-                ttl_secs=ttl,
-                expires_at=expires_at,
-                created_at=ref,
-                trade_id=trade_id,
-                entry_tag=entry_tag,
-                confidence=confidence,
-                risk_scale=risk_scale,
-                trace_id=trace_id,
-                bluf=bluf,
-                situation_metrics=situation_metrics,
-                assessment_points=assessment_points,
-                risk_warnings=risk_warnings,
-                retreat_plan=eff_retreat_plan,
-            )
-            syn = brief_payload.synthesize_legacy_summaries()
+        self._notify_terminal_many(expired, "expired")
+        if not created or result_signal is None or payload is None:
+            return result_signal, False
 
-            signal = PendingSignal(
-                id=sig_id,
-                kind=kind,
-                pair=brief_payload.pair,
-                side=norm_side,
-                trade_id=trade_id,
-                ref_price=float(ref_price),
-                stake_amount=eff_stake,
-                leverage=eff_leverage,
-                notional=eff_notional,
-                stoploss_price=brief_payload.stoploss_price,
-                take_profit_price=brief_payload.take_profit_price,
-                timeframe=brief_payload.timeframe,
-                entry_tag=brief_payload.entry_tag,
-                confidence=brief_payload.confidence,
-                risk_scale=brief_payload.risk_scale,
-                reasoning=reasoning or syn["reasoning"],
-                trace_id=brief_payload.trace_id,
-                ta_summary=ta_summary or syn["ta_summary"],
-                account_summary=account_summary or syn["account_summary"],
-                risk_note=risk_note or syn["risk_note"],
-                brief_text="",
-                created_at=ref,
-                expires_at=expires_at,
-                available_margin=brief_payload.available_margin,
-                min_notional=eff_min_cost,
-                sizing_options=brief_payload.sizing_options,
-                strategy_name=brief_payload.strategy_name,
-                situation_metrics=brief_payload.situation_metrics,
-                assessment_points=brief_payload.assessment_points,
-                risk_warnings=brief_payload.risk_warnings,
-                retreat_plan=brief_payload.retreat_plan,
-                bluf=brief_payload.bluf,
-                status="pending",
-            )
-            signal.brief_text = render_plain_brief(signal)
-            self._pending[sig_id] = signal
-            self._cooldowns[dedup_key] = ref + timedelta(seconds=self.cooldown_secs)
-            sig_dict = signal.to_dict(ref)
-            sig_dict["strategy_name"] = signal.strategy_name
-            sig_dict["situation_metrics"] = [m.to_dict() for m in signal.situation_metrics]
-            sig_dict["assessment_points"] = list(signal.assessment_points)
-            sig_dict["risk_warnings"] = list(signal.risk_warnings)
-            sig_dict["retreat_plan"] = (
-                signal.retreat_plan.to_dict() if signal.retreat_plan is not None else None
-            )
-            sig_dict["bluf"] = signal.bluf
-            payload = {
-                "type": RPCMessageType.STRATEGY_MSG,
-                "msg": signal.brief_text,
-                "approval_signal": sig_dict,
-            }
-
+        self._notify_submitted(result_signal)
         logger.info(
             "Approval signal created: id=%s kind=%s pair=%s side=%s ref_price=%s "
             "stake=%.4f lev=%.1fx notional=%.4f sl=%s tp=%s avail_margin=%.2f "
-            "min_notional=%.2f conf=%s risk_scale=%s ttl=%ds trace_id=%s",
-            signal.id,
-            signal.kind,
-            signal.pair,
-            signal.side,
-            signal.ref_price,
-            signal.stake_amount,
-            signal.leverage,
-            signal.notional,
-            signal.stoploss_price,
-            signal.take_profit_price,
-            signal.available_margin,
-            signal.min_notional,
-            signal.confidence,
-            signal.risk_scale,
-            ttl,
-            signal.trace_id or "-",
+            "min_notional=%.2f conf=%s risk_scale=%s ttl=%ds trace_id=%s run_id=%s",
+            result_signal.id,
+            result_signal.kind,
+            result_signal.pair,
+            result_signal.side,
+            result_signal.ref_price,
+            result_signal.stake_amount,
+            result_signal.leverage,
+            result_signal.notional,
+            result_signal.stoploss_price,
+            result_signal.take_profit_price,
+            result_signal.available_margin,
+            result_signal.min_notional,
+            result_signal.confidence,
+            result_signal.risk_scale,
+            self.ttl_secs,
+            result_signal.trace_id or "-",
+            result_signal.run_id or "-",
         )
         self._broadcast(payload)
-        return signal, True
+        return result_signal, True
 
     # --- One-Time Cryptographic / Atomic Execution Token Authority ---
 
@@ -1147,6 +1242,8 @@ class SignalApprovalManager:
         self,
         trade_id: int,
         *,
+        run_id: str | None = None,
+        trace_id: str | None = None,
         ttl_secs: int = DEFAULT_TOKEN_TTL_SECS,
         now: datetime | None = None,
     ) -> str:
@@ -1157,11 +1254,31 @@ class SignalApprovalManager:
             permit_id=permit_id,
             trade_id=int(trade_id),
             expires_at=ref + timedelta(seconds=max(5, int(ttl_secs))),
+            run_id=str(run_id) if run_id else None,
+            trace_id=str(trace_id) if trace_id else None,
         )
         with self._lock:
-            self._expire_stale_locked(ref)
+            expired = self._expire_stale_locked(ref)
             self._force_exit_permits[permit_id] = permit
+        self._notify_terminal_many(expired, "expired")
         return permit_id
+
+    def get_force_exit_context(
+        self,
+        trade_id: int | None,
+        *,
+        now: datetime | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Return active `(run_id, trace_id)` attached to a trade's force-exit permit."""
+        if trade_id is None:
+            return None, None
+        ref = now or datetime.now(UTC)
+        tid = int(trade_id)
+        with self._lock:
+            for permit in self._force_exit_permits.values():
+                if permit.trade_id == tid and ref < permit.expires_at:
+                    return permit.run_id, permit.trace_id
+        return None, None
 
     def revoke_force_exit(self, permit_id: str | None) -> None:
         if not permit_id:
@@ -1195,23 +1312,78 @@ class SignalApprovalManager:
                     break
             return consumed
 
-    def get_trace_id_for_token(self, token: str | None) -> str:
-        """Resolve the LLM ``trace_id`` bound to an ``approved:<SIG-ID>`` execution token."""
+    def get_signal_for_token(self, token: str | None) -> PendingSignal | None:
+        """Resolve the `PendingSignal` bound to an ``approved:<SIG-ID>`` execution token."""
         if not token or ":" not in token:
-            return ""
+            return None
         prefix, sig_id = token.split(":", 1)
         if prefix not in ("approved", "approved_exit"):
-            return ""
+            return None
         sig_key = sig_id.strip().upper()
         if not sig_key:
-            return ""
+            return None
         with self._lock:
-            sig = (
+            return (
                 self._executing.get(sig_key)
                 or self._pending.get(sig_key)
                 or self._find_recent_locked(sig_key)
             )
-            return str(sig.trace_id or "") if sig is not None else ""
+
+    def get_trace_id_for_token(self, token: str | None) -> str:
+        """Resolve the LLM ``trace_id`` bound to an ``approved:<SIG-ID>`` execution token."""
+        sig = self.get_signal_for_token(token)
+        return str(sig.trace_id or "") if sig is not None else ""
+
+    def get_run_id_for_token(self, token: str | None) -> str | None:
+        """Resolve the LLM ``run_id`` bound to an ``approved:<SIG-ID>`` execution token."""
+        sig = self.get_signal_for_token(token)
+        return sig.run_id if sig is not None else None
+
+    def void_pending_entries_on_halt(
+        self,
+        *,
+        reason: str = "账户触发持久化停机锁存, 待审批入场单已自动作废",
+        now: datetime | None = None,
+    ) -> list[dict[str, str]]:
+        """Atomically void all pending entry signals and entry permits on halt transition.
+
+        Pending exit signals are NEVER voided so operators can always close open positions.
+        Returns list of ``{"signal_id", "run_id"}`` dicts for decision_runs sync.
+        """
+        ref = now or datetime.now(UTC)
+        voided_signals: list[PendingSignal] = []
+        voided_records: list[dict[str, str]] = []
+        with self._lock:
+            expired = self._expire_stale_locked(ref)
+            for sig_id in list(self._pending.keys()):
+                sig = self._pending[sig_id]
+                if sig.kind != "entry":
+                    continue
+                del self._pending[sig_id]
+                sig.status = "expired"
+                sig.decision_note = reason
+                self._recent.append(sig)
+                voided_signals.append(sig)
+                voided_records.append(
+                    {
+                        "signal_id": sig.id,
+                        "run_id": sig.run_id or "",
+                    }
+                )
+            for tok in list(self._authorized_tokens.keys()):
+                if self._authorized_tokens[tok].kind == "entry":
+                    del self._authorized_tokens[tok]
+            self._force_entry_permits.clear()
+
+        self._notify_terminal_many(expired, "expired")
+        self._notify_terminal_many(voided_signals, "voided_by_halt")
+        if voided_signals:
+            logger.warning(
+                "Voided %d pending entry approval signal(s) due to persistent halt: %s",
+                len(voided_signals),
+                ", ".join(s.id for s in voided_signals),
+            )
+        return voided_records
 
     def revoke_token(self, token: str | None) -> None:
         if not token:
@@ -1230,8 +1402,10 @@ class SignalApprovalManager:
     def get_pending(self, now: datetime | None = None) -> list[PendingSignal]:
         ref = now or datetime.now(UTC)
         with self._lock:
-            self._expire_stale_locked(ref)
-            return list(self._pending.values())
+            expired = self._expire_stale_locked(ref)
+            result = list(self._pending.values())
+        self._notify_terminal_many(expired, "expired")
+        return result
 
     def refresh_pending_signal(
         self,
@@ -1299,13 +1473,119 @@ class SignalApprovalManager:
     def list_state(self, now: datetime | None = None) -> dict[str, Any]:
         ref = now or datetime.now(UTC)
         with self._lock:
-            self._expire_stale_locked(ref)
+            expired = self._expire_stale_locked(ref)
             active = [*self._executing.values(), *self._pending.values()]
-            return {
+            state = {
                 "manual_approval_required": self.enabled,
                 "pending": [s.to_dict(ref) for s in active],
                 "recent": [s.to_dict(ref) for s in reversed(self._recent)],
             }
+        self._notify_terminal_many(expired, "expired")
+        return state
+
+    @staticmethod
+    def _resolve_live_entry_price(rpc: Any, pair: str, side: str) -> tuple[float | None, bool]:
+        """Fetch live reference price strictly outside locks for bidirectional drift checks."""
+        ft = getattr(rpc, "_freqtrade", None)
+        exchange = getattr(ft, "exchange", None)
+        if exchange is None:
+            return None, False
+
+        has_source = False
+        get_rate = getattr(exchange, "get_rate", None)
+        if callable(get_rate):
+            has_source = True
+            try:
+                rate = get_rate(
+                    pair, side="entry", is_short=(side.lower() == "short"), refresh=False
+                )
+                px = _safe_pos_float(rate)
+                if px is not None:
+                    return px, True
+            except Exception:
+                logger.debug("Approval live get_rate failed for %s", pair, exc_info=True)
+
+        fetch_ticker = getattr(exchange, "fetch_ticker", None)
+        if callable(fetch_ticker):
+            has_source = True
+            try:
+                ticker = fetch_ticker(pair)
+                if isinstance(ticker, dict):
+                    for key in ("last", "mark", "close"):
+                        px = _safe_pos_float(ticker.get(key))
+                        if px is not None:
+                            return px, True
+            except Exception:
+                logger.debug("Approval live fetch_ticker failed for %s", pair, exc_info=True)
+
+        return None, has_source
+
+    def _validate_entry_claim_locked(
+        self,
+        signal: PendingSignal,
+        *,
+        sig_key: str,
+        llm: Any | None,
+        live_price: float | None,
+        has_price_source: bool,
+        rpc: Any,
+        position_fraction: float | None,
+        stake_amount: float | None,
+        eff_lev: float,
+        use_min_stake: bool,
+        expired_out: list[PendingSignal],
+    ) -> tuple[float | None, str]:
+        if llm is not None and llm.is_entry_halted():
+            return None, f"账户处于 LLM 持久化停机锁存状态, 禁止批准入场信号 {sig_key}。"
+
+        if llm is not None and signal.binding_epoch > 0:
+            cur_epoch = int(getattr(llm, "current_binding_epoch", 0) or 0)
+            if cur_epoch > 0 and signal.binding_epoch != cur_epoch:
+                del self._pending[sig_key]
+                signal.status = "expired"
+                signal.decision_note = (
+                    f"绑定纪元已变更 ({signal.binding_epoch} != {cur_epoch}), 已作废"
+                )
+                self._recent.append(signal)
+                expired_out.append(signal)
+                return (
+                    None,
+                    (
+                        f"信号 {sig_key} 所属绑定纪元 ({signal.binding_epoch}) "
+                        f"已过期 (当前纪元 {cur_epoch}), 已自动作废。"
+                    ),
+                )
+
+        if signal.ref_price > 0:
+            max_drift = self.max_entry_drift_bps
+            if live_price is not None:
+                drift_ok, drift_bps = check_entry_drift_bps(
+                    live_price, signal.ref_price, max_drift
+                )
+                if not drift_ok:
+                    drift_str = f"{drift_bps:.1f}" if drift_bps is not None else "N/A"
+                    return (
+                        None,
+                        (
+                            f"{signal.pair} 实时价格 {live_price} 相对信号参考价 "
+                            f"{signal.ref_price} 双向漂移 {drift_str} bps 超过上限 "
+                            f"{max_drift:.1f} bps, 已拒绝执行入场。"
+                        ),
+                    )
+            elif llm is not None and signal.run_id and has_price_source:
+                return (
+                    None,
+                    f"无法获取 {signal.pair} 实时市场价以校验入场漂移, 已按 fail-closed 拒绝批准。",
+                )
+
+        return self._resolve_and_check_entry_stake(
+            signal,
+            rpc=rpc,
+            position_fraction=position_fraction,
+            stake_amount=stake_amount,
+            eff_lev=eff_lev,
+            use_min_stake=use_min_stake,
+        )
 
     def _claim_signal_for_execution(
         self,
@@ -1318,62 +1598,95 @@ class SignalApprovalManager:
         use_min_stake: bool,
         ref: datetime,
     ) -> tuple[PendingSignal | None, str | None, float | None, float, str]:
-        """Validate signal, resolve stake/min-notional, and atomically claim for execution.
+        """Validate signal under strict `halt_lock -> approval_manager._lock` order and claim.
 
+        Resolves any live market price BEFORE acquiring locks (zero network I/O under locks).
         Returns `(signal, token, eff_stake, eff_lev, error_detail)`.
-        If `error_detail` is non-empty, `token` is None and any pending signal remains intact.
         """
+        peek_entry: tuple[str, str, float] | None = None
         with self._lock:
-            self._expire_stale_locked(ref)
+            peek_sig = self._pending.get(sig_key)
+            if peek_sig is not None and peek_sig.kind == "entry" and peek_sig.ref_price > 0:
+                peek_entry = (peek_sig.pair, peek_sig.side, peek_sig.ref_price)
+
+        live_price: float | None = None
+        has_price_source = False
+        if peek_entry is not None:
+            live_price, has_price_source = self._resolve_live_entry_price(
+                rpc, peek_entry[0], peek_entry[1]
+            )
+
+        ft = getattr(rpc, "_freqtrade", None)
+        llm = getattr(ft, "llm", None)
+        halt_lock = getattr(llm, "halt_lock", None) if llm is not None else None
+        lock_ctx = halt_lock if halt_lock is not None else nullcontext()
+
+        expired: list[PendingSignal] = []
+        result: tuple[PendingSignal | None, str | None, float | None, float, str]
+
+        with lock_ctx, self._lock:
+            expired = self._expire_stale_locked(ref)
             inflight = self._executing.get(sig_key)
             if inflight is not None:
-                return (
+                result = (
                     inflight,
                     None,
                     None,
                     1.0,
                     f"信号 {sig_key} 正在执行中, 请勿重复操作。",
                 )
-            signal = self._pending.get(sig_key)
-            if signal is None:
-                recent = self._find_recent_locked(sig_key)
-                if recent is not None:
-                    return (
-                        recent,
-                        None,
-                        None,
-                        1.0,
-                        f"信号 {sig_key} 已处于终态 ({recent.status}), 无法重复批准。",
-                    )
-                return None, None, None, 1.0, f"未找到待审批信号 {sig_key}。"
+            else:
+                signal = self._pending.get(sig_key)
+                if signal is None:
+                    recent = self._find_recent_locked(sig_key)
+                    if recent is not None:
+                        result = (
+                            recent,
+                            None,
+                            None,
+                            1.0,
+                            f"信号 {sig_key} 已处于终态 ({recent.status}), 无法重复批准。",
+                        )
+                    else:
+                        result = (None, None, None, 1.0, f"未找到待审批信号 {sig_key}。")
+                else:
+                    raw_lev = leverage if leverage is not None else (signal.leverage or 1.0)
+                    eff_lev = self._normalize_leverage(raw_lev, rpc=rpc)
+                    eff_stake: float | None = stake_amount
+                    claim_err = ""
+                    if signal.kind == "entry":
+                        eff_stake, claim_err = self._validate_entry_claim_locked(
+                            signal,
+                            sig_key=sig_key,
+                            llm=llm,
+                            live_price=live_price,
+                            has_price_source=has_price_source,
+                            rpc=rpc,
+                            position_fraction=position_fraction,
+                            stake_amount=stake_amount,
+                            eff_lev=eff_lev,
+                            use_min_stake=use_min_stake,
+                            expired_out=expired,
+                        )
 
-            raw_lev = leverage if leverage is not None else (signal.leverage or 1.0)
-            eff_lev = self._normalize_leverage(raw_lev, rpc=rpc)
-            eff_stake: float | None = stake_amount
-            if signal.kind == "entry":
-                eff_stake, size_err = self._resolve_and_check_entry_stake(
-                    signal,
-                    rpc=rpc,
-                    position_fraction=position_fraction,
-                    stake_amount=stake_amount,
-                    eff_lev=eff_lev,
-                    use_min_stake=use_min_stake,
-                )
-                if size_err:
-                    return signal, None, None, eff_lev, size_err
+                    if claim_err:
+                        result = (signal, None, None, eff_lev, claim_err)
+                    else:
+                        del self._pending[sig_key]
+                        signal.status = "executing"
+                        self._executing[sig_key] = signal
+                        token = self.authorize_token(
+                            signal.id,
+                            kind=signal.kind,
+                            pair=signal.pair,
+                            side=signal.side,
+                            trade_id=signal.trade_id,
+                            now=ref,
+                        )
+                        result = (signal, token, eff_stake, eff_lev, "")
 
-            del self._pending[sig_key]
-            signal.status = "executing"
-            self._executing[sig_key] = signal
-            token = self.authorize_token(
-                signal.id,
-                kind=signal.kind,
-                pair=signal.pair,
-                side=signal.side,
-                trade_id=signal.trade_id,
-                now=ref,
-            )
-            return signal, token, eff_stake, eff_lev, ""
+        self._notify_terminal_many(expired, "expired")
+        return result
 
     def _resolve_and_check_entry_stake(
         self,
@@ -1569,6 +1882,7 @@ class SignalApprovalManager:
             signal.executed_trade_id = executed_trade_id
             self._recent.append(signal)
 
+        self._notify_terminal_many([signal], "approved")
         trade_ref = f"持仓 #{executed_trade_id}" if executed_trade_id is not None else "已提交"
         logger.info(
             "Approval signal executed: id=%s kind=%s pair=%s side=%s trade_id=%s "
@@ -1634,7 +1948,14 @@ class SignalApprovalManager:
             return int(trade_id) if trade_id is not None else None
         if signal.trade_id is None:
             raise ValueError(f"平仓信号 {signal.id} 缺少持仓编号。")
-        rpc._rpc_force_exit(str(signal.trade_id))
+        if signal.run_id or signal.trace_id:
+            rpc._rpc_force_exit(
+                str(signal.trade_id),
+                run_id=signal.run_id,
+                trace_id=signal.trace_id or None,
+            )
+        else:
+            rpc._rpc_force_exit(str(signal.trade_id))
         return signal.trade_id
 
     def _broadcast_failure_report(self, signal: PendingSignal, err_detail: str) -> None:
@@ -1687,28 +2008,41 @@ class SignalApprovalManager:
         clean_note = strip_emojis(note or "").strip()
 
         with self._lock:
-            self._expire_stale_locked(ref)
+            expired = self._expire_stale_locked(ref)
             inflight = self._executing.get(sig_key)
             if inflight is not None:
-                return (
+                res_reject: tuple[bool, PendingSignal | None, str] = (
                     False,
                     inflight,
                     f"信号 {sig_key} 正在执行中, 无法驳回。",
                 )
-            signal = self._pending.pop(sig_key, None)
-            if signal is None:
-                recent = self._find_recent_locked(sig_key)
-                if recent is not None:
-                    return (
-                        False,
-                        recent,
-                        f"信号 {sig_key} 已处于终态 ({recent.status}), 无需重复驳回。",
-                    )
-                return False, None, f"未找到待审批信号 {sig_key}。"
+                rejected_sig: PendingSignal | None = None
+            else:
+                signal = self._pending.pop(sig_key, None)
+                if signal is None:
+                    recent = self._find_recent_locked(sig_key)
+                    if recent is not None:
+                        res_reject = (
+                            False,
+                            recent,
+                            f"信号 {sig_key} 已处于终态 ({recent.status}), 无需重复驳回。",
+                        )
+                    else:
+                        res_reject = (False, None, f"未找到待审批信号 {sig_key}。")
+                    rejected_sig = None
+                else:
+                    signal.status = "rejected"
+                    signal.decision_note = clean_note or "人工驳回"
+                    self._recent.append(signal)
+                    rejected_sig = signal
+                    res_reject = (True, signal, "")
 
-            signal.status = "rejected"
-            signal.decision_note = clean_note or "人工驳回"
-            self._recent.append(signal)
+        self._notify_terminal_many(expired, "expired")
+        if rejected_sig is None:
+            return res_reject
+
+        self._notify_terminal_many([rejected_sig], "rejected")
+        signal = rejected_sig
 
         logger.info(
             "Approval signal rejected: id=%s kind=%s pair=%s side=%s note=%s trace_id=%s",

@@ -159,8 +159,6 @@ function resolveCertificateBadge(
       return { color: 'yellow', label: t('bindings.certLegacyMigrated') };
     case 'cold_start_override':
       return { color: 'yellow', label: t('bindings.certPendingReeval') };
-    case 'dry_run':
-      return { color: 'blue', label: t('bindings.certDryRun') };
     case 'failed':
       return { color: 'red', label: t('bindings.certFailed') };
     case 'missing':

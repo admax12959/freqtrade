@@ -1000,7 +1000,10 @@ def _build_v2_summary_and_groups(
         if c_side in ("long", "short"):
             if verdict == c_side:
                 approved += 1
-            elif "ERROR" in reason_code or "PRECHECK" in reason_code:
+            elif (
+                ("ERROR" in reason_code or "PRECHECK" in reason_code)
+                and "LOW_CONFIDENCE" not in reason_code
+            ):
                 degraded += 1
             else:
                 blocked += 1

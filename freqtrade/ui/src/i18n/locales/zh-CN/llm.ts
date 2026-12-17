@@ -132,7 +132,6 @@ export const llmZhCN = {
     certPendingReeval: '待重新评测',
     certFailed: '评测未通过',
     certMissing: '无凭证',
-    certDryRun: '仅模拟盘',
     noBindings: '当前策略暂无绑定配置。',
     selectStrategyHint: '请先在页头选择策略以管理二维绑定。',
     coldStart: {

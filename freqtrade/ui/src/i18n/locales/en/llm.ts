@@ -132,7 +132,6 @@ export const llmEn = {
     certPendingReeval: 'Re-Eval Required',
     certFailed: 'Eval Failed',
     certMissing: 'No Certificate',
-    certDryRun: 'Dry-Run Only',
     noBindings: 'No bindings configured for this strategy.',
     selectStrategyHint: 'Select a strategy in the header to manage 2D bindings.',
     coldStart: {

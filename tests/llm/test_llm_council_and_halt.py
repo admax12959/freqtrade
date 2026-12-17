@@ -2869,14 +2869,16 @@ def test_pbt_live_ledger_excludes_open_and_unlinked_trades(
 @settings(max_examples=20, deadline=None)
 @given(
     n_low_conf=st.integers(min_value=1, max_value=5),
+    n_legacy_low_conf=st.integers(min_value=0, max_value=3),
     n_real_err=st.integers(min_value=0, max_value=4),
 )
 def test_pbt_low_confidence_does_not_inflate_error_rate_or_degraded_count(
     n_low_conf: int,
+    n_legacy_low_conf: int,
     n_real_err: int,
 ) -> None:
-    """Property: LOW_CONFIDENCE valid JSON responses never inflate error_rate_1h
-    or live-attribution degraded_count, while genuine errors do."""
+    """Property: LOW_CONFIDENCE valid JSON responses (both current and legacy reason codes)
+    never inflate error_rate_1h or live-attribution degraded_count, while genuine errors do."""
     from freqtrade.llm.attribution import compute_live_attribution
     from freqtrade.llm.council import RoleExecutionOutcome, synthesize_multi_decision
     from freqtrade.llm.prompts import PromptBundle
@@ -2885,7 +2887,7 @@ def test_pbt_low_confidence_does_not_inflate_error_rate_or_degraded_count(
         store = _make_store(Path(td))
         try:
             now_iso = datetime.now(UTC).isoformat()
-            total = n_low_conf + n_real_err
+            total = n_low_conf + n_legacy_low_conf + n_real_err
             for i in range(n_low_conf):
                 _insert_audit_row(
                     store,
@@ -2911,6 +2913,33 @@ def test_pbt_low_confidence_does_not_inflate_error_rate_or_degraded_count(
                         "machine_verdict": "hold",
                         "reason_code": "REVIEWER_LOW_CONFIDENCE",
                         "reviewer_trace_id": f"tr-lc-{i}",
+                    }
+                )
+            for i in range(n_legacy_low_conf):
+                _insert_audit_row(
+                    store,
+                    trace_id=f"tr-legacy-lc-{i}",
+                    run_id=f"run-legacy-lc-{i}",
+                    role="reviewer",
+                    error_class="LOW_CONFIDENCE",
+                    ts_utc=now_iso,
+                )
+                store.insert_decision_run(
+                    {
+                        "run_id": f"run-legacy-lc-{i}",
+                        "ts_utc": now_iso,
+                        "quant_strategy": "StratLC",
+                        "pair": "BTC/USDT:USDT",
+                        "timeframe": "5m",
+                        "candle_ts": 1797468100 + i * 300,
+                        "mature_at_ts": 1797471700 + i * 300,
+                        "agent_mode": "multi",
+                        "binding_epoch": 1,
+                        "candidate_side": "long",
+                        "ref_price": 50000.0,
+                        "machine_verdict": "hold",
+                        "reason_code": "REVIEWER_ERROR:LOW_CONFIDENCE",
+                        "reviewer_trace_id": f"tr-legacy-lc-{i}",
                     }
                 )
             for i in range(n_real_err):
@@ -2947,7 +2976,7 @@ def test_pbt_low_confidence_does_not_inflate_error_rate_or_degraded_count(
 
             attr = compute_live_attribution(store, {}, quant_strategy="StratLC")
             assert attr.summary.degraded_count == n_real_err
-            assert attr.summary.blocked_count == n_low_conf
+            assert attr.summary.blocked_count == n_low_conf + n_legacy_low_conf
 
             # Verify synthesize_multi_decision maps LOW_CONFIDENCE -> REVIEWER_LOW_CONFIDENCE
             prov = store.create_provider(

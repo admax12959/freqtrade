@@ -24,6 +24,10 @@ from research.phase_transition.data import (
     validate_panel_completeness,
 )
 from research.phase_transition.evaluation import run_r2_tournament, run_timeframe_tournament
+from research.phase_transition.hawkes_audit import (
+    render_hawkes_audit_markdown,
+    run_frozen_hawkes_4y_audit,
+)
 
 
 def _fmt_num(val: float | None, digits: int = 3) -> str:
@@ -258,8 +262,24 @@ def _cmd_run_r2(cfg: TournamentConfig, cache_dir: Path) -> int:
     return 0
 
 
+def _cmd_audit_hawkes(cfg: TournamentConfig, cache_dir: Path) -> int:
+    report = run_frozen_hawkes_4y_audit(cfg, cache_dir)
+    stamp = datetime.now(tz=UTC).strftime("%Y%m%dT%H%M%SZ")
+    reports_dir = cache_dir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    json_path = reports_dir / f"hawkes_audit_4y_{stamp}.json"
+    md_path = reports_dir / f"hawkes_audit_4y_{stamp}.md"
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    md_text = render_hawkes_audit_markdown(report)
+    md_path.write_text(md_text, encoding="utf-8")
+    print(md_text)
+    print(f"Saved JSON report: {json_path}")
+    print(f"Saved Markdown report: {md_path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint supporting `fetch`, `run`, and `run-r2` subcommands."""
+    """CLI entrypoint supporting `fetch`, `run`, `run-r2`, and `audit-hawkes` subcommands."""
     parser = argparse.ArgumentParser(
         prog="python -m research.phase_transition",
         description=(
@@ -267,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    for cmd_name in ("fetch", "run", "run-r2"):
+    for cmd_name in ("fetch", "run", "run-r2", "audit-hawkes"):
         sp = sub.add_parser(cmd_name)
         sp.add_argument(
             "--cache-dir",
@@ -285,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_fetch(cfg, cache_dir)
         if args.command == "run-r2":
             return _cmd_run_r2(cfg, cache_dir)
+        if args.command == "audit-hawkes":
+            return _cmd_audit_hawkes(cfg, cache_dir)
         return _cmd_run(cfg, cache_dir)
     except (FileNotFoundError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

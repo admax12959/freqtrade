@@ -63,6 +63,7 @@ from freqtrade.llm.types import (
     LLMStatusOut,
     PreflightInvariantOut,
     PromptCreate,
+    PromptDeleteOut,
     PromptDiffOut,
     PromptListOut,
     PromptPreviewRequest,
@@ -498,6 +499,20 @@ def list_providers(config: Config = Depends(get_config)) -> ProviderListOut:
     return ProviderListOut(providers=enriched)
 
 
+@router.get("/providers/{provider_id}", response_model=ProviderOut)
+def get_provider_detail(
+    provider_id: str,
+    config: Config = Depends(get_config),
+) -> ProviderOut:
+    store = _get_store(config)
+    prov = store.get_provider(provider_id)
+    if prov is None:
+        raise HTTPException(status_code=404, detail="未找到指定的 Provider。")
+    mgr = _get_live_manager()
+    bound_map = store.list_provider_bound_roles()
+    return _enrich_provider_out(store, prov, mgr, bound_map)
+
+
 @router.post("/providers", response_model=ProviderOut)
 def create_provider(
     payload: ProviderCreate,
@@ -597,9 +612,38 @@ def list_templates(config: Config = Depends(get_config)) -> PromptTemplateListOu
 
 
 @router.get("/prompts", response_model=PromptListOut)
-def list_prompts(config: Config = Depends(get_config)) -> PromptListOut:
+def list_prompts(
+    include_archived: bool = Query(default=False, description="是否包含已归档的 Prompt 版本"),
+    config: Config = Depends(get_config),
+) -> PromptListOut:
     store = _get_store(config)
-    return PromptListOut(prompts=store.list_prompts())
+    return PromptListOut(prompts=store.list_prompts(include_archived=include_archived))
+
+
+@router.get("/prompts/{prompt_id}", response_model=PromptVersionOut)
+def get_prompt_detail(
+    prompt_id: str,
+    config: Config = Depends(get_config),
+) -> PromptVersionOut:
+    store = _get_store(config)
+    prompt = store.get_prompt(prompt_id)
+    if prompt is None:
+        raise HTTPException(status_code=404, detail="未找到指定的 Prompt 版本。")
+    return prompt
+
+
+@router.delete("/prompts/{prompt_id}", response_model=PromptDeleteOut)
+def delete_prompt(
+    prompt_id: str,
+    config: Config = Depends(get_config),
+) -> PromptDeleteOut:
+    store = _get_store(config)
+    ok, result, msg = store.delete_prompt(prompt_id)
+    if not ok or result is None:
+        if "未找到" in msg:
+            raise HTTPException(status_code=404, detail=msg)
+        _raise_structured_error(409, "PROMPT_IN_USE", msg)
+    return result
 
 
 @router.post("/prompts", response_model=PromptVersionOut)

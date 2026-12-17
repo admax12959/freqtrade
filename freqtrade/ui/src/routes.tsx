@@ -5,7 +5,16 @@ import { LoginView } from '@/components/shell/LoginView';
 import { BacktestPage } from '@/pages/backtest';
 import { ChartsPage } from '@/pages/charts';
 import { DashboardPage } from '@/pages/dashboard';
-import { LlmEvalPage, LlmLogsPage, LlmPromptsPage, LlmProvidersPage } from '@/pages/llm';
+import {
+  LlmEvalPage,
+  LlmEvalRunDetailPage,
+  LlmLogDetailPage,
+  LlmLogsPage,
+  LlmPromptDetailPage,
+  LlmPromptsPage,
+  LlmProviderDetailPage,
+  LlmProvidersPage,
+} from '@/pages/llm';
 import { LogsPage } from '@/pages/logs';
 import { NotificationsPage } from '@/pages/notifications';
 import { SettingsPage } from '@/pages/settings';
@@ -40,9 +49,13 @@ export function AppRoutes() {
         <Route path="/charts" element={<ChartsPage />} />
         <Route path="/backtest" element={<BacktestPage />} />
         <Route path="/llm/providers" element={<LlmProvidersPage />} />
+        <Route path="/llm/providers/:providerId" element={<LlmProviderDetailPage />} />
         <Route path="/llm/prompts" element={<LlmPromptsPage />} />
+        <Route path="/llm/prompts/:promptId" element={<LlmPromptDetailPage />} />
         <Route path="/llm/logs" element={<LlmLogsPage />} />
+        <Route path="/llm/logs/:traceId" element={<LlmLogDetailPage />} />
         <Route path="/llm/eval" element={<LlmEvalPage />} />
+        <Route path="/llm/eval/runs/:runId" element={<LlmEvalRunDetailPage />} />
         <Route path="/logs" element={<LogsPage />} />
         <Route path="/notifications" element={<NotificationsPage />} />
         <Route path="/settings" element={<SettingsPage />} />

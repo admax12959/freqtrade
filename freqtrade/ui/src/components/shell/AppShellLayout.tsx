@@ -622,19 +622,28 @@ export function AppShellLayout() {
             <NavLink
               label={t('nav.llmProviders')}
               leftSection={<IconServer size={16} />}
-              active={location.pathname === '/llm/providers'}
+              active={
+                location.pathname === '/llm/providers' ||
+                location.pathname.startsWith('/llm/providers/')
+              }
               onClick={() => handleNav('/llm/providers')}
             />
             <NavLink
               label={t('nav.llmPrompts')}
               leftSection={<IconFileText size={16} />}
-              active={location.pathname === '/llm/prompts'}
+              active={
+                location.pathname === '/llm/prompts' ||
+                location.pathname.startsWith('/llm/prompts/')
+              }
               onClick={() => handleNav('/llm/prompts')}
             />
             <NavLink
               label={t('nav.llmLogs')}
               leftSection={<IconBrain size={16} />}
-              active={location.pathname === '/llm/logs'}
+              active={
+                location.pathname === '/llm/logs' ||
+                location.pathname.startsWith('/llm/logs/')
+              }
               rightSection={
                 !councilSupported && llmCircuitOpen ? (
                   <Badge size="xs" variant="filled" color="red" data-testid="nav-badge-llm-circuit">
@@ -651,7 +660,10 @@ export function AppShellLayout() {
             <NavLink
               label={t('nav.llmEval')}
               leftSection={<IconChartLine size={16} />}
-              active={location.pathname === '/llm/eval'}
+              active={
+                location.pathname === '/llm/eval' ||
+                location.pathname.startsWith('/llm/eval/')
+              }
               onClick={() => handleNav('/llm/eval')}
             />
 

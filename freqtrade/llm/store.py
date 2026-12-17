@@ -42,6 +42,8 @@ from freqtrade.llm.types import (
     LLMRole,
     OrderAttributionOut,
     PromptCreate,
+    PromptDeleteDisposition,
+    PromptDeleteOut,
     PromptVersionOut,
     ProviderCreate,
     ProviderOut,
@@ -329,6 +331,7 @@ _V2_INCREMENTAL_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("role", "TEXT NOT NULL DEFAULT 'reviewer'"),
         ("hash_version", "INTEGER NOT NULL DEFAULT 1"),
         ("source_template_id", "TEXT NOT NULL DEFAULT ''"),
+        ("is_archived", "INTEGER NOT NULL DEFAULT 0"),
     ),
     "llm_audit_logs": (
         ("run_id", "TEXT"),
@@ -443,12 +446,19 @@ def _row_to_provider_out(
     )
 
 
-def _row_to_prompt_out(row: sqlite3.Row) -> PromptVersionOut:
+def _row_to_prompt_out(
+    row: sqlite3.Row,
+    *,
+    bound_roles: list[str] | None = None,
+    audit_log_count: int = 0,
+    eval_run_count: int = 0,
+) -> PromptVersionOut:
     req_vars = orjson.loads(row["required_vars_json"] or "[]")
     keys = row.keys()
     role_val = str(row["role"]) if "role" in keys and row["role"] else LLMRole.REVIEWER.value
     hash_ver = int(row["hash_version"]) if "hash_version" in keys else 1
     source_tpl = str(row["source_template_id"]) if "source_template_id" in keys else ""
+    is_archived = bool(row["is_archived"]) if "is_archived" in keys else False
     return PromptVersionOut(
         id=row["id"],
         profile=row["profile"],
@@ -465,6 +475,10 @@ def _row_to_prompt_out(row: sqlite3.Row) -> PromptVersionOut:
         allow_thinking=bool(row["allow_thinking"]),
         output_schema_version=row["output_schema_version"],
         is_active=bool(row["is_active"]),
+        is_archived=is_archived,
+        bound_roles=list(bound_roles) if bound_roles is not None else [],
+        audit_log_count=int(audit_log_count),
+        eval_run_count=int(eval_run_count),
         created_at=row["created_at"],
     )
 
@@ -926,9 +940,36 @@ class LLMStore:
                     except Exception:
                         mig_conn.execute("ROLLBACK")
                         raise
+                else:
+                    self._ensure_prompt_archived_column(mig_conn)
             finally:
                 mig_conn.close()
         self._chmod_db_files()
+
+    @staticmethod
+    def _ensure_prompt_archived_column(conn: sqlite3.Connection) -> None:
+        """Idempotently ensure llm_prompt_versions.is_archived exists on pre-existing v2 DBs."""
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(llm_prompt_versions)").fetchall()
+        }
+        if "is_archived" in cols:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cols_locked = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(llm_prompt_versions)").fetchall()
+            }
+            if "is_archived" not in cols_locked:
+                conn.execute(
+                    "ALTER TABLE llm_prompt_versions "
+                    "ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0"
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
     def close(self) -> None:
         with self._write_lock:
@@ -1294,13 +1335,105 @@ class LLMStore:
 
     # --- Prompts (Immutable Versioning) ---
 
-    def list_prompts(self) -> list[PromptVersionOut]:
+    @staticmethod
+    def _prompt_audit_counts(
+        conn: sqlite3.Connection,
+        prompt_ids: list[str],
+        hash_to_ids: dict[str, list[str]],
+    ) -> dict[str, int]:
+        audit_map: dict[str, int] = {pid: 0 for pid in prompt_ids}
+        by_id_rows = conn.execute(
+            "SELECT prompt_version_id, COUNT(*) AS c FROM llm_audit_logs GROUP BY prompt_version_id"
+        ).fetchall()
+        for ar in by_id_rows:
+            pid = str(ar["prompt_version_id"])
+            if pid in audit_map:
+                audit_map[pid] += int(ar["c"])
+        by_hash_rows = conn.execute(
+            "SELECT prompt_hash, COUNT(*) AS c FROM llm_audit_logs "
+            "WHERE prompt_version_id = '' OR prompt_version_id NOT IN "
+            "(SELECT id FROM llm_prompt_versions) GROUP BY prompt_hash"
+        ).fetchall()
+        for hr in by_hash_rows:
+            for pid in hash_to_ids.get(str(hr["prompt_hash"]), []):
+                audit_map[pid] += int(hr["c"])
+        return audit_map
+
+    @staticmethod
+    def _prompt_eval_counts(
+        conn: sqlite3.Connection,
+        prompt_ids: list[str],
+    ) -> dict[str, int]:
+        eval_map: dict[str, int] = {pid: 0 for pid in prompt_ids}
+        for er in conn.execute("SELECT arm_a_prompt_id, arm_b_prompt_id FROM llm_eval_runs"):
+            a_id = str(er["arm_a_prompt_id"] or "")
+            b_id = str(er["arm_b_prompt_id"] or "")
+            if a_id in eval_map:
+                eval_map[a_id] += 1
+            if b_id and b_id != a_id and b_id in eval_map:
+                eval_map[b_id] += 1
+        cert_rows = conn.execute(
+            "SELECT prompt_version_id, COUNT(*) AS c "
+            "FROM llm_eval_certificates GROUP BY prompt_version_id"
+        ).fetchall()
+        for cr in cert_rows:
+            pid = str(cr["prompt_version_id"])
+            if pid in eval_map:
+                eval_map[pid] += int(cr["c"])
+        return eval_map
+
+    @classmethod
+    def _prompt_usage_maps(
+        cls,
+        conn: sqlite3.Connection,
+        rows: list[sqlite3.Row],
+    ) -> tuple[dict[str, list[str]], dict[str, int], dict[str, int]]:
+        if not rows:
+            return {}, {}, {}
+        prompt_ids = [str(r["id"]) for r in rows]
+        hash_to_ids: dict[str, list[str]] = {}
+        for r in rows:
+            hash_to_ids.setdefault(str(r["prompt_hash"]), []).append(str(r["id"]))
+
+        bound_map: dict[str, list[str]] = {pid: [] for pid in prompt_ids}
+        bind_rows = conn.execute(
+            "SELECT prompt_version_id, quant_strategy, role "
+            "FROM llm_strategy_bindings WHERE enabled = 1 "
+            "ORDER BY quant_strategy ASC, role ASC"
+        ).fetchall()
+        for br in bind_rows:
+            pid = str(br["prompt_version_id"])
+            if pid in bound_map:
+                bound_map[pid].append(f"{br['quant_strategy']}:{br['role']}")
+
+        audit_map = cls._prompt_audit_counts(conn, prompt_ids, hash_to_ids)
+        eval_map = cls._prompt_eval_counts(conn, prompt_ids)
+        return bound_map, audit_map, eval_map
+
+    def list_prompts(self, *, include_archived: bool = False) -> list[PromptVersionOut]:
         conn = self._open_readonly()
         try:
-            rows = conn.execute(
-                "SELECT * FROM llm_prompt_versions ORDER BY is_active DESC, created_at DESC"
-            ).fetchall()
-            return [_row_to_prompt_out(r) for r in rows]
+            if include_archived:
+                rows = conn.execute(
+                    "SELECT * FROM llm_prompt_versions "
+                    "ORDER BY is_archived ASC, is_active DESC, created_at DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM llm_prompt_versions "
+                    "WHERE is_archived = 0 "
+                    "ORDER BY is_active DESC, created_at DESC"
+                ).fetchall()
+            bound_map, audit_map, eval_map = self._prompt_usage_maps(conn, rows)
+            return [
+                _row_to_prompt_out(
+                    r,
+                    bound_roles=bound_map.get(str(r["id"]), []),
+                    audit_log_count=audit_map.get(str(r["id"]), 0),
+                    eval_run_count=eval_map.get(str(r["id"]), 0),
+                )
+                for r in rows
+            ]
         finally:
             conn.close()
 
@@ -1310,7 +1443,16 @@ class LLMStore:
             row = conn.execute(
                 "SELECT * FROM llm_prompt_versions WHERE id = ?", (prompt_id,)
             ).fetchone()
-            return _row_to_prompt_out(row) if row else None
+            if not row:
+                return None
+            bound_map, audit_map, eval_map = self._prompt_usage_maps(conn, [row])
+            pid = str(row["id"])
+            return _row_to_prompt_out(
+                row,
+                bound_roles=bound_map.get(pid, []),
+                audit_log_count=audit_map.get(pid, 0),
+                eval_run_count=eval_map.get(pid, 0),
+            )
         finally:
             conn.close()
 
@@ -1394,17 +1536,32 @@ class LLMStore:
                 "SELECT * FROM llm_prompt_versions WHERE prompt_hash = ?", (prompt_hash,)
             ).fetchone()
             if existing:
-                if activate:
-                    conn.execute("UPDATE llm_prompt_versions SET is_active = 0")
-                    conn.execute(
-                        "UPDATE llm_prompt_versions SET is_active = 1 WHERE id = ?",
-                        (existing["id"],),
-                    )
+                needs_update = bool(existing["is_archived"]) or activate
+                if needs_update:
+                    if activate:
+                        conn.execute("UPDATE llm_prompt_versions SET is_active = 0")
+                        conn.execute(
+                            "UPDATE llm_prompt_versions "
+                            "SET is_active = 1, is_archived = 0 WHERE id = ?",
+                            (existing["id"],),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE llm_prompt_versions SET is_archived = 0 WHERE id = ?",
+                            (existing["id"],),
+                        )
                     conn.commit()
                     existing = conn.execute(
                         "SELECT * FROM llm_prompt_versions WHERE id = ?", (existing["id"],)
                     ).fetchone()
-                return _row_to_prompt_out(existing)
+                bound_map, audit_map, eval_map = self._prompt_usage_maps(conn, [existing])
+                pid_existing = str(existing["id"])
+                return _row_to_prompt_out(
+                    existing,
+                    bound_roles=bound_map.get(pid_existing, []),
+                    audit_log_count=audit_map.get(pid_existing, 0),
+                    eval_run_count=eval_map.get(pid_existing, 0),
+                )
 
             pid = uuid4().hex[:12]
             now = _now_iso()
@@ -1441,6 +1598,104 @@ class LLMStore:
             conn.commit()
             row = conn.execute("SELECT * FROM llm_prompt_versions WHERE id = ?", (pid,)).fetchone()
             return _row_to_prompt_out(row)
+
+    def delete_prompt(self, prompt_id: str) -> tuple[bool, PromptDeleteOut | None, str]:
+        """Explicit 3-state prompt deletion state machine:
+        1) Bound by an enabled strategy binding (or legacy is_active) -> blocked (409).
+        2) Referenced by audit logs, eval runs, or eval certificates -> archived (soft hide).
+        3) Unreferenced -> physically deleted.
+        """
+        with self._write_lock:
+            conn = self._open_writer()
+            row = conn.execute(
+                "SELECT id, prompt_hash, is_active, is_archived "
+                "FROM llm_prompt_versions WHERE id = ?",
+                (prompt_id,),
+            ).fetchone()
+            if not row:
+                return False, None, "未找到指定的 Prompt 版本。"
+
+            bound_rows = conn.execute(
+                "SELECT quant_strategy, role FROM llm_strategy_bindings "
+                "WHERE prompt_version_id = ? AND enabled = 1 "
+                "ORDER BY quant_strategy ASC, role ASC",
+                (prompt_id,),
+            ).fetchall()
+            if bound_rows:
+                strat_roles = ", ".join(
+                    f"{b['quant_strategy']}/{b['role']}" for b in bound_rows
+                )
+                return (
+                    False,
+                    None,
+                    f"该 Prompt 版本正在被启用的策略绑定（{strat_roles}）引用，不可删除。",
+                )
+            if row["is_active"]:
+                return False, None, "当前激活的 Prompt 版本不可删除，请先切换绑定其他版本。"
+
+            prompt_hash = str(row["prompt_hash"])
+            audit_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM llm_audit_logs "
+                    "WHERE prompt_version_id = ? OR prompt_hash = ?",
+                    (prompt_id, prompt_hash),
+                ).fetchone()["c"]
+            )
+            eval_run_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM llm_eval_runs "
+                    "WHERE arm_a_prompt_id = ? OR arm_b_prompt_id = ?",
+                    (prompt_id, prompt_id),
+                ).fetchone()["c"]
+            )
+            cert_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS c FROM llm_eval_certificates "
+                    "WHERE prompt_version_id = ?",
+                    (prompt_id,),
+                ).fetchone()["c"]
+            )
+            total_eval_refs = eval_run_cnt + cert_cnt
+
+            if audit_cnt > 0 or total_eval_refs > 0:
+                conn.execute(
+                    "UPDATE llm_prompt_versions SET is_archived = 1 WHERE id = ?",
+                    (prompt_id,),
+                )
+                conn.commit()
+                return (
+                    True,
+                    PromptDeleteOut(
+                        id=prompt_id,
+                        disposition=PromptDeleteDisposition.ARCHIVED,
+                        audit_log_count=audit_cnt,
+                        eval_run_count=total_eval_refs,
+                        detail=(
+                            f"该版本已被历史审计或评测记录引用（日志 {audit_cnt} 条、"
+                            f"评测/凭证 {total_eval_refs} 条），已归档隐藏以保留历史溯源。"
+                        ),
+                    ),
+                    "",
+                )
+
+            conn.execute(
+                "DELETE FROM llm_strategy_bindings "
+                "WHERE prompt_version_id = ? AND enabled = 0",
+                (prompt_id,),
+            )
+            conn.execute("DELETE FROM llm_prompt_versions WHERE id = ?", (prompt_id,))
+            conn.commit()
+            return (
+                True,
+                PromptDeleteOut(
+                    id=prompt_id,
+                    disposition=PromptDeleteDisposition.DELETED,
+                    audit_log_count=0,
+                    eval_run_count=0,
+                    detail="已永久删除未引用的 Prompt 版本。",
+                ),
+                "",
+            )
 
     def activate_prompt(self, prompt_id: str) -> PromptVersionOut | None:
         with self._write_lock:

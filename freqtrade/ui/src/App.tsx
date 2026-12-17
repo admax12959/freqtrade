@@ -7,6 +7,7 @@ import { Notifications } from '@mantine/notifications';
 import hljs from 'highlight.js/lib/core';
 import diffLang from 'highlight.js/lib/languages/diff';
 import jsonLang from 'highlight.js/lib/languages/json';
+import markdownLang from 'highlight.js/lib/languages/markdown';
 import pythonLang from 'highlight.js/lib/languages/python';
 import { BrowserRouter } from 'react-router-dom';
 import { CommandSpotlight } from '@/components/shell/CommandSpotlight';
@@ -18,6 +19,7 @@ import { useUiStore } from '@/store/uiStore';
 hljs.registerLanguage('python', pythonLang);
 hljs.registerLanguage('json', jsonLang);
 hljs.registerLanguage('diff', diffLang);
+hljs.registerLanguage('markdown', markdownLang);
 
 const codeHighlightAdapter = createHighlightJsAdapter(hljs);
 

@@ -14,6 +14,7 @@ import type {
   LLMRole,
   LLMStatusOut,
   PromptCreatePayload,
+  PromptDeleteOut,
   PromptDiffOut,
   PromptPreviewRequest,
   PromptPreviewResponse,
@@ -34,6 +35,9 @@ export const llmApi = {
   // --- Providers ---
   listProviders: (botId: string, opts?: RequestOpts) =>
     botFetch<{ providers: ProviderOut[] }>(botId, '/llm/providers', opts),
+
+  getProvider: (botId: string, providerId: string, opts?: RequestOpts) =>
+    botFetch<ProviderOut>(botId, `/llm/providers/${encodeURIComponent(providerId)}`, opts),
 
   createProvider: (botId: string, payload: ProviderCreatePayload, opts?: RequestOpts) =>
     botFetch<ProviderOut>(botId, '/llm/providers', { method: 'POST', body: payload, ...opts }),
@@ -70,11 +74,24 @@ export const llmApi = {
   listTemplates: (botId: string, opts?: RequestOpts) =>
     botFetch<{ templates: PromptTemplateOut[] }>(botId, '/llm/templates', opts),
 
-  listPrompts: (botId: string, opts?: RequestOpts) =>
-    botFetch<{ prompts: PromptVersionOut[] }>(botId, '/llm/prompts', opts),
+  listPrompts: (botId: string, opts?: RequestOpts & { includeArchived?: boolean }) =>
+    botFetch<{ prompts: PromptVersionOut[] }>(botId, '/llm/prompts', {
+      query: opts?.includeArchived ? { include_archived: true } : undefined,
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
+    }),
+
+  getPrompt: (botId: string, promptId: string, opts?: RequestOpts) =>
+    botFetch<PromptVersionOut>(botId, `/llm/prompts/${encodeURIComponent(promptId)}`, opts),
 
   createPrompt: (botId: string, payload: PromptCreatePayload, opts?: RequestOpts) =>
     botFetch<PromptVersionOut>(botId, '/llm/prompts', { method: 'POST', body: payload, ...opts }),
+
+  deletePrompt: (botId: string, promptId: string, opts?: RequestOpts) =>
+    botFetch<PromptDeleteOut>(botId, `/llm/prompts/${encodeURIComponent(promptId)}`, {
+      method: 'DELETE',
+      ...opts,
+    }),
 
   diffPrompts: (botId: string, promptId: string, againstId: string, opts?: RequestOpts) =>
     botFetch<PromptDiffOut>(botId, `/llm/prompts/${encodeURIComponent(promptId)}/diff`, {

@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import hljs from 'highlight.js/lib/core';
 import diffLang from 'highlight.js/lib/languages/diff';
 import jsonLang from 'highlight.js/lib/languages/json';
+import markdownLang from 'highlight.js/lib/languages/markdown';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LlmPreflightHeader } from '@/components/llm/LlmPreflightHeader';
@@ -26,8 +27,12 @@ import type {
 } from '@/core/api/types';
 import { initI18n } from '@/i18n';
 import { LlmEvalPage } from '@/pages/llm/LlmEvalPage';
+import { LlmEvalRunDetailPage } from '@/pages/llm/LlmEvalRunDetailPage';
+import { LlmLogDetailPage } from '@/pages/llm/LlmLogDetailPage';
 import { LlmLogsPage } from '@/pages/llm/LlmLogsPage';
+import { LlmPromptDetailPage } from '@/pages/llm/LlmPromptDetailPage';
 import { LlmPromptsPage } from '@/pages/llm/LlmPromptsPage';
+import { LlmProviderDetailPage } from '@/pages/llm/LlmProviderDetailPage';
 import { LlmProvidersPage } from '@/pages/llm/LlmProvidersPage';
 import { TradeDetailDrawer } from '@/pages/trade/TradeDetailDrawer';
 import { createEmptyBotRuntime, useBotStore } from '@/store/botStore';
@@ -35,6 +40,7 @@ import { createEmptyBotLlmState, useLlmStore } from '@/store/llmStore';
 
 hljs.registerLanguage('json', jsonLang);
 hljs.registerLanguage('diff', diffLang);
+hljs.registerLanguage('markdown', markdownLang);
 const codeHighlightAdapter = createHighlightJsAdapter(hljs);
 
 function LocationProbe() {
@@ -746,10 +752,15 @@ describe('LLM Prompt Library & Council UI (Phase 4 Item 26)', () => {
     vi.spyOn(llmApi, 'getStatus').mockResolvedValue(makeStatus());
     vi.spyOn(llmApi, 'getLiveAttribution').mockResolvedValue(liveAttr);
     vi.spyOn(llmApi, 'listEvalRuns').mockResolvedValue({ runs: [evalRun] });
+    vi.spyOn(llmApi, 'getEvalRun').mockResolvedValue(evalRun);
+    vi.spyOn(llmApi, 'listEvalSamples').mockResolvedValue({ total: 0, items: [] });
 
     render(
       <TestProviders initialEntries={['/llm/eval']}>
-        <LlmEvalPage />
+        <Routes>
+          <Route path="/llm/eval" element={<LlmEvalPage />} />
+          <Route path="/llm/eval/runs/:runId" element={<LlmEvalRunDetailPage />} />
+        </Routes>
       </TestProviders>,
     );
 
@@ -765,13 +776,18 @@ describe('LLM Prompt Library & Council UI (Phase 4 Item 26)', () => {
     expect(within(liveCard).getByText('Realized PnL (Quote)')).toBeInTheDocument();
     expect(within(liveCard).getByText('Approved (n)')).toBeInTheDocument();
 
-    const gateTable = screen.getByTestId('eval-gate-details-table');
+    // Switch to Offline Replay tab and navigate into dedicated run detail page
+    fireEvent.click(screen.getByTestId('eval-tab-runs'));
+    const runRow = await screen.findByTestId('eval-run-row-eval-1');
+    fireEvent.click(runRow);
+
+    const gateTable = await screen.findByTestId('eval-gate-details-table');
     expect(within(gateTable).getByText('MIN_SCORED_SAMPLES')).toBeInTheDocument();
     expect(within(gateTable).getByText('JSON_ERROR_RATE')).toBeInTheDocument();
     expect(screen.getByTestId('go-to-binding-eval-1')).toBeInTheDocument();
   });
 
-  it('auto-opens DecisionCardDrawer on LlmLogsPage ?trace_id= deep-link and renders side-by-side Reviewer/Critic votes', async () => {
+  it('redirects LlmLogsPage ?trace_id= deep-link to LlmLogDetailPage and renders side-by-side Reviewer/Critic votes', async () => {
     setupBot('live', makeStatus());
 
     const revDetail: AuditLogDetailOut = {
@@ -846,13 +862,14 @@ describe('LLM Prompt Library & Council UI (Phase 4 Item 26)', () => {
       <TestProviders initialEntries={['/llm/logs?trace_id=trace-rev-1']}>
         <Routes>
           <Route path="/llm/logs" element={<LlmLogsPage />} />
+          <Route path="/llm/logs/:traceId" element={<LlmLogDetailPage />} />
         </Routes>
       </TestProviders>,
     );
 
-    const drawer = await screen.findByTestId('decision-card-drawer');
-    expect(drawer).toBeInTheDocument();
-    expect(screen.getByTestId('decision-truncated-badge')).toBeInTheDocument();
+    const detailPage = await screen.findByTestId('llm-log-detail-page');
+    expect(detailPage).toBeInTheDocument();
+    expect(await screen.findByTestId('decision-truncated-badge')).toBeInTheDocument();
 
     const councilComparison = await screen.findByTestId('council-votes-comparison');
     expect(within(councilComparison).getByTestId('council-reviewer-card')).toHaveTextContent(
@@ -1036,5 +1053,133 @@ describe('LLM Prompt Library & Council UI (Phase 4 Item 26)', () => {
 
     expect(screen.queryByTestId('llm-status-popover')).toBeNull();
     expect(consoleErr).not.toHaveBeenCalled();
+  });
+
+  it('supports Prompt list -> create modal -> detail page -> 3-state delete/archive modal flow', async () => {
+    setupBot('live', makeStatus());
+
+    const promptBound: PromptVersionOut = {
+      ...SAMPLE_PROMPTS[0],
+      id: 'pv-bound',
+      profile: 'bound_profile',
+      version: 'v1',
+      bound_roles: ['QwenBinancePerpsStrategy:reviewer'],
+      audit_log_count: 5,
+      eval_run_count: 1,
+    };
+    const promptRef: PromptVersionOut = {
+      ...SAMPLE_PROMPTS[1],
+      id: 'pv-ref',
+      profile: 'ref_profile',
+      version: 'v1',
+      bound_roles: [],
+      audit_log_count: 12,
+      eval_run_count: 2,
+    };
+    const promptFree: PromptVersionOut = {
+      ...SAMPLE_PROMPTS[1],
+      id: 'pv-free',
+      profile: 'free_profile',
+      version: 'v2',
+      bound_roles: [],
+      audit_log_count: 0,
+      eval_run_count: 0,
+    };
+
+    vi.spyOn(llmApi, 'listPrompts').mockResolvedValue({
+      prompts: [promptBound, promptRef, promptFree],
+    });
+    vi.spyOn(llmApi, 'getPrompt').mockResolvedValue(promptRef);
+    vi.spyOn(llmApi, 'listProviders').mockResolvedValue({ providers: SAMPLE_PROVIDERS });
+    vi.spyOn(llmApi, 'listTemplates').mockResolvedValue({ templates: SAMPLE_TEMPLATES });
+    vi.spyOn(llmApi, 'getStatus').mockResolvedValue(makeStatus());
+    vi.spyOn(llmApi, 'listBindings').mockResolvedValue({
+      quant_strategy: 'QwenBinancePerpsStrategy',
+      agent_mode: 'multi',
+      binding_epoch: 1,
+      heterogeneity_status: 'heterogeneous',
+      bindings: [],
+      cold_start_status: null,
+    });
+    const deletePromptSpy = vi.spyOn(llmApi, 'deletePrompt').mockResolvedValue({
+      id: 'pv-ref',
+      disposition: 'archived',
+      audit_log_count: 12,
+      eval_run_count: 2,
+      detail: 'Archived',
+    });
+
+    render(
+      <TestProviders initialEntries={['/llm/prompts']}>
+        <Routes>
+          <Route path="/llm/prompts" element={<LlmPromptsPage />} />
+          <Route path="/llm/prompts/:promptId" element={<LlmPromptDetailPage />} />
+        </Routes>
+      </TestProviders>,
+    );
+
+    // List renders cleanly without permanent create form
+    expect(await screen.findByTestId('prompt-row-pv-bound')).toBeInTheDocument();
+    expect(screen.queryByTestId('prompt-form-profile')).toBeNull();
+
+    // Open Create Modal -> advanced section collapsed by default
+    fireEvent.click(screen.getByTestId('open-create-prompt-btn'));
+    const advancedToggle = await screen.findByTestId('prompt-form-advanced-toggle');
+    expect(advancedToggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    // Bound prompt delete modal blocks confirmation button
+    fireEvent.click(screen.getByTestId('delete-prompt-pv-bound'));
+    const blockedCancel = await screen.findByTestId('prompt-delete-modal-cancel');
+    expect(screen.getByTestId('prompt-delete-modal')).toHaveTextContent(
+      'QwenBinancePerpsStrategy:reviewer',
+    );
+    expect(screen.queryByTestId('prompt-delete-modal-confirm')).toBeNull();
+    fireEvent.click(blockedCancel);
+
+    // Referenced prompt delete modal shows archive mode & calls deletePrompt
+    fireEvent.click(screen.getByTestId('delete-prompt-pv-ref'));
+    const archiveConfirm = await screen.findByTestId('prompt-delete-modal-confirm');
+    expect(archiveConfirm).toHaveTextContent('Confirm Archive');
+    fireEvent.click(archiveConfirm);
+    await waitFor(() => {
+      expect(deletePromptSpy).toHaveBeenCalledWith('bot-1', 'pv-ref');
+    });
+
+    // Click row to navigate into dedicated Prompt Detail Page
+    fireEvent.click(screen.getByTestId('prompt-row-pv-ref'));
+    expect(await screen.findByTestId('llm-prompt-detail-page')).toBeInTheDocument();
+    expect(screen.getByTestId('prompt-detail-tab-diff')).toBeInTheDocument();
+    expect(screen.getByTestId('prompt-detail-tab-preview')).toBeInTheDocument();
+  });
+
+  it('supports Provider list -> detail page navigation and delete confirmation modal', async () => {
+    setupBot('live', makeStatus());
+    vi.spyOn(llmApi, 'listProviders').mockResolvedValue({ providers: SAMPLE_PROVIDERS });
+    vi.spyOn(llmApi, 'getProvider').mockResolvedValue(SAMPLE_PROVIDERS[1]);
+    vi.spyOn(llmApi, 'getStatus').mockResolvedValue(makeStatus());
+    const deleteProviderSpy = vi
+      .spyOn(llmApi, 'deleteProvider')
+      .mockResolvedValue({ deleted: true, id: 'prov-crit' });
+
+    render(
+      <TestProviders initialEntries={['/llm/providers']}>
+        <Routes>
+          <Route path="/llm/providers" element={<LlmProvidersPage />} />
+          <Route path="/llm/providers/:providerId" element={<LlmProviderDetailPage />} />
+        </Routes>
+      </TestProviders>,
+    );
+
+    const critRow = await screen.findByTestId('provider-row-prov-crit');
+    fireEvent.click(critRow);
+
+    expect(await screen.findByTestId('llm-provider-detail-page')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('detail-delete-provider-btn'));
+    const confirmBtn = await screen.findByTestId('provider-delete-modal-confirm');
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(deleteProviderSpy).toHaveBeenCalledWith('bot-1', 'prov-crit');
+    });
   });
 });

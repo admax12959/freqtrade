@@ -73,7 +73,7 @@ export interface LlmStoreState {
   markCouncilUnsupported: (botId: string, unsupported?: boolean) => void;
   fetchStatus: (botId: string, strategy?: string | null) => Promise<LLMStatusOut | null>;
   fetchProviders: (botId: string) => Promise<ProviderOut[]>;
-  fetchPrompts: (botId: string) => Promise<PromptVersionOut[]>;
+  fetchPrompts: (botId: string, includeArchived?: boolean) => Promise<PromptVersionOut[]>;
   fetchTemplates: (botId: string) => Promise<PromptTemplateOut[]>;
   fetchBindings: (botId: string, strategy?: string | null) => Promise<StrategyBindingListOut | null>;
   updateAgentMode: (botId: string, agentMode: AgentMode) => Promise<LLMStatusOut>;
@@ -192,9 +192,14 @@ export const useLlmStore = create<LlmStoreState>()((set, get) => ({
     return resp.providers;
   },
 
-  fetchPrompts: async (botId) => {
+  fetchPrompts: async (botId, includeArchived = false) => {
     const token = resourceCoordinator.begin(`llm-prompts:${botId}`, botId);
-    const resp = await llmApi.listPrompts(botId, { signal: token.signal });
+    const resp = await llmApi.listPrompts(
+      botId,
+      includeArchived
+        ? { signal: token.signal, includeArchived: true }
+        : { signal: token.signal },
+    );
     if (resourceCoordinator.isCurrent(token)) {
       set((state) => ({
         byBot: {

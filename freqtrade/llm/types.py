@@ -102,6 +102,11 @@ class ForwardStatus(StrEnum):
     UNAVAILABLE = "unavailable"
 
 
+class PromptDeleteDisposition(StrEnum):
+    DELETED = "deleted"
+    ARCHIVED = "archived"
+
+
 ResponseFormatMode = Literal["json_schema", "json_object", "none"]
 RoleSlot = Literal["fast", "reasoning", "eval"]
 CertSourceEnv = Literal["live", "dry_run", "cold_start_override", "legacy_migrated"]
@@ -358,7 +363,19 @@ class PromptVersionOut(BaseModel):
     allow_thinking: bool
     output_schema_version: str
     is_active: bool
+    is_archived: bool = False
+    bound_roles: list[str] = Field(default_factory=list)
+    audit_log_count: int = 0
+    eval_run_count: int = 0
     created_at: str
+
+
+class PromptDeleteOut(BaseModel):
+    id: str
+    disposition: PromptDeleteDisposition
+    audit_log_count: int = 0
+    eval_run_count: int = 0
+    detail: str = ""
 
 
 class PromptTemplateOut(BaseModel):

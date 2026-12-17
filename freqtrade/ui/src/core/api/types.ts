@@ -1134,7 +1134,21 @@ export interface PromptVersionOut {
   allow_thinking: boolean;
   output_schema_version: string;
   is_active: boolean;
+  is_archived?: boolean;
+  bound_roles?: string[];
+  audit_log_count?: number;
+  eval_run_count?: number;
   created_at: string;
+}
+
+export type PromptDeleteDisposition = 'deleted' | 'archived';
+
+export interface PromptDeleteOut {
+  id: string;
+  disposition: PromptDeleteDisposition;
+  audit_log_count: number;
+  eval_run_count: number;
+  detail: string;
 }
 
 export interface PromptCreatePayload {

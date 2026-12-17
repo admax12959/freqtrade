@@ -15,7 +15,11 @@ import httpx
 import numpy as np
 import pandas as pd
 
-from research.phase_transition.config import FIFTEEN_MIN_MS, FIVE_MIN_MS, TournamentConfig
+from research.phase_transition.config import (
+    FIVE_MIN_MS,
+    DataCompletenessGate,
+    TournamentConfig,
+)
 
 
 BINANCE_VISION_BASE = "https://data.binance.vision/data/futures/um"
@@ -515,13 +519,24 @@ def build_causal_5m_panel(
     return panel
 
 
-def resample_panel_15m(panel_5m: pd.DataFrame) -> pd.DataFrame:
-    """Strictly causal 5m -> 15m aggregation; incomplete (<3 bars) buckets marked invalid."""
+def resample_panel(panel_5m: pd.DataFrame, target_minutes: int) -> pd.DataFrame:
+    """Strictly causal 5m -> N-minute UTC aggregation; incomplete buckets marked invalid."""
+    if target_minutes < 5 or (target_minutes % 5) != 0 or (1440 % target_minutes) != 0:
+        raise ValueError(
+            f"target_minutes must be a multiple of 5 dividing 1440, got {target_minutes}"
+        )
     if panel_5m.empty:
         return panel_5m.copy()
 
-    df = panel_5m.sort_values("open_time").copy()
-    df["_bucket"] = (df["open_time"] // FIFTEEN_MIN_MS) * FIFTEEN_MIN_MS
+    bucket_ms = target_minutes * 60_000
+    expected_bars = target_minutes // 5
+
+    df = (
+        panel_5m.sort_values("open_time")
+        .drop_duplicates(subset=["open_time"], keep="last")
+        .copy()
+    )
+    df["_bucket"] = (df["open_time"] // bucket_ms) * bucket_ms
     grouped = df.groupby("_bucket", sort=True)
     row_counts = grouped.size()
 
@@ -549,14 +564,19 @@ def resample_panel_15m(panel_5m: pd.DataFrame) -> pd.DataFrame:
         last_funding_rate=("last_funding_rate", "last"),
         funding_settlement_rate=("funding_settlement_rate", "sum"),
     )
-    full_bucket = (row_counts == 3).to_numpy(dtype=bool)
+    full_bucket = (row_counts == expected_bars).to_numpy(dtype=bool)
     agg["kline_valid"] = agg["kline_valid"].to_numpy(dtype=bool) & full_bucket
     agg["prem_valid"] = agg["prem_valid"].to_numpy(dtype=bool) & full_bucket
     agg["metrics_valid"] = agg["metrics_valid"].to_numpy(dtype=bool) & full_bucket
     agg = agg.reset_index().rename(columns={"_bucket": "open_time"})
-    agg.insert(1, "close_time", agg["open_time"] + (FIFTEEN_MIN_MS - 1))
+    agg.insert(1, "close_time", agg["open_time"] + (bucket_ms - 1))
     agg["count"] = agg["count"].astype(np.int64)
     return agg
+
+
+def resample_panel_15m(panel_5m: pd.DataFrame) -> pd.DataFrame:
+    """Strictly causal 5m -> 15m aggregation; backward-compatible wrapper."""
+    return resample_panel(panel_5m, 15)
 
 
 def panel_path(cache_dir: Path, symbol: str) -> Path:
@@ -636,9 +656,10 @@ def load_panels(cfg: TournamentConfig, cache_dir: Path) -> dict[str, pd.DataFram
 def validate_panel_completeness(
     panels: dict[str, pd.DataFrame],
     cfg: TournamentConfig,
+    completeness_gate: DataCompletenessGate | None = None,
 ) -> dict[str, dict[str, dict[str, float]]]:
     """Enforce hard data completeness thresholds on Dev and OOS slices before tournament."""
-    gate = cfg.completeness_gate
+    gate = completeness_gate if completeness_gate is not None else cfg.completeness_gate
     audit: dict[str, dict[str, dict[str, float]]] = {}
     failures: list[str] = []
 

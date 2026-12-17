@@ -39,6 +39,8 @@ class StrategyState:
     pos: PositionState = PositionState.FLAT
     entry_zone: int = 0
     entry_fragility: float = 0.0
+    entry_bar_idx: int = -1
+    entry_metric: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -295,6 +297,8 @@ def _sync_strategy_state(state: StrategyState, realized_pos: PositionState) -> S
         pos=realized_pos,
         entry_zone=state.entry_zone if is_open else 0,
         entry_fragility=state.entry_fragility if is_open else 0.0,
+        entry_bar_idx=state.entry_bar_idx if is_open else -1,
+        entry_metric=state.entry_metric if is_open else 0.0,
     )
 
 

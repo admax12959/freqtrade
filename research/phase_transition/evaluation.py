@@ -22,6 +22,12 @@ from research.phase_transition.config import (
     build_h2_pearson_grid,
     build_h4_grid,
     build_h4_no_perc_grid,
+    build_r2_b2_grid,
+    build_r2_h1_grid,
+    build_r2_h1_no_bocpd_grid,
+    build_r2_h2_grid,
+    build_r2_h2_single_shock_grid,
+    build_r2_h3_grid,
 )
 from research.phase_transition.hypotheses import (
     compute_features_b0,
@@ -36,6 +42,14 @@ from research.phase_transition.hypotheses import (
     make_decide_h1,
     make_decide_h2,
     make_decide_h4,
+)
+from research.phase_transition.regime_hypotheses import (
+    compute_features_r2_h1,
+    compute_features_r2_h2,
+    compute_features_r2_h3,
+    make_decide_r2_h1,
+    make_decide_r2_h2,
+    make_decide_r2_h3,
 )
 from research.phase_transition.simulator import (
     PositionState,
@@ -758,6 +772,306 @@ def run_timeframe_tournament(
             "H1_ablation_atr": _strip_internal_keys(h1_n1_eval),
             "H4_ablation_no_perc": _strip_internal_keys(h4_n1_eval),
             "H4_carry_residual_check": h4_confounder,
+            "B0_buy_and_hold": {"oos_base": asdict(b0_base), "oos_zero": asdict(b0_zero)},
+            "B1_price_momentum": _strip_internal_keys(b1_eval),
+            "B2_taker_ofi_momentum": _strip_internal_keys(b2_eval),
+        },
+    }
+
+
+def _eval_r2_baselines(
+    full_panels: dict[str, pd.DataFrame],
+    dev_panels: dict[str, pd.DataFrame],
+    oos_panels: dict[str, pd.DataFrame],
+    cfg: TournamentConfig,
+) -> tuple[PortfolioMetrics, PortfolioMetrics, dict[str, Any], dict[str, Any]]:
+    """Run B0, B1, and R2-aligned B2 baselines for Round 2."""
+    b0_base = aggregate_portfolio(
+        evaluate_on_slice(
+            full_panels,
+            cfg.oos_start_ms,
+            cfg.oos_end_ms,
+            compute_features_b0,
+            make_decide_b0(),
+            cfg.base_cost,
+        ),
+        cfg,
+    )
+    b0_zero = aggregate_portfolio(
+        evaluate_on_slice(
+            full_panels,
+            cfg.oos_start_ms,
+            cfg.oos_end_ms,
+            compute_features_b0,
+            make_decide_b0(),
+            cfg.zero_cost,
+        ),
+        cfg,
+    )
+    b1_sel = select_dev_params(
+        dev_panels,
+        build_b1_grid(),
+        lambda p: (lambda df: compute_features_b1(df, p, cfg)),
+        make_decide_b1,
+        cfg,
+    )
+    b1_eval = _evaluate_selected_model(
+        full_panels,
+        oos_panels,
+        b1_sel,
+        lambda p: (lambda df: compute_features_b1(df, p, cfg)),
+        make_decide_b1,
+        cfg,
+        run_null=False,
+    )
+    b2_sel = select_dev_params(
+        dev_panels,
+        build_r2_b2_grid(),
+        lambda p: (lambda df: compute_features_b2(df, p, cfg)),
+        make_decide_b2,
+        cfg,
+    )
+    b2_eval = _evaluate_selected_model(
+        full_panels,
+        oos_panels,
+        b2_sel,
+        lambda p: (lambda df: compute_features_b2(df, p, cfg)),
+        make_decide_b2,
+        cfg,
+        run_null=False,
+    )
+    return (b0_base, b0_zero, b1_eval, b2_eval)
+
+
+def _eval_r2_pair(
+    full_panels: dict[str, pd.DataFrame],
+    dev_panels: dict[str, pd.DataFrame],
+    oos_panels: dict[str, pd.DataFrame],
+    cfg: TournamentConfig,
+    main_grid: tuple[tuple[tuple[int, ...], Any], ...],
+    main_feat: Callable[[Any], Callable[[pd.DataFrame], dict[str, np.ndarray]]],
+    main_dec: Callable[
+        [Any], Callable[[StrategyState, dict[str, Any], int], tuple[PositionState, StrategyState]]
+    ],
+    n1_grid: tuple[tuple[tuple[int, ...], Any], ...],
+    n1_feat: Callable[[Any], Callable[[pd.DataFrame], dict[str, np.ndarray]]],
+    n1_dec: Callable[
+        [Any], Callable[[StrategyState, dict[str, Any], int], tuple[PositionState, StrategyState]]
+    ],
+) -> tuple[PlateauSelection, dict[str, Any], dict[str, Any]]:
+    """Run Dev plateau selection and OOS evaluation for a primary R2 hypothesis + its N1."""
+    sel = select_dev_params(dev_panels, main_grid, main_feat, main_dec, cfg)
+    ev = _evaluate_selected_model(
+        full_panels, oos_panels, sel, main_feat, main_dec, cfg, run_null=True
+    )
+    n1_sel = select_dev_params(dev_panels, n1_grid, n1_feat, n1_dec, cfg)
+    n1_ev = _evaluate_selected_model(
+        full_panels, oos_panels, n1_sel, n1_feat, n1_dec, cfg, run_null=False
+    )
+    return (sel, ev, n1_ev)
+
+
+def run_r2_tournament(
+    full_panels: dict[str, pd.DataFrame],
+    cfg: TournamentConfig,
+    timeframe: str,
+    tf_hours: int,
+    prior_round_p_values: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> dict[str, Any]:
+    """Run Round 2 low-frequency regime tournament with local (m=3) + cumulative (m=6) Holm."""
+    dev_panels = {
+        sym: df[
+            (df["open_time"] >= cfg.dev_start_ms) & (df["open_time"] <= cfg.dev_end_ms)
+        ].reset_index(drop=True)
+        for sym, df in full_panels.items()
+    }
+    oos_panels = {
+        sym: df[
+            (df["open_time"] >= cfg.oos_start_ms) & (df["open_time"] <= cfg.oos_end_ms)
+        ].reset_index(drop=True)
+        for sym, df in full_panels.items()
+    }
+
+    b0_base, b0_zero, b1_eval, b2_eval = _eval_r2_baselines(
+        full_panels, dev_panels, oos_panels, cfg
+    )
+    bocpd_cache: dict[tuple[int, float], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    h1_sel, h1_eval, h1_n1_eval = _eval_r2_pair(
+        full_panels,
+        dev_panels,
+        oos_panels,
+        cfg,
+        build_r2_h1_grid(),
+        lambda p: (
+            lambda df: compute_features_r2_h1(
+                df, p, cfg, tf_hours=tf_hours, no_bocpd_ablation=False, bocpd_cache=bocpd_cache
+            )
+        ),
+        lambda p: make_decide_r2_h1(p, no_bocpd_ablation=False),
+        build_r2_h1_no_bocpd_grid(),
+        lambda p: (
+            lambda df: compute_features_r2_h1(
+                df, p, cfg, tf_hours=tf_hours, no_bocpd_ablation=True
+            )
+        ),
+        lambda p: make_decide_r2_h1(p, no_bocpd_ablation=True),
+    )
+
+    h2_sel, h2_eval, h2_n1_eval = _eval_r2_pair(
+        full_panels,
+        dev_panels,
+        oos_panels,
+        cfg,
+        build_r2_h2_grid(),
+        lambda p: (
+            lambda df: compute_features_r2_h2(
+                df, p, cfg, tf_hours=tf_hours, single_shock_ablation=False
+            )
+        ),
+        lambda p: make_decide_r2_h2(p, single_shock_ablation=False),
+        build_r2_h2_single_shock_grid(),
+        lambda p: (
+            lambda df: compute_features_r2_h2(
+                df, p, cfg, tf_hours=tf_hours, single_shock_ablation=True
+            )
+        ),
+        lambda p: make_decide_r2_h2(p, single_shock_ablation=True),
+    )
+
+    h3_sel, h3_eval, h3_n1_eval = _eval_r2_pair(
+        full_panels,
+        dev_panels,
+        oos_panels,
+        cfg,
+        build_r2_h3_grid(),
+        lambda p: (
+            lambda df: compute_features_r2_h3(
+                df, p, cfg, tf_hours=tf_hours, atr_ablation=False, raw_dipole_diag=False
+            )
+        ),
+        make_decide_r2_h3,
+        build_r2_h3_grid(),
+        lambda p: (
+            lambda df: compute_features_r2_h3(
+                df, p, cfg, tf_hours=tf_hours, atr_ablation=True, raw_dipole_diag=False
+            )
+        ),
+        make_decide_r2_h3,
+    )
+    h3_raw_sel = select_dev_params(
+        dev_panels,
+        build_r2_h3_grid(),
+        lambda p: (
+            lambda df: compute_features_r2_h3(
+                df, p, cfg, tf_hours=tf_hours, atr_ablation=False, raw_dipole_diag=True
+            )
+        ),
+        make_decide_r2_h3,
+        cfg,
+    )
+    h3_raw_eval = _evaluate_selected_model(
+        full_panels,
+        oos_panels,
+        h3_raw_sel,
+        lambda p: (
+            lambda df: compute_features_r2_h3(
+                df, p, cfg, tf_hours=tf_hours, atr_ablation=False, raw_dipole_diag=True
+            )
+        ),
+        make_decide_r2_h3,
+        cfg,
+        run_null=False,
+    )
+
+    raw_base_p = {
+        "R2_H1": float(h1_eval["null_base"]["p_raw"]),
+        "R2_H2": float(h2_eval["null_base"]["p_raw"]),
+        "R2_H3": float(h3_eval["null_base"]["p_raw"]),
+    }
+    raw_zero_p = {
+        "R2_H1": float(h1_eval["null_zero"]["p_raw"]),
+        "R2_H2": float(h2_eval["null_zero"]["p_raw"]),
+        "R2_H3": float(h3_eval["null_zero"]["p_raw"]),
+    }
+    local_base_holm = holm_bonferroni(raw_base_p, family_size=3)
+    local_zero_holm = holm_bonferroni(raw_zero_p, family_size=3)
+    cum_base_holm = holm_bonferroni(
+        {
+            "R1_H2": prior_round_p_values[0],
+            "R1_H1": prior_round_p_values[1],
+            "R1_H4": prior_round_p_values[2],
+            **raw_base_p,
+        },
+        family_size=6,
+    )
+    cum_zero_holm = holm_bonferroni(
+        {
+            "R1_H2": prior_round_p_values[0],
+            "R1_H1": prior_round_p_values[1],
+            "R1_H4": prior_round_p_values[2],
+            **raw_zero_p,
+        },
+        family_size=6,
+    )
+
+    b1_b_sh = b1_eval["_metrics_base"].sharpe if "_metrics_base" in b1_eval else float("-inf")
+    b2_b_sh = b2_eval["_metrics_base"].sharpe if "_metrics_base" in b2_eval else float("-inf")
+    b1_z_sh = b1_eval["_metrics_zero"].sharpe if "_metrics_zero" in b1_eval else float("-inf")
+    b2_z_sh = b2_eval["_metrics_zero"].sharpe if "_metrics_zero" in b2_eval else float("-inf")
+    base_max_sh = max(b1_b_sh, b2_b_sh)
+    zero_max_sh = max(b1_z_sh, b2_z_sh)
+
+    verdicts: dict[str, dict[str, Any]] = {}
+    for name, sel, ev, n1_ev in (
+        ("R2_H1", h1_sel, h1_eval, h1_n1_eval),
+        ("R2_H2", h2_sel, h2_eval, h2_n1_eval),
+        ("R2_H3", h3_sel, h3_eval, h3_n1_eval),
+    ):
+        n1_b_sh = n1_ev["_metrics_base"].sharpe if "_metrics_base" in n1_ev else float("-inf")
+        n1_z_sh = n1_ev["_metrics_zero"].sharpe if "_metrics_zero" in n1_ev else float("-inf")
+        stress_ret = (
+            ev["_metrics_stress"].total_return if "_metrics_stress" in ev else float("-inf")
+        )
+        # Strict Second-Look OOS honesty: gate SURVIVED on cumulative m=6 Holm p-value.
+        vres = classify_verdict(
+            dev_selected=sel.selected_params is not None,
+            base_metrics=ev.get("_metrics_base"),
+            zero_metrics=ev.get("_metrics_zero"),
+            stress_2x_total_return=stress_ret,
+            base_holm_p=cum_base_holm[name],
+            zero_holm_p=cum_zero_holm[name],
+            own_n1_base_sharpe=n1_b_sh,
+            own_n1_zero_sharpe=n1_z_sh,
+            baseline_max_base_sharpe=base_max_sh,
+            baseline_max_zero_sharpe=zero_max_sh,
+            confounder_passed=True,
+            gate=cfg.survival_gate,
+        )
+        verdicts[name] = {
+            "verdict": vres.verdict.value,
+            "reason": vres.reason,
+            "base_holm_p": cum_base_holm[name],
+            "zero_holm_p": cum_zero_holm[name],
+            "local_base_holm_m3": local_base_holm[name],
+            "local_zero_holm_m3": local_zero_holm[name],
+            "p_raw_base": raw_base_p[name],
+            "p_raw_zero": raw_zero_p[name],
+        }
+
+    survived_count = sum(1 for v in verdicts.values() if v["verdict"] == Verdict.SURVIVED.value)
+    return {
+        "timeframe": timeframe,
+        "survived_count": survived_count,
+        "verdicts": verdicts,
+        "models": {
+            "R2_H1": _strip_internal_keys(h1_eval),
+            "R2_H2": _strip_internal_keys(h2_eval),
+            "R2_H3": _strip_internal_keys(h3_eval),
+            "R2_H1_ablation_no_bocpd": _strip_internal_keys(h1_n1_eval),
+            "R2_H2_ablation_single_shock": _strip_internal_keys(h2_n1_eval),
+            "R2_H3_ablation_atr": _strip_internal_keys(h3_n1_eval),
+            "R2_H3_raw_dipole_diag": _strip_internal_keys(h3_raw_eval),
             "B0_buy_and_hold": {"oos_base": asdict(b0_base), "oos_zero": asdict(b0_zero)},
             "B1_price_momentum": _strip_internal_keys(b1_eval),
             "B2_taker_ofi_momentum": _strip_internal_keys(b2_eval),

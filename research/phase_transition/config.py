@@ -102,6 +102,33 @@ class B2Params:
 
 
 @dataclass(frozen=True)
+class R2H1Params:
+    """R2-H1: Log-space BOCPD-NIG + Order-3 Permutation Entropy (3 params)."""
+
+    hazard_h: float
+    w_pe: int
+    pe_max: float
+
+
+@dataclass(frozen=True)
+class R2H2Params:
+    """R2-H2: 1D Exponential-Kernel Hawkes Seismic Aftershock Process (3 params)."""
+
+    z_quake: float
+    decay_tau: int
+    q_crit: float
+
+
+@dataclass(frozen=True)
+class R2H3Params:
+    """R2-H3: Quantile-Calibrated Landau Phase Transition + De-Arbed Crowding (3 params)."""
+
+    w_slow: int
+    q_crit: float
+    h_c: float
+
+
+@dataclass(frozen=True)
 class TournamentConfig:
     """Single authoritative configuration for data, models, nulls, and verdicts."""
 
@@ -241,12 +268,106 @@ def build_b1_grid() -> tuple[tuple[tuple[int, int], B1Params], ...]:
     )
 
 
-def build_b2_grid() -> tuple[tuple[tuple[int, int], B2Params], ...]:
+def build_b2_grid(
+    h_cs: tuple[float, ...] = (0.10, 0.20),
+) -> tuple[tuple[tuple[int, int], B2Params], ...]:
     """Pre-registered 6-point grid for B2 pure taker OFI momentum baseline."""
     windows = (6, 12, 24)
-    h_cs = (0.10, 0.20)
     return tuple(
         ((i, j), B2Params(window=w, h_c=hc))
         for i, w in enumerate(windows)
         for j, hc in enumerate(h_cs)
+    )
+
+
+def build_r2_b2_grid() -> tuple[tuple[tuple[int, int], B2Params], ...]:
+    """Round 2 B2 grid aligned with low-frequency R2-H3 nucleation thresholds."""
+    return build_b2_grid(h_cs=(0.05, 0.12))
+
+
+def build_r2_h1_grid() -> tuple[tuple[tuple[int, int, int], R2H1Params], ...]:
+    """Pre-registered 12-point grid for R2-H1 (BOCPD + Permutation Entropy)."""
+    hazards = (1.0 / 48.0, 1.0 / 120.0)
+    w_pes = (24, 48, 72)
+    pe_maxs = (0.88, 0.94)
+    return tuple(
+        ((i, j, k), R2H1Params(hazard_h=hz, w_pe=wp, pe_max=pm))
+        for i, hz in enumerate(hazards)
+        for j, wp in enumerate(w_pes)
+        for k, pm in enumerate(pe_maxs)
+    )
+
+
+def build_r2_h1_no_bocpd_grid() -> tuple[tuple[tuple[int, int], R2H1Params], ...]:
+    """Pre-registered 6-point 2D grid for R2_H1_ablation_no_bocpd."""
+    w_pes = (24, 48, 72)
+    pe_maxs = (0.88, 0.94)
+    return tuple(
+        ((i, j), R2H1Params(hazard_h=0.0, w_pe=wp, pe_max=pm))
+        for i, wp in enumerate(w_pes)
+        for j, pm in enumerate(pe_maxs)
+    )
+
+
+def build_r2_h2_grid() -> tuple[tuple[tuple[int, int, int], R2H2Params], ...]:
+    """Pre-registered 12-point grid for R2-H2 (Hawkes seismic aftershock)."""
+    z_quakes = (1.5, 2.0)
+    taus = (6, 12, 24)
+    q_crits = (0.80, 0.90)
+    return tuple(
+        ((i, j, k), R2H2Params(z_quake=zq, decay_tau=tau, q_crit=qc))
+        for i, zq in enumerate(z_quakes)
+        for j, tau in enumerate(taus)
+        for k, qc in enumerate(q_crits)
+    )
+
+
+def build_r2_h2_single_shock_grid() -> tuple[tuple[tuple[int, int], R2H2Params], ...]:
+    """Pre-registered 6-point 2D grid for R2_H2_ablation_single_shock."""
+    z_quakes = (1.5, 2.0)
+    taus = (6, 12, 24)
+    return tuple(
+        ((i, j), R2H2Params(z_quake=zq, decay_tau=tau, q_crit=0.0))
+        for i, zq in enumerate(z_quakes)
+        for j, tau in enumerate(taus)
+    )
+
+
+def build_r2_h3_grid() -> tuple[tuple[tuple[int, int, int], R2H3Params], ...]:
+    """Pre-registered 12-point grid for R2-H3 (quantile Landau + de-arbed crowding)."""
+    w_slows = (24, 48, 96)
+    q_crits = (0.80, 0.90)
+    h_cs = (0.05, 0.12)
+    return tuple(
+        ((i, j, k), R2H3Params(w_slow=ws, q_crit=qc, h_c=hc))
+        for i, ws in enumerate(w_slows)
+        for j, qc in enumerate(q_crits)
+        for k, hc in enumerate(h_cs)
+    )
+
+
+def r2_survival_gate_4h() -> SurvivalGate:
+    """Secondary 4h survival gate with trade-count floor scaled for 4x lower frequency."""
+    return SurvivalGate(
+        min_dev_trades=30,
+        min_oos_trades=25,
+        min_trades_per_active_symbol=4,
+    )
+
+
+def r2_completeness_gate_1h() -> DataCompletenessGate:
+    """Post-resample completeness gate for 1h panels."""
+    return DataCompletenessGate(
+        min_kline_valid_ratio=0.98,
+        min_prem_valid_ratio=0.98,
+        min_metrics_valid_ratio=0.94,
+    )
+
+
+def r2_completeness_gate_4h() -> DataCompletenessGate:
+    """Post-resample completeness gate for 4h panels."""
+    return DataCompletenessGate(
+        min_kline_valid_ratio=0.95,
+        min_prem_valid_ratio=0.95,
+        min_metrics_valid_ratio=0.90,
     )

@@ -667,3 +667,8 @@ def make_decide_b2(
         return (state.pos, state)
 
     return decide
+
+
+# Public aliases for Round 2 reuse without code duplication.
+true_range_norm = _true_range_norm
+rolling_carry_residual = _rolling_carry_residual

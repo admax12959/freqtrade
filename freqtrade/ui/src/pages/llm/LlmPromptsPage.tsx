@@ -38,7 +38,14 @@ import {
 } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { formatUtcTimestamp, isAbortError, shortHash } from '@/components/llm/formatters';
+import {
+  circuitBadgeColor,
+  formatCircuitLabel,
+  formatUtcTimestamp,
+  isAbortError,
+  isProviderUnhealthy,
+  shortHash,
+} from '@/components/llm/formatters';
 import { LlmDeleteConfirmModal } from '@/components/llm/LlmDeleteConfirmModal';
 import {
   parseLlmStructuredError,
@@ -341,12 +348,43 @@ export function LlmPromptsPage() {
     }
   };
 
+  const fallbackBoundRolesByPromptId = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const b of bindings) {
+      if (!b.enabled || !b.prompt_version_id) {
+        continue;
+      }
+      const label = `${b.quant_strategy}:${b.role}`;
+      const list = map.get(b.prompt_version_id) ?? [];
+      if (!list.includes(label)) {
+        list.push(label);
+      }
+      map.set(b.prompt_version_id, list);
+    }
+    return map;
+  }, [bindings]);
+
+  const resolveEffectiveBoundRoles = useCallback(
+    (prompt: PromptVersionOut): string[] => {
+      const fromBackend = prompt.bound_roles ?? [];
+      const fromBindings = fallbackBoundRolesByPromptId.get(prompt.id) ?? [];
+      if (fromBackend.length === 0) {
+        return fromBindings;
+      }
+      if (fromBindings.length === 0) {
+        return fromBackend;
+      }
+      return Array.from(new Set([...fromBackend, ...fromBindings]));
+    },
+    [fallbackBoundRolesByPromptId],
+  );
+
   const deleteModalProps = useMemo(() => {
     if (!deleteTarget) {
       return null;
     }
     const name = `${deleteTarget.profile}@${deleteTarget.version}`;
-    const boundRoles = deleteTarget.bound_roles ?? [];
+    const boundRoles = resolveEffectiveBoundRoles(deleteTarget);
     const auditCnt = deleteTarget.audit_log_count ?? 0;
     const evalCnt = deleteTarget.eval_run_count ?? 0;
 
@@ -386,7 +424,7 @@ export function LlmPromptsPage() {
       warningText: undefined,
       confirmLabel: t('prompts.deleteModal.deleteConfirm'),
     };
-  }, [deleteTarget, t]);
+  }, [deleteTarget, resolveEffectiveBoundRoles, t]);
 
   if (!activeBotId) {
     return (
@@ -523,7 +561,7 @@ export function LlmPromptsPage() {
                     </Table.Thead>
                     <Table.Tbody>
                       {filteredPrompts.map((prompt) => {
-                        const boundRoles = prompt.bound_roles ?? [];
+                        const boundRoles = resolveEffectiveBoundRoles(prompt);
                         const isBound = boundRoles.length > 0 || prompt.is_active;
                         const detailPath = `/llm/prompts/${encodeURIComponent(prompt.id)}`;
 
@@ -706,7 +744,7 @@ export function LlmPromptsPage() {
                     data-testid="bindings-strategy-select"
                   />
                 ) : currentStrategy ? (
-                  <Badge size="sm" variant="outline" color="blue" ff="monospace">
+                  <Badge size="sm" variant="outline" color="blue" ff="monospace" tt="none">
                     {currentStrategy}
                   </Badge>
                 ) : null}
@@ -798,21 +836,41 @@ export function LlmPromptsPage() {
                             </Table.Td>
                             <Table.Td>
                               {binding ? (
-                                <Anchor
-                                  size="xs"
-                                  ff="monospace"
-                                  href={`/llm/providers/${encodeURIComponent(binding.provider_id)}`}
-                                  onClick={(e) => {
-                                    e.preventDefault();
-                                    navigate(
-                                      `/llm/providers/${encodeURIComponent(binding.provider_id)}`,
-                                    );
-                                  }}
-                                >
-                                  {provider
-                                    ? `${provider.name} (${provider.model})`
-                                    : binding.provider_id}
-                                </Anchor>
+                                <Group gap={6} wrap="wrap">
+                                  <Anchor
+                                    size="xs"
+                                    ff="monospace"
+                                    href={`/llm/providers/${encodeURIComponent(binding.provider_id)}`}
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      navigate(
+                                        `/llm/providers/${encodeURIComponent(binding.provider_id)}`,
+                                      );
+                                    }}
+                                  >
+                                    {provider
+                                      ? `${provider.name} (${provider.model})`
+                                      : binding.provider_id}
+                                  </Anchor>
+                                  {provider && isProviderUnhealthy(provider) ? (
+                                    <Tooltip
+                                      label={
+                                        provider.last_error_detail ||
+                                        provider.last_error_class ||
+                                        t('providers.unhealthyDefaultReason')
+                                      }
+                                    >
+                                      <Badge
+                                        size="xs"
+                                        variant="filled"
+                                        color={circuitBadgeColor(provider.circuit_state)}
+                                        data-testid={`binding-provider-unhealthy-${role}`}
+                                      >
+                                        {formatCircuitLabel(provider.circuit_state, t)}
+                                      </Badge>
+                                    </Tooltip>
+                                  ) : null}
+                                </Group>
                               ) : (
                                 <Text size="xs" c="dimmed">
                                   —

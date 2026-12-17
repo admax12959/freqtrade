@@ -36,9 +36,13 @@ import {
   actionBadgeColor,
   circuitBadgeColor,
   errorBadgeColor,
+  formatCircuitLabel,
+  formatErrorClassLabel,
+  formatGateOutcomeLabel,
   formatUtcTimestamp,
   gateOutcomeBadgeColor,
   isAbortError,
+  isAuditError,
   LLM_ACTIONS,
   LLM_ERROR_CLASSES,
   LLM_GATE_OUTCOMES,
@@ -295,7 +299,7 @@ export function LlmLogsPage() {
                   size="sm"
                   data-testid="llm-circuit-badge"
                 >
-                  {status?.circuit_state ?? '—'}
+                  {status?.circuit_state ? formatCircuitLabel(status.circuit_state, t) : '—'}
                 </Badge>
               </Group>
 
@@ -598,7 +602,16 @@ export function LlmLogsPage() {
                           <Badge size="xs" variant="light" color={actionBadgeColor(row.action)}>
                             {row.action}
                           </Badge>
-                          {row.role === 'critic' && row.veto !== null ? (
+                          {row.role === 'critic' && isAuditError(row.error_class) ? (
+                            <Badge
+                              size="xs"
+                              variant="light"
+                              color="orange"
+                              data-testid={`log-degraded-fallback-${row.trace_id}`}
+                            >
+                              {t('logs.degradedFallback')}
+                            </Badge>
+                          ) : row.role === 'critic' && row.veto !== null ? (
                             <Badge
                               size="xs"
                               variant={row.veto ? 'filled' : 'outline'}
@@ -622,7 +635,7 @@ export function LlmLogsPage() {
                       <Table.Td>
                         <Group gap={4} wrap="wrap">
                           <Badge size="xs" variant="light" color={errorBadgeColor(row.error_class)}>
-                            {row.error_class}
+                            {formatErrorClassLabel(row.error_class, t)}
                           </Badge>
                           {row.gate_outcome && row.gate_outcome !== 'none' ? (
                             <Badge
@@ -630,7 +643,7 @@ export function LlmLogsPage() {
                               variant="outline"
                               color={gateOutcomeBadgeColor(row.gate_outcome)}
                             >
-                              {row.gate_outcome}
+                              {formatGateOutcomeLabel(row.gate_outcome, t)}
                             </Badge>
                           ) : null}
                           {row.is_truncated ? (

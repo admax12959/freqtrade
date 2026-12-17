@@ -269,9 +269,9 @@ export function LlmEvalPage() {
     const labels = groups.map((g) => shortHash(g.prompt_hash, 8));
     return {
       tooltip: { trigger: 'axis' },
-      legend: { bottom: 0 },
-      grid: { left: 40, right: 16, top: 24, bottom: 40 },
-      xAxis: { type: 'category', data: labels },
+      legend: { bottom: 4 },
+      grid: { left: 44, right: 16, top: 24, bottom: 56 },
+      xAxis: { type: 'category', data: labels, axisLabel: { margin: 10 } },
       yAxis: { type: 'value', axisLabel: { formatter: '{value}%' } },
       series: [
         {
@@ -574,42 +574,77 @@ export function LlmEvalPage() {
                     {t('eval.twoLedger.emptyMachine')}
                   </Text>
                 ) : (
-                  <Table.ScrollContainer minWidth={920}>
+                  <Table.ScrollContainer minWidth={1020}>
                     <Table highlightOnHover verticalSpacing="xs">
                       <Table.Thead>
                         <Table.Tr>
                           <Table.Th>{t('eval.twoLedger.machineCols.strategy')}</Table.Th>
-                          <Table.Th>{t('eval.twoLedger.machineCols.role')}</Table.Th>
+                          <Table.Th miw={96} style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.twoLedger.machineCols.role')}
+                          </Table.Th>
                           <Table.Th>{t('eval.twoLedger.machineCols.prompt')}</Table.Th>
                           <Table.Th>{t('eval.twoLedger.machineCols.model')}</Table.Th>
-                          <Table.Th>{t('eval.twoLedger.machineCols.signals')}</Table.Th>
-                          <Table.Th>{t('eval.twoLedger.machineCols.actionRate')}</Table.Th>
-                          <Table.Th>{t('eval.twoLedger.machineCols.vetoRate')}</Table.Th>
-                          <Table.Th>{t('eval.twoLedger.machineCols.avgFwd4Bps')}</Table.Th>
-                          <Table.Th>{t('eval.twoLedger.machineCols.filterAlphaBps')}</Table.Th>
-                          <Table.Th>{t('eval.twoLedger.machineCols.missingFwd')}</Table.Th>
-                          <Table.Th>{t('eval.twoLedger.machineCols.coveragePct')}</Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.twoLedger.machineCols.signals')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.twoLedger.machineCols.degraded')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.twoLedger.machineCols.actionRate')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.twoLedger.machineCols.vetoRate')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.twoLedger.machineCols.avgFwd4Bps')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.twoLedger.machineCols.filterAlphaBps')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.twoLedger.machineCols.missingFwd')}
+                          </Table.Th>
+                          <Table.Th style={{ whiteSpace: 'nowrap' }}>
+                            {t('eval.twoLedger.machineCols.coveragePct')}
+                          </Table.Th>
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
                         {machineRows.map((row) => (
                           <Table.Tr key={row.group_key}>
                             <Table.Td ff="monospace">{row.quant_strategy}</Table.Td>
-                            <Table.Td>
+                            <Table.Td style={{ whiteSpace: 'nowrap' }}>
                               <Badge
                                 size="xs"
                                 variant="light"
+                                tt="none"
                                 color={row.role === 'critic' ? 'violet' : 'blue'}
                               >
                                 {t(`roles.${row.role}`, { defaultValue: row.role })}
                               </Badge>
                             </Table.Td>
-                            <Table.Td ff="monospace">
+                            <Table.Td ff="monospace" style={{ whiteSpace: 'nowrap' }}>
                               {promptLabelMap.get(row.prompt_version_id) ??
                                 shortHash(row.prompt_version_id, 8)}
                             </Table.Td>
-                            <Table.Td ff="monospace">{row.provider_model_snapshot || '—'}</Table.Td>
+                            <Table.Td>
+                              <Tooltip label={row.provider_model_snapshot || '—'}>
+                                <Text size="xs" ff="monospace" truncate="end" maw={220}>
+                                  {row.provider_model_snapshot || '—'}
+                                </Text>
+                              </Tooltip>
+                            </Table.Td>
                             <Table.Td ff="monospace">{row.n_signals}</Table.Td>
+                            <Table.Td ff="monospace">
+                              <Text
+                                size="xs"
+                                ff="monospace"
+                                c={(row.degraded_n ?? 0) > 0 ? 'orange' : 'dimmed'}
+                              >
+                                {row.degraded_n ?? 0}
+                              </Text>
+                            </Table.Td>
                             <Table.Td ff="monospace">
                               {formatNullablePercent(row.action_rate, { isRatio: true })}
                             </Table.Td>
@@ -715,7 +750,13 @@ export function LlmEvalPage() {
                 <Text size="sm" fw={600} mb="xs">
                   {t('eval.liveSection.chartTitle')}
                 </Text>
-                <EChartBox option={groupChartOption} height={260} />
+                {liveData.by_group.every((g) => g.trades === 0) ? (
+                  <Text size="xs" c="dimmed" py="md" ta="center">
+                    {t('eval.liveSection.emptyGroupChart')}
+                  </Text>
+                ) : (
+                  <EChartBox option={groupChartOption} height={260} />
+                )}
               </Paper>
             ) : null}
           </Stack>

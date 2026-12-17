@@ -2626,6 +2626,39 @@ class LLMStore:
         finally:
             conn.close()
 
+    def get_providers_latest_errors(self) -> dict[str, tuple[str, str]]:
+        """Return latest active error (error_class, error_detail) per provider.
+
+        Only includes providers whose most recent audit record has error_class != 'NONE',
+        so recovered providers automatically clear stale error notices.
+        """
+        conn = self._open_readonly()
+        try:
+            rows = conn.execute(
+                """
+                WITH ranked AS (
+                    SELECT
+                        provider_id,
+                        error_class,
+                        error_detail,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY provider_id
+                            ORDER BY ts_utc DESC, rowid DESC
+                        ) AS rn
+                    FROM llm_audit_logs
+                )
+                SELECT provider_id, error_class, error_detail
+                FROM ranked
+                WHERE rn = 1 AND error_class != 'NONE'
+                """
+            ).fetchall()
+            return {
+                str(r["provider_id"]): (str(r["error_class"]), str(r["error_detail"] or ""))
+                for r in rows
+            }
+        finally:
+            conn.close()
+
     # --- Append-Only Eval Certificates ---
 
     def append_eval_certificate(

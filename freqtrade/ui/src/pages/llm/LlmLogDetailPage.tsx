@@ -32,9 +32,11 @@ import { useNavigate, useParams } from 'react-router-dom';
 import {
   actionBadgeColor,
   errorBadgeColor,
+  formatErrorClassLabel,
   formatUtcTimestamp,
   gateOutcomeBadgeColor,
   isAbortError,
+  isAuditError,
   shortHash,
 } from '@/components/llm/formatters';
 import { parseLlmStructuredError } from '@/components/llm/LlmErrorHelpers';
@@ -209,7 +211,7 @@ export function LlmLogDetailPage() {
               {detail.action}
             </Badge>
             <Badge size="sm" variant="light" color={errorBadgeColor(detail.error_class)}>
-              {detail.error_class}
+              {formatErrorClassLabel(detail.error_class, t)}
             </Badge>
             {detail.is_truncated ? (
               <Badge
@@ -443,13 +445,24 @@ export function LlmLogDetailPage() {
                   <Badge size="sm" variant="light" color="violet">
                     {t('logs.criticCardTitle')}
                   </Badge>
-                  <Badge
-                    size="sm"
-                    variant={councilPair.critic?.veto ? 'filled' : 'light'}
-                    color={councilPair.critic?.veto ? 'red' : 'teal'}
-                  >
-                    {councilPair.critic?.veto ? t('logs.vetoYes') : t('logs.vetoNo')}
-                  </Badge>
+                  {isAuditError(councilPair.critic?.error_class) ? (
+                    <Badge
+                      size="sm"
+                      variant="light"
+                      color="orange"
+                      data-testid="council-critic-degraded-badge"
+                    >
+                      {t('logs.degradedFallback')}
+                    </Badge>
+                  ) : (
+                    <Badge
+                      size="sm"
+                      variant={councilPair.critic?.veto ? 'filled' : 'light'}
+                      color={councilPair.critic?.veto ? 'red' : 'teal'}
+                    >
+                      {councilPair.critic?.veto ? t('logs.vetoYes') : t('logs.vetoNo')}
+                    </Badge>
+                  )}
                 </Group>
                 <Text size="xs" ff="monospace" c="dimmed">
                   {t('drawer.confidence')}:{' '}

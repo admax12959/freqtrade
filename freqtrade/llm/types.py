@@ -307,6 +307,9 @@ class ProviderOut(BaseModel):
     updated_at: str
     bound_roles: list[str] = Field(default_factory=list)
     circuit_state: str = CircuitState.CLOSED.value
+    consecutive_failures: int = 0
+    last_error_class: str | None = None
+    last_error_detail: str = ""
     today_requests: int = 0
     today_tokens: int = 0
     daily_token_ratio: float = 0.0
@@ -716,6 +719,7 @@ class MachineLedgerRow(BaseModel):
     avg_fwd_ret_4_bps: float | None = None
     filter_alpha_bps: float | None = None
     missing_fwd_n: int = 0
+    degraded_n: int = 0
     coverage_pct: float = 0.0
 
 

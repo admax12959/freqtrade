@@ -25,6 +25,22 @@ export const llmEn = {
     reviewer: 'Reviewer',
     critic: 'Critic',
   },
+  errorStates: {
+    NONE: 'OK',
+    CONNECTION_ERROR: 'Connection Error',
+    CIRCUIT_OPEN: 'Circuit Open',
+    TIMEOUT: 'Timeout',
+    STALE_TTL: 'Stale TTL',
+    HTTP_5XX: 'HTTP 5xx',
+    HTTP_4XX: 'HTTP 4xx',
+    INVALID_JSON: 'Invalid JSON',
+    SCHEMA_VALIDATION_ERROR: 'Schema Error',
+    THINKING_TRUNCATED: 'Truncated',
+    LOW_CONFIDENCE: 'Low Confidence',
+    RATE_LIMITED: 'Rate Limited',
+    SSRF_BLOCKED: 'SSRF Blocked',
+    UNAVAILABLE: 'Unavailable',
+  },
   shell: {
     modeSingle: 'Single',
     modeMulti: 'Multi',
@@ -182,9 +198,9 @@ export const llmEn = {
     none: 'none (Prompt-enforced JSON)',
   },
   circuitStates: {
-    CLOSED: 'Healthy (CLOSED)',
-    OPEN: 'Tripped (OPEN)',
-    HALF_OPEN: 'Probing (HALF_OPEN)',
+    CLOSED: 'Healthy',
+    OPEN: 'Circuit Open',
+    HALF_OPEN: 'Half-Open',
   },
   actions: {
     long: 'LONG',
@@ -193,7 +209,7 @@ export const llmEn = {
     exit: 'EXIT',
   },
   gateOutcomes: {
-    none: 'None (none)',
+    none: 'None',
     approved: 'Approved',
     blocked: 'Blocked',
     degraded: 'Degraded',
@@ -206,7 +222,7 @@ export const llmEn = {
     canceled: 'Canceled',
   },
   providers: {
-    title: 'LLM Providers',
+    title: 'Providers',
     addButton: 'Add Provider',
     searchPlaceholder: 'Search name, model, or base URL…',
     quickColabButton: 'Colab llama.cpp (8001)',
@@ -234,6 +250,10 @@ export const llmEn = {
     circuitCol: 'Circuit',
     quotaCol: 'Daily Quota',
     quotaDetail: '{{requests}} req · {{tokens}} tok ({{pct}}%)',
+    failuresShort: '{{count}} consecutive failures',
+    unhealthyWarningTitle: 'Selected Provider is "{{state}}"',
+    unhealthyWarningDesc: 'Provider "{{name}}" has {{failures}} consecutive failures ({{detail}}). Live inference or replay may fail until connectivity recovers.',
+    unhealthyDefaultReason: 'Upstream endpoint unreachable or circuit breaker open',
     deleteInUseTooltip: 'Provider is referenced by an enabled 2D binding',
     activationKeyInvalidationWarn: 'Changing model, URL, format mode, chat_template_kwargs, or max_tokens invalidates live Eval certificates.',
     unbound: 'Unbound',
@@ -271,7 +291,7 @@ export const llmEn = {
     },
   },
   prompts: {
-    title: 'Prompt Management',
+    title: 'Prompts',
     addButton: 'New Prompt',
     searchPlaceholder: 'Search profile, version, or hash…',
     showArchivedLabel: 'Show archived',
@@ -378,7 +398,7 @@ export const llmEn = {
     },
   },
   logs: {
-    title: 'LLM Request Audit Logs & Health',
+    title: 'Request Logs',
     autoRefreshLabel: '10s Auto-Refresh',
     kpi: {
       circuitTitle: 'Circuit Breaker & Runtime',
@@ -448,6 +468,7 @@ export const llmEn = {
     reasonCodeLabel: 'Reason Code',
     vetoYes: 'VETO',
     vetoNo: 'PASS',
+    degradedFallback: 'Degraded Fallback',
     table: {
       time: 'Time (UTC)',
       pair: 'Pair',
@@ -505,7 +526,7 @@ export const llmEn = {
     loadError: 'Failed to load decision trace detail',
   },
   eval: {
-    title: 'LLM Live Attribution & Offline A/B Replay',
+    title: 'Evaluation',
     liveSection: {
       title: 'Live / Dry-Run Attribution',
       sinceLabel: 'Since (ISO)',
@@ -529,6 +550,7 @@ export const llmEn = {
       },
       groupTableTitle: 'Performance by Prompt × Provider',
       chartTitle: 'Group Metrics Comparison (%)',
+      emptyGroupChart: 'No reconciled trades in this window yet; group performance chart will appear once trades close.',
       emptyGroups: 'No grouped attribution records available.',
       columns: {
         promptHash: 'Prompt',
@@ -605,6 +627,7 @@ export const llmEn = {
         launchSuccess: 'Started offline replay run "{{name}}".',
         validationRequired: 'Required field',
         advancedSection: 'Advanced Filters & Gate Thresholds',
+        unhealthyProviderWarning: 'Selected provider(s) ({{names}}) currently have an open/half-open circuit. Launching replay now will likely fail or degrade samples until connectivity is restored.',
       },
       samplesDrawer: {
         title: 'Replay Samples — {{name}}',
@@ -653,6 +676,7 @@ export const llmEn = {
         prompt: 'Prompt',
         model: 'Model',
         signals: 'Signals (n)',
+        degraded: 'Degraded (n)',
         actionRate: 'Action Rate (%)',
         vetoRate: 'Veto Rate (%)',
         avgFwd4Bps: 'Avg Fwd +4 (bps)',

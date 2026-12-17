@@ -28,7 +28,12 @@ import {
 } from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { circuitBadgeColor, isAbortError } from '@/components/llm/formatters';
+import {
+  circuitBadgeColor,
+  formatCircuitLabel,
+  formatErrorClassLabel,
+  isAbortError,
+} from '@/components/llm/formatters';
 import { LlmDeleteConfirmModal } from '@/components/llm/LlmDeleteConfirmModal';
 import { parseLlmStructuredError } from '@/components/llm/LlmErrorHelpers';
 import { LlmPageHeader } from '@/components/llm/LlmPageHeader';
@@ -299,7 +304,7 @@ export function LlmProvidersPage() {
                       </Table.Td>
                       <Table.Td>
                         <Tooltip label={prov.model}>
-                          <Text size="xs" ff="monospace" truncate="end" maw={200}>
+                          <Text size="xs" ff="monospace" truncate="end" maw={260}>
                             {prov.model}
                           </Text>
                         </Tooltip>
@@ -326,23 +331,55 @@ export function LlmProvidersPage() {
                         </Group>
                       </Table.Td>
                       <Table.Td>
-                        <Badge
-                          size="xs"
-                          variant={circuitState === 'CLOSED' ? 'light' : 'filled'}
-                          color={circuitBadgeColor(circuitState)}
-                          data-testid={`provider-circuit-${prov.id}`}
-                        >
-                          {circuitState}
-                        </Badge>
+                        <Stack gap={2} miw={110}>
+                          <Badge
+                            size="xs"
+                            variant={circuitState === 'CLOSED' ? 'light' : 'filled'}
+                            color={circuitBadgeColor(circuitState)}
+                            data-testid={`provider-circuit-${prov.id}`}
+                          >
+                            {formatCircuitLabel(circuitState, t)}
+                          </Badge>
+                          {(prov.consecutive_failures ?? 0) > 0 || prov.last_error_class ? (
+                            <Tooltip
+                              label={
+                                prov.last_error_detail ||
+                                prov.last_error_class ||
+                                t('providers.unhealthyDefaultReason')
+                              }
+                            >
+                              <Text
+                                size="xs"
+                                c="red"
+                                ff="monospace"
+                                truncate="end"
+                                maw={180}
+                                data-testid={`provider-error-summary-${prov.id}`}
+                              >
+                                {(prov.consecutive_failures ?? 0) > 0
+                                  ? t('providers.failuresShort', {
+                                      count: prov.consecutive_failures,
+                                    })
+                                  : ''}
+                                {(prov.consecutive_failures ?? 0) > 0 && prov.last_error_class
+                                  ? ' · '
+                                  : ''}
+                                {prov.last_error_class
+                                  ? formatErrorClassLabel(prov.last_error_class, t)
+                                  : ''}
+                              </Text>
+                            </Tooltip>
+                          ) : null}
+                        </Stack>
                       </Table.Td>
                       <Table.Td>
-                        <Stack gap={2} w={150} data-testid={`provider-quota-${prov.id}`}>
+                        <Stack gap={2} miw={168} data-testid={`provider-quota-${prov.id}`}>
                           <Progress
                             value={Math.max(0, Math.min(100, quotaPct))}
                             size="xs"
                             color={quotaColor}
                           />
-                          <Text size="xs" c="dimmed" ff="monospace">
+                          <Text size="xs" c="dimmed" ff="monospace" style={{ whiteSpace: 'nowrap' }}>
                             {t('providers.quotaDetail', {
                               requests: prov.today_requests ?? 0,
                               tokens: prov.today_tokens ?? 0,

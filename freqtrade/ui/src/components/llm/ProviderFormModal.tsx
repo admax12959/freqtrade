@@ -253,7 +253,7 @@ export function ProviderFormModal({
       }
       data-testid="provider-form-modal"
     >
-      <form onSubmit={handleSubmit}>
+      <form onSubmit={handleSubmit} autoComplete="off">
         <Stack gap="sm">
           {!editingProvider ? (
             <Group justify="flex-end">
@@ -283,32 +283,40 @@ export function ProviderFormModal({
           ) : null}
 
           <TextInput
+            name="llm_provider_name"
             label={t('providers.modal.nameLabel')}
             placeholder={t('providers.modal.namePlaceholder')}
             required
+            autoComplete="off"
             data-autofocus
             {...form.getInputProps('name')}
           />
 
           <TextInput
+            name="llm_provider_base_url"
             label={t('providers.modal.baseUrlLabel')}
             placeholder={t('providers.modal.baseUrlPlaceholder')}
             required
             spellCheck={false}
             autoCapitalize="none"
+            autoComplete="off"
             {...form.getInputProps('base_url')}
           />
 
           <TextInput
+            name="llm_provider_model"
             label={t('providers.modal.modelLabel')}
             placeholder={t('providers.modal.modelPlaceholder')}
             required
             spellCheck={false}
             autoCapitalize="none"
+            autoComplete="off"
+            data-testid="provider-form-model-input"
             {...form.getInputProps('model')}
           />
 
           <PasswordInput
+            name="llm_provider_api_key"
             label={t('providers.modal.apiKeyLabel')}
             placeholder={
               editingProvider
@@ -316,7 +324,8 @@ export function ProviderFormModal({
                 : t('providers.modal.apiKeyCreatePlaceholder')
             }
             disabled={editingProvider !== null && form.values.clear_api_key}
-            autoComplete="off"
+            autoComplete="new-password"
+            data-testid="provider-form-apikey-input"
             {...form.getInputProps('api_key')}
           />
 

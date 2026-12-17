@@ -1,7 +1,8 @@
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
+import type { TFunction } from 'i18next';
 import { ApiError } from '@/core/api/client';
-import type { ResponseFormatMode, RoleSlot } from '@/core/api/types';
+import type { ProviderOut, ResponseFormatMode, RoleSlot } from '@/core/api/types';
 
 dayjs.extend(utc);
 
@@ -45,6 +46,32 @@ export function circuitBadgeColor(state?: string | null): string {
     default:
       return 'gray';
   }
+}
+
+export function isProviderUnhealthy(
+  provider?: Pick<ProviderOut, 'circuit_state'> | null,
+): boolean {
+  const state = provider?.circuit_state;
+  return state === 'OPEN' || state === 'HALF_OPEN';
+}
+
+export function isAuditError(errorClass?: string | null): boolean {
+  return Boolean(errorClass && errorClass !== 'NONE');
+}
+
+export function formatCircuitLabel(state: string | null | undefined, t: TFunction): string {
+  const key = state || 'CLOSED';
+  return t(`circuitStates.${key}`, { defaultValue: key });
+}
+
+export function formatErrorClassLabel(errorClass: string | null | undefined, t: TFunction): string {
+  const key = errorClass || 'NONE';
+  return t(`errorStates.${key}`, { defaultValue: key });
+}
+
+export function formatGateOutcomeLabel(outcome: string | null | undefined, t: TFunction): string {
+  const key = (outcome || 'none').toLowerCase();
+  return t(`gateOutcomes.${key}`, { defaultValue: outcome || 'none' });
 }
 
 export function actionBadgeColor(action?: string | null): string {

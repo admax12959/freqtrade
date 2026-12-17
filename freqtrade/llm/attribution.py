@@ -23,6 +23,7 @@ from freqtrade.enums import CandleType
 from freqtrade.llm.store import LLMStore
 from freqtrade.llm.types import (
     AttributionEventType,
+    ErrorClass,
     ExecutionStatus,
     ForwardStatus,
     HumanDecision,
@@ -735,6 +736,37 @@ def _compute_legacy_live_attribution(
     return LiveAttributionOut(summary=summary, by_group=by_group, machine_ledger=[], live_ledger=[])
 
 
+def _classify_audit_execution(audit: dict[str, Any] | None) -> tuple[bool, bool]:
+    """Return (is_completed, is_error) for an audit record."""
+    raw_status = (audit or {}).get("execution_status") or ExecutionStatus.COMPLETED.value
+    raw_err = str((audit or {}).get("error_class") or ErrorClass.NONE.value)
+    is_error = raw_err != ErrorClass.NONE.value
+    is_completed = str(raw_status) == ExecutionStatus.COMPLETED.value and not is_error
+    return is_completed, is_error
+
+
+def _compute_machine_filter_alpha(
+    role: str,
+    approved_bps: list[float],
+    completed_bps: list[float],
+    non_vetoed_bps: list[float],
+    vetoed_bps: list[float],
+) -> float | None:
+    if role == LLMRole.REVIEWER.value:
+        if not approved_bps or not completed_bps:
+            return None
+        return round(
+            (sum(approved_bps) / len(approved_bps)) - (sum(completed_bps) / len(completed_bps)),
+            2,
+        )
+    if not non_vetoed_bps or not vetoed_bps:
+        return None
+    return round(
+        (sum(non_vetoed_bps) / len(non_vetoed_bps)) - (sum(vetoed_bps) / len(vetoed_bps)),
+        2,
+    )
+
+
 def _summarize_machine_group(
     strat: str,
     role: str,
@@ -745,7 +777,9 @@ def _summarize_machine_group(
     n_signals = len(items)
     missing_fwd_n = 0
     completed_n = 0
+    degraded_n = 0
     all_bps: list[float] = []
+    completed_bps: list[float] = []
     approved_bps: list[float] = []
     vetoed_bps: list[float] = []
     non_vetoed_bps: list[float] = []
@@ -754,10 +788,9 @@ def _summarize_machine_group(
 
     for run, audit in items:
         c_side = str(run["candidate_side"])
-        raw_status = (audit or {}).get("execution_status") or ExecutionStatus.COMPLETED.value
-        is_completed = str(raw_status) == ExecutionStatus.COMPLETED.value
-        if is_completed:
-            completed_n += 1
+        is_completed, is_error = _classify_audit_execution(audit)
+        degraded_n += int(is_error)
+        completed_n += int(is_completed)
 
         is_mat = (
             str(run.get("forward_status") or "") == ForwardStatus.MATERIALIZED.value
@@ -768,9 +801,11 @@ def _summarize_machine_group(
             missing_fwd_n += 1
         else:
             all_bps.append(net_bps)
+            if is_completed:
+                completed_bps.append(net_bps)
 
         if role == LLMRole.REVIEWER.value:
-            if str(run.get("machine_verdict") or "hold") == c_side:
+            if is_completed and str(run.get("machine_verdict") or "hold") == c_side:
                 approved_count += 1
                 if net_bps is not None:
                     approved_bps.append(net_bps)
@@ -784,7 +819,7 @@ def _summarize_machine_group(
                 elif net_bps is not None:
                     non_vetoed_bps.append(net_bps)
 
-    action_rate = round(approved_count / n_signals, 4) if n_signals > 0 else 0.0
+    action_rate = round(approved_count / completed_n, 4) if completed_n > 0 else 0.0
     veto_rate = (
         round(vetoed_count / completed_n, 4)
         if role == LLMRole.CRITIC.value and completed_n > 0
@@ -792,21 +827,9 @@ def _summarize_machine_group(
     )
     avg_fwd = round(sum(all_bps) / len(all_bps), 2) if all_bps else None
     coverage_pct = round((completed_n / n_signals) * 100.0, 2) if n_signals > 0 else 0.0
-    if role == LLMRole.REVIEWER.value:
-        filter_alpha = (
-            round((sum(approved_bps) / len(approved_bps)) - (sum(all_bps) / len(all_bps)), 2)
-            if approved_bps and all_bps
-            else None
-        )
-    else:
-        filter_alpha = (
-            round(
-                (sum(non_vetoed_bps) / len(non_vetoed_bps)) - (sum(vetoed_bps) / len(vetoed_bps)),
-                2,
-            )
-            if non_vetoed_bps and vetoed_bps
-            else None
-        )
+    filter_alpha = _compute_machine_filter_alpha(
+        role, approved_bps, completed_bps, non_vetoed_bps, vetoed_bps
+    )
 
     return MachineLedgerRow(
         group_key=f"{strat}|{role}|{prompt_vid}|{model_snap}",
@@ -820,6 +843,7 @@ def _summarize_machine_group(
         avg_fwd_ret_4_bps=avg_fwd,
         filter_alpha_bps=filter_alpha,
         missing_fwd_n=missing_fwd_n,
+        degraded_n=degraded_n,
         coverage_pct=coverage_pct,
     )
 

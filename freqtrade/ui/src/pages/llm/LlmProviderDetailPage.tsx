@@ -31,8 +31,11 @@ import { useNavigate, useParams } from 'react-router-dom';
 import {
   circuitBadgeColor,
   errorBadgeColor,
+  formatCircuitLabel,
+  formatErrorClassLabel,
   formatUtcTimestamp,
   isAbortError,
+  isProviderUnhealthy,
 } from '@/components/llm/formatters';
 import { LlmDeleteConfirmModal } from '@/components/llm/LlmDeleteConfirmModal';
 import { parseLlmStructuredError } from '@/components/llm/LlmErrorHelpers';
@@ -196,7 +199,7 @@ export function LlmProviderDetailPage() {
             variant={circuitState === 'CLOSED' ? 'light' : 'filled'}
             color={circuitBadgeColor(circuitState)}
           >
-            {circuitState}
+            {formatCircuitLabel(circuitState, t)}
           </Badge>
         }
         actions={
@@ -241,6 +244,32 @@ export function LlmProviderDetailPage() {
           </>
         }
       />
+
+      {isProviderUnhealthy(provider) ||
+      (provider.consecutive_failures ?? 0) > 0 ||
+      provider.last_error_class ? (
+        <Alert
+          color={circuitState === 'OPEN' ? 'red' : 'orange'}
+          variant="light"
+          icon={<IconAlertTriangle size={16} />}
+          title={t('providers.unhealthyWarningTitle', {
+            state: formatCircuitLabel(circuitState, t),
+          })}
+          data-testid="provider-detail-unhealthy-alert"
+        >
+          <Text size="sm">
+            {t('providers.unhealthyWarningDesc', {
+              name: provider.name,
+              failures: provider.consecutive_failures ?? 0,
+              detail:
+                provider.last_error_detail ||
+                (provider.last_error_class
+                  ? formatErrorClassLabel(provider.last_error_class, t)
+                  : t('providers.unhealthyDefaultReason')),
+            })}
+          </Text>
+        </Alert>
+      ) : null}
 
       {testResult ? (
         <Alert

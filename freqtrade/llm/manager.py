@@ -513,6 +513,9 @@ class LLMManager:
     def get_provider_circuit_state(self, provider_id: str) -> CircuitState:
         return self._get_provider_breaker(provider_id).state
 
+    def get_provider_consecutive_failures(self, provider_id: str) -> int:
+        return int(self._get_provider_breaker(provider_id).consecutive_failures)
+
     def get_provider_usage_snapshot(self, provider_id: str) -> dict[str, Any]:
         return self._get_provider_budget(provider_id).get_usage_snapshot()
 

@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Alert,
   Button,
   Collapse,
   Divider,
+  Grid,
   Group,
   Modal,
   NumberInput,
@@ -16,7 +18,12 @@ import {
 } from '@mantine/core';
 import { useForm } from '@mantine/form';
 import { notifications } from '@mantine/notifications';
-import { IconChevronDown, IconChevronRight, IconPlayerPlay } from '@tabler/icons-react';
+import {
+  IconAlertTriangle,
+  IconChevronDown,
+  IconChevronRight,
+  IconPlayerPlay,
+} from '@tabler/icons-react';
 import { useTranslation } from 'react-i18next';
 import { llmApi } from '@/core/api/llmApi';
 import type {
@@ -26,7 +33,7 @@ import type {
   ProviderOut,
   SnapshotSource,
 } from '@/core/api/types';
-import { shortHash } from './formatters';
+import { formatCircuitLabel, isProviderUnhealthy, shortHash } from './formatters';
 import { parseLlmStructuredError } from './LlmErrorHelpers';
 
 interface EvalLaunchFormValues {
@@ -109,7 +116,14 @@ export function EvalLaunchModal({
     }
     setAdvancedOpen(false);
     const activeProv = providers.find((p) => p.is_active) ?? providers[0];
+    const boundRolePrompt = prompts.find(
+      (p) =>
+        !p.is_archived &&
+        (p.role ?? 'reviewer') === defaultRole &&
+        (p.bound_roles?.length ?? 0) > 0,
+    );
     const rolePrompt =
+      boundRolePrompt ??
       prompts.find((p) => !p.is_archived && (p.role ?? 'reviewer') === defaultRole) ??
       prompts.find((p) => !p.is_archived) ??
       prompts[0];
@@ -137,9 +151,19 @@ export function EvalLaunchModal({
   }, [opened, defaultStrategy, defaultRole, defaultSnapshotSource]);
 
   const providerOptions = useMemo(
-    () => providers.map((p) => ({ value: p.id, label: `${p.name} (${p.model})` })),
-    [providers],
+    () =>
+      providers.map((p) => {
+        const unhealthy = isProviderUnhealthy(p);
+        const stateTag = unhealthy ? ` [${formatCircuitLabel(p.circuit_state, t)}]` : '';
+        return { value: p.id, label: `${p.name} (${p.model})${stateTag}` };
+      }),
+    [providers, t],
   );
+
+  const unhealthySelectedProviders = useMemo(() => {
+    const ids = new Set([form.values.arm_a_provider_id, form.values.arm_b_provider_id].filter(Boolean));
+    return providers.filter((p) => ids.has(p.id) && isProviderUnhealthy(p));
+  }, [providers, form.values.arm_a_provider_id, form.values.arm_b_provider_id]);
 
   const promptOptions = useMemo(
     () =>
@@ -212,40 +236,64 @@ export function EvalLaunchModal({
             {...form.getInputProps('name')}
           />
 
-          <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
-            <TextInput
-              label={t('eval.twoLedger.strategyLabel')}
-              placeholder="QwenBinancePerpsStrategy"
-              spellCheck={false}
-              {...form.getInputProps('quant_strategy')}
-            />
-            <Stack gap={4}>
-              <Text size="sm" fw={500}>
-                {t('eval.twoLedger.roleLabel')}
-              </Text>
-              <SegmentedControl
-                fullWidth
-                size="sm"
-                value={form.values.role}
-                onChange={(v) =>
-                  form.setFieldValue('role', v === 'critic' ? 'critic' : 'reviewer')
-                }
-                data={[
-                  { value: 'reviewer', label: t('roles.reviewer') },
-                  { value: 'critic', label: t('roles.critic') },
-                ]}
+          <Grid gutter="sm" align="end">
+            <Grid.Col span={{ base: 12, sm: 5 }}>
+              <TextInput
+                label={t('eval.twoLedger.strategyLabel')}
+                placeholder="QwenBinancePerpsStrategy"
+                spellCheck={false}
+                {...form.getInputProps('quant_strategy')}
               />
-            </Stack>
-            <Select
-              label={t('eval.twoLedger.snapshotSourceLabel')}
-              allowDeselect={false}
-              data={[
-                { value: 'live', label: t('eval.twoLedger.snapshotLive') },
-                { value: 'dry_run', label: t('eval.twoLedger.snapshotDryRun') },
-              ]}
-              {...form.getInputProps('snapshot_source')}
-            />
-          </SimpleGrid>
+            </Grid.Col>
+            <Grid.Col span={{ base: 12, sm: 4 }}>
+              <Stack gap={4}>
+                <Text size="sm" fw={500}>
+                  {t('eval.twoLedger.roleLabel')}
+                </Text>
+                <SegmentedControl
+                  fullWidth
+                  size="sm"
+                  value={form.values.role}
+                  onChange={(v) =>
+                    form.setFieldValue('role', v === 'critic' ? 'critic' : 'reviewer')
+                  }
+                  data={[
+                    { value: 'reviewer', label: t('roles.reviewer') },
+                    { value: 'critic', label: t('roles.critic') },
+                  ]}
+                />
+              </Stack>
+            </Grid.Col>
+            <Grid.Col span={{ base: 12, sm: 3 }}>
+              <Select
+                label={t('eval.twoLedger.snapshotSourceLabel')}
+                allowDeselect={false}
+                data={[
+                  { value: 'live', label: t('eval.twoLedger.snapshotLive') },
+                  { value: 'dry_run', label: t('eval.twoLedger.snapshotDryRun') },
+                ]}
+                {...form.getInputProps('snapshot_source')}
+              />
+            </Grid.Col>
+          </Grid>
+
+          {unhealthySelectedProviders.length > 0 ? (
+            <Alert
+              color="orange"
+              variant="light"
+              icon={<IconAlertTriangle size={16} />}
+              title={t('providers.unhealthyWarningTitle', {
+                state: formatCircuitLabel(unhealthySelectedProviders[0].circuit_state, t),
+              })}
+              data-testid="eval-launch-provider-unhealthy-alert"
+            >
+              <Text size="xs">
+                {t('eval.replaySection.launchModal.unhealthyProviderWarning', {
+                  names: unhealthySelectedProviders.map((p) => p.name).join(', '),
+                })}
+              </Text>
+            </Alert>
+          ) : null}
 
           <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
             <Select
@@ -330,7 +378,7 @@ export function EvalLaunchModal({
                     {...form.getInputProps('until')}
                   />
                 </SimpleGrid>
-                <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="sm">
+                <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="sm" style={{ alignItems: 'end' }}>
                   <NumberInput
                     label={t('eval.replaySection.launchModal.limitLabel')}
                     min={1}

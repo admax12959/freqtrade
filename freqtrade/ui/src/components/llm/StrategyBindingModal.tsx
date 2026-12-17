@@ -28,7 +28,7 @@ import type {
 } from '@/core/api/types';
 import { useHitstop } from '@/core/timing/useHitstop';
 import { useLlmStore } from '@/store/llmStore';
-import { shortHash } from './formatters';
+import { formatCircuitLabel, isProviderUnhealthy, shortHash } from './formatters';
 import { parseLlmStructuredError, type ParsedStructuredError } from './LlmErrorHelpers';
 
 export interface StrategyBindingModalProps {
@@ -84,12 +84,22 @@ export function StrategyBindingModal({
 
   const providerOptions = useMemo(
     () =>
-      providers.map((p) => ({
-        value: p.id,
-        label: `${p.name} (${p.model})`,
-      })),
-    [providers],
+      providers.map((p) => {
+        const unhealthy = isProviderUnhealthy(p);
+        const stateTag = unhealthy ? ` [${formatCircuitLabel(p.circuit_state, t)}]` : '';
+        return {
+          value: p.id,
+          label: `${p.name} (${p.model})${stateTag}`,
+        };
+      }),
+    [providers, t],
   );
+
+  const selectedProvider = useMemo(
+    () => providers.find((p) => p.id === providerId) ?? null,
+    [providers, providerId],
+  );
+  const selectedProviderUnhealthy = isProviderUnhealthy(selectedProvider);
 
   useEffect(() => {
     if (!opened) {
@@ -191,6 +201,29 @@ export function StrategyBindingModal({
           data-testid="binding-provider-select"
         />
 
+        {selectedProviderUnhealthy && selectedProvider ? (
+          <Alert
+            color="orange"
+            variant="light"
+            icon={<IconAlertTriangle size={16} />}
+            title={t('providers.unhealthyWarningTitle', {
+              state: formatCircuitLabel(selectedProvider.circuit_state, t),
+            })}
+            data-testid="binding-provider-unhealthy-alert"
+          >
+            <Text size="xs">
+              {t('providers.unhealthyWarningDesc', {
+                name: selectedProvider.name,
+                failures: selectedProvider.consecutive_failures ?? 0,
+                detail:
+                  selectedProvider.last_error_detail ||
+                  selectedProvider.last_error_class ||
+                  t('providers.unhealthyDefaultReason'),
+              })}
+            </Text>
+          </Alert>
+        ) : null}
+
         <Switch
           label={t('bindings.enabledLabel')}
           checked={enabled}
@@ -237,22 +270,6 @@ export function StrategyBindingModal({
             </Stack>
           </Alert>
         ) : null}
-
-        <Group justify="flex-end" gap="xs">
-          <Button type="button" variant="default" size="sm" onClick={handleClose} disabled={saving}>
-            {t('common.cancel')}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            loading={saving}
-            disabled={!promptId || !providerId || !strategy}
-            onClick={() => void submitBinding()}
-            data-testid="save-binding-btn"
-          >
-            {t('bindings.saveBinding')}
-          </Button>
-        </Group>
 
         {activeColdStart ? (
           <>
@@ -385,6 +402,24 @@ export function StrategyBindingModal({
             </Stack>
           </>
         ) : null}
+
+        <Divider />
+
+        <Group justify="flex-end" gap="xs" data-testid="binding-modal-footer">
+          <Button type="button" variant="default" size="sm" onClick={handleClose} disabled={saving}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            loading={saving}
+            disabled={!promptId || !providerId || !strategy}
+            onClick={() => void submitBinding()}
+            data-testid="save-binding-btn"
+          >
+            {t('bindings.saveBinding')}
+          </Button>
+        </Group>
       </Stack>
     </Modal>
   );

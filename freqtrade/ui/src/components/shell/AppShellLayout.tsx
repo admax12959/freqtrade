@@ -228,6 +228,12 @@ export function AppShellLayout() {
   const runningJobsCount = runtime?.activeBgJobs.filter((j) => j.running).length ?? 0;
   const llmCircuitOpen = llmStatus?.circuit_state === 'OPEN';
   const llmCircuitHalf = llmStatus?.circuit_state === 'HALF_OPEN';
+  const providersList = botLlm?.providers ?? [];
+  const anyProviderOpen =
+    providersList.some((p) => p.circuit_state === 'OPEN') || llmCircuitOpen;
+  const anyProviderHalf =
+    !anyProviderOpen &&
+    (providersList.some((p) => p.circuit_state === 'HALF_OPEN') || llmCircuitHalf);
 
   // Principle #6 (Graceful Degradation): silently hide new council capsule on legacy backends
   const councilSupported = Boolean(
@@ -625,6 +631,27 @@ export function AppShellLayout() {
               active={
                 location.pathname === '/llm/providers' ||
                 location.pathname.startsWith('/llm/providers/')
+              }
+              rightSection={
+                anyProviderOpen ? (
+                  <Badge
+                    size="xs"
+                    variant="filled"
+                    color="red"
+                    data-testid="nav-badge-provider-health"
+                  >
+                    {t('llm:circuitStates.OPEN', { defaultValue: 'OPEN' })}
+                  </Badge>
+                ) : anyProviderHalf ? (
+                  <Badge
+                    size="xs"
+                    variant="light"
+                    color="yellow"
+                    data-testid="nav-badge-provider-health"
+                  >
+                    {t('llm:circuitStates.HALF_OPEN', { defaultValue: 'HALF_OPEN' })}
+                  </Badge>
+                ) : null
               }
               onClick={() => handleNav('/llm/providers')}
             />

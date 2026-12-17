@@ -220,26 +220,45 @@ def _enrich_provider_out(
     prov_out: ProviderOut,
     mgr: Any | None,
     bound_roles_map: dict[str, list[str]],
+    latest_errors_map: dict[str, tuple[str, str]] | None = None,
 ) -> ProviderOut:
     roles = bound_roles_map.get(prov_out.id, prov_out.bound_roles)
     if mgr is not None:
         usage = mgr.get_provider_usage_snapshot(prov_out.id)
         cb_state = mgr.get_provider_circuit_state(prov_out.id).value
+        consec_failures = (
+            int(mgr.get_provider_consecutive_failures(prov_out.id))
+            if hasattr(mgr, "get_provider_consecutive_failures")
+            else 0
+        )
         today_req = int(usage["today_requests"])
         today_tok = int(usage["today_tokens"])
         ratio = float(usage["daily_token_ratio"])
     else:
         usage = store.get_provider_today_usage(prov_out.id)
         cb_state = CircuitState.CLOSED.value
+        consec_failures = 0
         today_req = int(usage.get("requests_used") or 0)
         today_tok = int(usage.get("tokens_used") or 0)
         limit = int(prov_out.daily_token_limit or 0)
         ratio = round(today_tok / limit, 4) if limit > 0 else 0.0
 
+    err_map = (
+        latest_errors_map
+        if latest_errors_map is not None
+        else store.get_providers_latest_errors()
+    )
+    err_entry = err_map.get(prov_out.id)
+    last_err_class = err_entry[0] if err_entry else None
+    last_err_detail = err_entry[1] if err_entry else ""
+
     return prov_out.model_copy(
         update={
             "bound_roles": list(roles),
             "circuit_state": cb_state,
+            "consecutive_failures": consec_failures,
+            "last_error_class": last_err_class,
+            "last_error_detail": last_err_detail,
             "today_requests": today_req,
             "today_tokens": today_tok,
             "daily_token_ratio": ratio,
@@ -493,8 +512,10 @@ def list_providers(config: Config = Depends(get_config)) -> ProviderListOut:
     store = _get_store(config)
     mgr = _get_live_manager()
     bound_map = store.list_provider_bound_roles()
+    latest_errors_map = store.get_providers_latest_errors()
     enriched = [
-        _enrich_provider_out(store, p, mgr, bound_map) for p in store.list_providers()
+        _enrich_provider_out(store, p, mgr, bound_map, latest_errors_map)
+        for p in store.list_providers()
     ]
     return ProviderListOut(providers=enriched)
 

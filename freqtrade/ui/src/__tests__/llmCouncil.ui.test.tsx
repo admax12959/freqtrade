@@ -651,14 +651,19 @@ describe('LLM Prompt Library & Council UI (Phase 4 Item 26)', () => {
     expect(screen.getByTestId('provider-bound-role-prov-rev')).toHaveTextContent(
       'QwenBinancePerpsStrategy:reviewer',
     );
-    expect(screen.getByTestId('provider-circuit-prov-crit')).toHaveTextContent('HALF_OPEN');
+    expect(screen.getByTestId('provider-circuit-prov-crit')).toHaveTextContent('Half-Open');
     expect(screen.getByTestId('provider-quota-prov-rev')).toHaveTextContent('90%');
     expect(screen.getByTestId('delete-provider-prov-rev')).toBeDisabled();
     expect(screen.getByTestId('delete-provider-prov-crit')).not.toBeDisabled();
 
-    // Editing model triggers live-cert invalidation warning
+    // Editing model triggers live-cert invalidation warning and isolates browser credential autofill
     fireEvent.click(screen.getByTestId('edit-provider-prov-rev'));
     const modelInput = await screen.findByLabelText(/Model Name/i);
+    expect(modelInput).toHaveAttribute('autocomplete', 'off');
+    expect(modelInput).toHaveAttribute('name', 'llm_provider_model');
+    const apiKeyInput = screen.getByTestId('provider-form-apikey-input');
+    expect(apiKeyInput).toHaveAttribute('autocomplete', 'new-password');
+    expect(apiKeyInput).toHaveAttribute('name', 'llm_provider_api_key');
     expect(screen.queryByTestId('activation-key-warning')).toBeNull();
     fireEvent.change(modelInput, { target: { value: 'qwen3-72b' } });
     expect(screen.getByTestId('activation-key-warning')).toBeInTheDocument();
@@ -1181,5 +1186,121 @@ describe('LLM Prompt Library & Council UI (Phase 4 Item 26)', () => {
     await waitFor(() => {
       expect(deleteProviderSpy).toHaveBeenCalledWith('bot-1', 'prov-crit');
     });
+  });
+
+  it('guards prompt deletion via loaded bindings fallback and isolates provider outage states across logs and sidebar', async () => {
+    const openProvider: ProviderOut = {
+      ...SAMPLE_PROVIDERS[0],
+      id: 'prov-open',
+      name: 'Colab Open Node',
+      circuit_state: 'OPEN',
+      consecutive_failures: 242,
+      last_error_class: 'CONNECTION_ERROR',
+      last_error_detail: 'All connection attempts failed',
+    };
+    const promptNoBackendBound: PromptVersionOut = {
+      ...SAMPLE_PROMPTS[0],
+      id: 'pv-lagging',
+      profile: 'lagging_reviewer',
+      version: '1.0.0',
+      is_active: false,
+      bound_roles: undefined,
+    };
+
+    setupBot('live', makeStatus({ circuit_state: 'OPEN' }));
+    useLlmStore.getState().setProviders('bot-1', [openProvider]);
+
+    vi.spyOn(llmApi, 'listPrompts').mockResolvedValue({ prompts: [promptNoBackendBound] });
+    vi.spyOn(llmApi, 'listProviders').mockResolvedValue({ providers: [openProvider] });
+    vi.spyOn(llmApi, 'listTemplates').mockResolvedValue({ templates: [] });
+    vi.spyOn(llmApi, 'getStatus').mockResolvedValue(makeStatus({ circuit_state: 'OPEN' }));
+    vi.spyOn(llmApi, 'listBindings').mockResolvedValue({
+      quant_strategy: 'QwenBinancePerpsStrategy',
+      agent_mode: 'multi',
+      binding_epoch: 1,
+      heterogeneity_status: 'heterogeneous',
+      bindings: [
+        {
+          quant_strategy: 'QwenBinancePerpsStrategy',
+          role: 'reviewer',
+          prompt_version_id: 'pv-lagging',
+          provider_id: 'prov-open',
+          enabled: true,
+          activation_key: 'act-key-demo',
+          updated_at: '2026-12-17T00:00:00Z',
+          certificate_status: 'passed',
+          latest_certificate: null,
+          cold_start_status: null,
+        },
+      ],
+      cold_start_status: null,
+    });
+    vi.spyOn(llmApi, 'listLogs').mockResolvedValue({
+      total: 1,
+      items: [
+        {
+          trace_id: 'tr-outage-1',
+          ts_utc: '2026-12-17T02:00:05Z',
+          pair: 'BTC/USDT:USDT',
+          timeframe: '5m',
+          candle_ts: 1797500000,
+          provider_id: 'prov-open',
+          prompt_version_id: 'pv-lagging',
+          prompt_hash: 'abc12345',
+          action: 'hold',
+          confidence: 0,
+          risk_scale: 0,
+          error_class: 'CONNECTION_ERROR',
+          http_status: null,
+          total_ms: 12,
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          was_entry_candidate: true,
+          gate_outcome: 'degraded',
+          linked_trade_id: null,
+          run_id: 'run-outage-1',
+          role: 'critic',
+          execution_status: 'completed',
+          veto: true,
+          risk_multiplier: 0,
+          is_truncated: false,
+          quant_strategy: 'QwenBinancePerpsStrategy',
+          human_decision: null,
+        },
+      ],
+    });
+
+    // 1. Prompt delete blocks even when backend omitted bound_roles (falls back to loaded bindings)
+    render(
+      <TestProviders initialEntries={['/llm/prompts']}>
+        <Routes>
+          <Route element={<AppShellLayout />}>
+            <Route path="/llm/prompts" element={<LlmPromptsPage />} />
+            <Route path="/llm/logs" element={<LlmLogsPage />} />
+          </Route>
+        </Routes>
+      </TestProviders>,
+    );
+
+    expect(await screen.findByTestId('prompt-row-pv-lagging')).toBeInTheDocument();
+    expect(screen.getByTestId('nav-badge-provider-health')).toHaveTextContent('Circuit Open');
+    expect(screen.getByTestId('prompt-row-pv-lagging')).toHaveTextContent(
+      'QwenBinancePerpsStrategy:reviewer',
+    );
+    fireEvent.click(screen.getByTestId('delete-prompt-pv-lagging'));
+    await screen.findByTestId('prompt-delete-modal');
+    expect(screen.queryByTestId('prompt-delete-modal-confirm')).toBeNull();
+    fireEvent.click(screen.getByTestId('prompt-delete-modal-cancel'));
+
+    // 2. Critic CONNECTION_ERROR row renders Degraded Fallback instead of red VETO
+    cleanup();
+    render(
+      <TestProviders initialEntries={['/llm/logs']}>
+        <LlmLogsPage />
+      </TestProviders>,
+    );
+    const degradedBadge = await screen.findByTestId('log-degraded-fallback-tr-outage-1');
+    expect(degradedBadge).toHaveTextContent('Degraded Fallback');
+    expect(screen.queryByText('VETO')).toBeNull();
   });
 });

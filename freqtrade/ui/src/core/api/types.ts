@@ -1048,6 +1048,7 @@ export interface MachineLedgerRow {
   avg_fwd_ret_4_bps: number | null;
   filter_alpha_bps: number | null;
   missing_fwd_n: number;
+  degraded_n?: number;
   coverage_pct: number | null;
 }
 
@@ -1084,6 +1085,9 @@ export interface ProviderOut {
   is_active: boolean;
   bound_roles: string[];
   circuit_state: CircuitState | string;
+  consecutive_failures?: number;
+  last_error_class?: string | null;
+  last_error_detail?: string;
   today_requests: number;
   today_tokens: number;
   daily_token_ratio: number;

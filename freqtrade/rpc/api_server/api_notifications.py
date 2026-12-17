@@ -339,7 +339,7 @@ def _build_discord_test_embed(
             if strip
             else ("\N{WARNING SIGN}\uFE0F " if is_alert else "\N{WHITE HEAVY CHECK MARK} ")
         )
-        title = f"{icon}Discord {channel_label}连通测试"
+        title = f"[测试模式] {icon}Discord {channel_label}连通测试"
         bluf = (message or "").strip() or (
             f"Discord {channel_label} 推送与交互按钮链路正常。"
         )
@@ -358,7 +358,11 @@ def _build_discord_test_embed(
             disable_emoji=strip,
         )
 
-    title = "Freqtrade Alert Channel Test" if is_alert else "Freqtrade Notification Test"
+    title = (
+        "[测试模式] Freqtrade Alert Channel Test"
+        if is_alert
+        else "[测试模式] Freqtrade Notification Test"
+    )
     text = (message or "").strip() or (
         "Alert channel connectivity test succeeded."
         if is_alert
@@ -709,7 +713,7 @@ async def _test_telegram(
         )
         icon = "" if disable_emoji else "\N{WHITE HEAVY CHECK MARK} "
         text = format_pentagon_notification(
-            title=f"{icon}Telegram 连通测试",
+            title=f"[测试模式] {icon}Telegram 连通测试",
             bluf=bluf,
             fields={
                 "实例名称": bot_name or "Freqtrade",
@@ -718,7 +722,7 @@ async def _test_telegram(
             disable_emoji=disable_emoji,
         )
     else:
-        prefix = f"[{bot_name}] " if bot_name else ""
+        prefix = f"[测试模式] [{bot_name}] " if bot_name else "[测试模式] "
         text = (custom_message or "").strip() or (
             f"{prefix}Freqtrade Telegram notification test succeeded."
         )

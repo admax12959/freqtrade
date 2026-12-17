@@ -1529,7 +1529,7 @@ async def test_audit_telegram_html_escape_overflow_pentagon_events_and_discord_4
     assert send_mock.call_count == 1
     assert send_mock.call_args.kwargs["parse_mode"] == ParseMode.HTML
     assert "STOP_MARKET" in send_mock.call_args.args[0]
-    assert "<b>SIG-C97C 执行回报" in send_mock.call_args.args[0]
+    assert "<b>[测试模式] SIG-C97C 执行回报" in send_mock.call_args.args[0]
 
     # Even in default brief_style, structured operational reports stay on ParseMode.HTML
     send_mock.reset_mock()
@@ -2025,6 +2025,266 @@ def test_approval_halt_cas_epoch_drift_void_and_exit_propagation():
     assert mgr.get_force_exit_context(99) == ("run-fx", "tr-fx")
     mgr.revoke_force_exit(pid)
     assert mgr.get_force_exit_context(99) == (None, None)
+
+
+# --- 16. Property-Based Tests: NotificationEnvMode (Issue #7) & Exit Leverage Preservation ---
+
+
+def test_pbt_notification_env_mode_tags_across_discord_and_telegram(default_conf, mocker):
+    """Property: Every outbound Discord & Telegram notification carries the exact
+    3-state mode tag ([测试模式] / [模拟盘模式] / [实战模式]), is idempotent, never leaks
+    live wording in non-live modes, and remains zero-emoji by default."""
+    import os
+
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from freqtrade.rpc.brief_protocol import (
+        NotificationEnvMode,
+        prefix_notification_env_tag,
+        resolve_notification_env_mode,
+    )
+
+    msg_types = [
+        RPCMessageType.ENTRY,
+        RPCMessageType.ENTRY_FILL,
+        RPCMessageType.EXIT,
+        RPCMessageType.EXIT_FILL,
+        RPCMessageType.WARNING,
+        RPCMessageType.EXCEPTION,
+        RPCMessageType.STRATEGY_MSG,
+    ]
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        dry_run=st.booleans(),
+        in_pytest=st.booleans(),
+        msg_type=st.sampled_from(msg_types),
+        brief_style=st.sampled_from(["decision", "default"]),
+        kind=st.sampled_from(["entry", "exit"]),
+        raw_title=st.text(
+            alphabet=st.characters(whitelist_categories=("L", "N", "Zs")),
+            min_size=1,
+            max_size=24,
+        ),
+    )
+    def _prop(
+        dry_run: bool,
+        in_pytest: bool,
+        msg_type: RPCMessageType,
+        brief_style: str,
+        kind: str,
+        raw_title: str,
+    ) -> None:
+        orig_pytest_env = os.environ.get("PYTEST_CURRENT_TEST")
+        orig_test_flag = os.environ.get("FREQTRADE_TEST_NOTIFICATION")
+        try:
+            if in_pytest:
+                os.environ["PYTEST_CURRENT_TEST"] = "tests/rpc/test_approval_pentagon.py::pbt"
+            else:
+                os.environ.pop("PYTEST_CURRENT_TEST", None)
+                os.environ.pop("FREQTRADE_TEST_NOTIFICATION", None)
+
+            cfg = {
+                "dry_run": dry_run,
+                "strategy": "QwenBinancePerpsStrategy",
+                "timeframe": "5m",
+                "bot_name": "test-bot",
+                "discord": {
+                    "enabled": True,
+                    "mode": "webhook",
+                    "webhook_url": "https://example.invalid/webhook",
+                    "disable_emoji": True,
+                    "brief_style": brief_style,
+                    "entry": [{"Pair": "{pair}"}],
+                    "entry_fill": [{"Pair": "{pair}"}],
+                    "exit": [{"Pair": "{pair}"}],
+                    "exit_fill": [{"Pair": "{pair}"}],
+                    "warning": [{"Status": "{status}"}],
+                    "exception": [{"Error": "{status}"}],
+                    "strategy_msg": [{"Message": "{msg}"}],
+                },
+            }
+            expected_mode = (
+                NotificationEnvMode.TEST
+                if in_pytest
+                else (NotificationEnvMode.DRY_RUN if dry_run else NotificationEnvMode.LIVE)
+            )
+            expected_tag = f"[{expected_mode.value}]"
+            assert resolve_notification_env_mode(cfg) is expected_mode
+
+            # Idempotency invariant
+            once = prefix_notification_env_tag(raw_title, expected_mode)
+            twice = prefix_notification_env_tag(once, expected_mode)
+            assert once.startswith(expected_tag)
+            assert twice == once
+
+            # Discord standard / pentagon / classic event embed
+            dc = Discord(MagicMock(spec=RPC), cfg)
+            try:
+                sample_msg: dict = {
+                    "type": msg_type,
+                    "pair": "BTC/USDT:USDT",
+                    "direction": "Long",
+                    "order_rate": 44500.0,
+                    "open_rate": 44500.0,
+                    "close_rate": 44600.0,
+                    "amount": 0.001,
+                    "profit_ratio": 0.01,
+                    "status": "risk alert check",
+                    "msg": "strategy notice",
+                    "trade_id": 1,
+                }
+                fields = dc._resolve_fields(msg_type)
+                payload = dc._build_embed_payload(sample_msg, fields)
+                embed = payload["embeds"][0]
+                assert embed["title"].startswith(expected_tag)
+                assert contains_emoji(embed["title"]) is False
+                if expected_mode is not NotificationEnvMode.LIVE:
+                    full_text = embed["title"] + " " + " ".join(
+                        str(f.get("value", "")) for f in embed.get("fields", [])
+                    )
+                    assert "实盘" not in full_text
+                    assert "实战模式" not in full_text
+
+                # Discord approval brief embed
+                sig = _make_sample_signal(kind=kind, trade_id=7 if kind == "exit" else None)
+                brief_payload = dc._build_embed_payload(
+                    {
+                        "type": RPCMessageType.STRATEGY_MSG,
+                        "msg": sig.brief_text,
+                        "approval_signal": sig.to_dict(),
+                    },
+                    fields,
+                )
+                brief_embed = brief_payload["embeds"][0]
+                assert brief_embed["title"].startswith(expected_tag)
+                assert expected_mode.value in brief_embed["footer"]["text"]
+                assert contains_emoji(brief_embed["title"]) is False
+            finally:
+                dc.cleanup()
+
+            # Telegram brief renderer respects env_mode
+            sig_tg = _make_sample_signal(kind=kind, trade_id=7 if kind == "exit" else None)
+            tg_html, _ = render_telegram_brief(
+                sig_tg,
+                env_mode=expected_mode,
+                disable_emoji=True,
+            )
+            assert expected_tag in tg_html
+            assert f"{expected_mode.value}审批" in tg_html
+            assert contains_emoji(tg_html) is False
+        finally:
+            if orig_pytest_env is not None:
+                os.environ["PYTEST_CURRENT_TEST"] = orig_pytest_env
+            else:
+                os.environ.pop("PYTEST_CURRENT_TEST", None)
+            if orig_test_flag is not None:
+                os.environ["FREQTRADE_TEST_NOTIFICATION"] = orig_test_flag
+            else:
+                os.environ.pop("FREQTRADE_TEST_NOTIFICATION", None)
+
+    _prop()
+
+
+def test_pbt_discord_gateway_and_telegram_pentagon_preserve_env_mode(default_conf, mocker):
+    """Property: Both DiscordInteractionGateway settled updates and Telegram Pentagon
+    standard/strategy events strictly preserve the 3-state env mode tag and never label
+    non-live alerts as live."""
+    import os
+
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from freqtrade.rpc.brief_protocol import NotificationEnvMode
+    from freqtrade.rpc.discord_gateway import DiscordInteractionGateway
+    from freqtrade.rpc.telegram import Telegram
+
+    @settings(max_examples=20, deadline=None)
+    @given(
+        dry_run=st.booleans(),
+        in_pytest=st.booleans(),
+        is_alert=st.booleans(),
+        settled_status=st.sampled_from(["executed", "rejected", "expired", "failed"]),
+    )
+    def _prop(dry_run: bool, in_pytest: bool, is_alert: bool, settled_status: str) -> None:
+        orig_pytest_env = os.environ.get("PYTEST_CURRENT_TEST")
+        orig_test_flag = os.environ.get("FREQTRADE_TEST_NOTIFICATION")
+        try:
+            if in_pytest:
+                os.environ["PYTEST_CURRENT_TEST"] = "tests/rpc/test_approval_pentagon.py::gw_pbt"
+            else:
+                os.environ.pop("PYTEST_CURRENT_TEST", None)
+                os.environ.pop("FREQTRADE_TEST_NOTIFICATION", None)
+
+            expected_mode = (
+                NotificationEnvMode.TEST
+                if in_pytest
+                else (NotificationEnvMode.DRY_RUN if dry_run else NotificationEnvMode.LIVE)
+            )
+            expected_tag = f"[{expected_mode.value}]"
+
+            cfg = {"dry_run": dry_run}
+            gw = DiscordInteractionGateway(
+                rpc=MagicMock(spec=RPC),
+                bot_token="fake-token",
+                disable_emoji=True,
+                config=cfg,
+            )
+            assert gw._resolve_env_mode() is expected_mode
+
+            sig = _make_sample_signal(kind="exit", trade_id=1)
+            updated = render_discord_brief_embed(
+                sig,
+                include_components=True,
+                disable_emoji=True,
+                settled_status=settled_status,
+                settled_detail="done",
+                env_mode=gw._resolve_env_mode(),
+            )
+            embed = updated["embeds"][0]
+            assert embed["title"].startswith(expected_tag)
+            assert expected_mode.value in embed["footer"]["text"]
+            assert contains_emoji(embed["title"]) is False
+
+            # Telegram Pentagon standard event formatting (alert vs non-alert)
+            tg_stub = SimpleNamespace(
+                _config=cfg,
+                _disable_emoji=True,
+                _event_icon=Telegram._event_icon,
+                _extract_event_rows=Telegram._extract_event_rows,
+            )
+            msg_payload: dict = (
+                {"type": RPCMessageType.WARNING, "status": "margin alert"}
+                if is_alert
+                else {
+                    "type": RPCMessageType.ENTRY_FILL,
+                    "pair": "BTC/USDT:USDT",
+                    "direction": "Long",
+                    "open_rate": 44500.0,
+                    "amount": 0.001,
+                }
+            )
+            html = Telegram._format_pentagon_standard_event(tg_stub, msg_payload)
+            assert html is not None
+            assert expected_tag in html
+            assert expected_mode.value in html
+            assert contains_emoji(html) is False
+            if expected_mode is not NotificationEnvMode.LIVE:
+                assert "实盘" not in html
+                assert "实战模式" not in html
+        finally:
+            if orig_pytest_env is not None:
+                os.environ["PYTEST_CURRENT_TEST"] = orig_pytest_env
+            else:
+                os.environ.pop("PYTEST_CURRENT_TEST", None)
+            if orig_test_flag is not None:
+                os.environ["FREQTRADE_TEST_NOTIFICATION"] = orig_test_flag
+            else:
+                os.environ.pop("FREQTRADE_TEST_NOTIFICATION", None)
+
+    _prop()
+
 
 
 

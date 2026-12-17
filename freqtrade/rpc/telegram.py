@@ -51,6 +51,11 @@ from freqtrade.rpc.approval import (
     strip_emojis,
     translate_trading_term,
 )
+from freqtrade.rpc.brief_protocol import (
+    prefix_notification_env_tag,
+    resolve_alert_action_text,
+    resolve_notification_env_mode,
+)
 from freqtrade.rpc.rpc_types import (
     RPCEntryMsg,
     RPCExitMsg,
@@ -1171,9 +1176,11 @@ class Telegram(RPCHandler):
             RPCMessageType.PROTECTION_TRIGGER_GLOBAL,
             RPCMessageType.LIQUIDATION_WARNING,
         )
+        env_mode = resolve_notification_env_mode(self._config)
         icon = self._event_icon(msg_type, data, strip=strip)
         title = f"{icon}{title_zh} · {pair}" if pair else f"{icon}{title_zh}"
-        cat_label = "风控告警" if is_alert else "实盘通知"
+        title = prefix_notification_env_tag(title, env_mode)
+        cat_label = f"{env_mode.value} · 风控告警" if is_alert else f"{env_mode.value}通知"
         rows = self._extract_event_rows(data)
 
         bluf_parts = [f"事件: {title_zh}"]
@@ -1188,7 +1195,7 @@ class Telegram(RPCHandler):
         elif data.get("status"):
             bluf_parts.append(translate_trading_term(str(data["status"]).splitlines()[0][:200]))
 
-        action = "请立即核查实盘风险敞口与风控日志。" if is_alert else ""
+        action = resolve_alert_action_text(env_mode) if is_alert else ""
         return render_telegram_pentagon_event(
             title=title,
             bluf=" | ".join(bluf_parts),
@@ -1219,9 +1226,11 @@ class Telegram(RPCHandler):
         text = text.strip()
         if not text:
             return None
+        env_mode = resolve_notification_env_mode(self._config)
         lines = text.splitlines()
         if len(lines) >= 2 and self._is_structured_strategy_msg(text):
-            head = f"<b>{escape(lines[0][:180])}</b>"
+            head_text = prefix_notification_env_tag(lines[0][:180], env_mode)
+            head = f"<b>{escape(head_text)}</b>"
             rest = lines[1:]
             html_parts = [head]
             if rest and rest[0].startswith("时间:"):
@@ -1238,10 +1247,10 @@ class Telegram(RPCHandler):
             rendered = "\n".join(html_parts)
             return strip_emojis(rendered) if self._disable_emoji else rendered
         return render_telegram_pentagon_event(
-            title="策略通报",
+            title=prefix_notification_env_tag("策略通报", env_mode),
             bluf=text,
             fields=[],
-            category_label="策略消息",
+            category_label=f"{env_mode.value}策略消息",
             disable_emoji=self._disable_emoji,
         )
 
@@ -1259,10 +1268,12 @@ class Telegram(RPCHandler):
 
         approval_sig = msg.get("approval_signal") if isinstance(msg, dict) else None
         if isinstance(approval_sig, dict) and approval_sig.get("id"):
-            mode_lbl = "模拟盘审批" if self._config.get("dry_run", True) else "实盘审批"
+            env_mode = resolve_notification_env_mode(self._config)
+            mode_lbl = f"{env_mode.value}审批"
             html_brief, button_rows = render_telegram_brief(
                 approval_sig,
                 mode_label=mode_lbl,
+                env_mode=env_mode,
                 disable_emoji=self._disable_emoji,
             )
             keyboard = [

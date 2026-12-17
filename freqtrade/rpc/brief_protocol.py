@@ -15,9 +15,12 @@ Designed from first principles of information theory and perpetual-futures decis
 from __future__ import annotations
 
 import math
+import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from html import escape
 from typing import Any, Literal
 
@@ -56,6 +59,68 @@ PENTAGON_COLOR_SHORT = COLOR_SHORT
 PENTAGON_COLOR_EXIT = COLOR_EXIT
 PENTAGON_COLOR_ALERT = COLOR_ALERT
 PENTAGON_COLOR_SYSTEM = COLOR_SYSTEM
+
+
+class NotificationEnvMode(StrEnum):
+    """Explicit 3-state execution environment tag for all outbound notifications."""
+
+    TEST = "测试模式"
+    DRY_RUN = "模拟盘模式"
+    LIVE = "实战模式"
+
+
+def resolve_notification_env_mode(
+    config: Mapping[str, Any] | None = None,
+) -> NotificationEnvMode:
+    """Single Control Point resolving outbound notification environment mode.
+
+    Fail-safe priority for capital protection:
+    1. Test runner context (`PYTEST_CURRENT_TEST` or `FREQTRADE_TEST_NOTIFICATION=1`) -> TEST
+    2. Explicit live config (`config.get("dry_run") is False`) -> LIVE
+    3. Dry-run or unspecified config -> DRY_RUN
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST") or (
+        os.environ.get("FREQTRADE_TEST_NOTIFICATION", "").strip().lower() in ("1", "true", "yes")
+    ):
+        return NotificationEnvMode.TEST
+    if isinstance(config, Mapping) and config.get("dry_run") is False:
+        return NotificationEnvMode.LIVE
+    return NotificationEnvMode.DRY_RUN
+
+
+def format_notification_env_tag(mode: NotificationEnvMode) -> str:
+    return f"[{mode.value}]"
+
+
+def prefix_notification_env_tag(text: str, mode: NotificationEnvMode) -> str:
+    """Idempotently prepend `[测试模式]` / `[模拟盘模式]` / `[实战模式]` to notification text."""
+    tag = format_notification_env_tag(mode)
+    raw = str(text or "").strip()
+    if not raw:
+        return tag
+    if raw.startswith(tag):
+        return raw
+    return f"{tag} {raw}"
+
+
+def resolve_alert_action_text(mode: NotificationEnvMode) -> str:
+    if mode is NotificationEnvMode.LIVE:
+        return "请立即核查实战模式风险敞口与风控日志。"
+    if mode is NotificationEnvMode.TEST:
+        return "测试模式告警, 请核查测试日志。"
+    return "请核查模拟盘模式风控日志。"
+
+
+def _resolve_optional_brief_env_mode(
+    env_mode: NotificationEnvMode | None,
+) -> NotificationEnvMode | None:
+    if env_mode is not None:
+        return env_mode
+    if os.environ.get("PYTEST_CURRENT_TEST") or (
+        os.environ.get("FREQTRADE_TEST_NOTIFICATION", "").strip().lower() in ("1", "true", "yes")
+    ):
+        return NotificationEnvMode.TEST
+    return None
 
 # Discord Component constants (API v10)
 DISCORD_COMPONENT_ACTION_ROW = 1
@@ -1472,29 +1537,37 @@ def _format_discord_sizing_lines(
 def render_telegram_brief(
     signal_or_brief: Any,
     *,
-    mode_label: str = "实盘审批",
+    mode_label: str | None = None,
+    env_mode: NotificationEnvMode | None = None,
     disable_emoji: bool = True,
 ) -> tuple[str, list[list[tuple[str, str]]]]:
     """Render clean, alignment-proof Telegram HTML Decision Brief (<= 4000 chars) + 2x2 buttons."""
     v = _coerce_brief_view(signal_or_brief)
     retreat: RetreatPlan = v["retreat_plan"]
     icon = _direction_icon(v["kind"], v["side_lower"], disable_emoji=disable_emoji)
+    resolved_env_mode = _resolve_optional_brief_env_mode(env_mode)
+    resolved_mode_label = (
+        mode_label
+        if mode_label is not None
+        else (f"{resolved_env_mode.value}审批" if resolved_env_mode is not None else "实战模式审批")
+    )
+    tag_prefix = f"{format_notification_env_tag(resolved_env_mode)} " if resolved_env_mode else ""
 
     if v["kind"] == "exit":
         trade_ref = f" #{v['trade_id']}" if v["trade_id"] is not None else ""
         header = (
-            f"{icon}<b>平仓 {escape(v['pair'])}{escape(trade_ref)}</b>  "
+            f"{icon}<b>{escape(tag_prefix)}平仓 {escape(v['pair'])}{escape(trade_ref)}</b>  "
             f"<code>{escape(v['timeframe'])} · {v['leverage']:.1f}x</code>"
         )
     else:
         header = (
-            f"{icon}<b>{escape(v['side_zh'])} {escape(v['pair'])}</b>  "
+            f"{icon}<b>{escape(tag_prefix)}{escape(v['side_zh'])} {escape(v['pair'])}</b>  "
             f"<code>{escape(v['timeframe'])} · {v['leverage']:.1f}x</code>"
         )
 
     meta = (
         f"<code>{escape(v['created_str'])} · 有效至 {escape(v['expires_str'])} · "
-        f"{escape(v['id'])} · {escape(mode_label)}</code>"
+        f"{escape(v['id'])} · {escape(resolved_mode_label)}</code>"
     )
 
     sl_pct = (
@@ -1751,11 +1824,13 @@ def render_discord_brief_embed(
     disable_emoji: bool = True,
     settled_status: str | None = None,
     settled_detail: str | None = None,
+    env_mode: NotificationEnvMode | None = None,
 ) -> dict[str, Any]:
     """Render high-SNR Discord Embed + native interactive ActionRow buttons."""
     v = _coerce_brief_view(signal_or_brief)
     retreat: RetreatPlan = v["retreat_plan"]
     icon = _direction_icon(v["kind"], v["side_lower"], disable_emoji=disable_emoji)
+    resolved_env_mode = _resolve_optional_brief_env_mode(env_mode)
 
     if settled_status in ("executed", "approved"):
         color = COLOR_SETTLED_OK
@@ -1784,6 +1859,9 @@ def render_discord_brief_embed(
             "failed": "执行失败",
         }
         title = f"[{status_map.get(settled_status, settled_status)}] {title}"
+
+    if resolved_env_mode is not None:
+        title = prefix_notification_env_tag(title, resolved_env_mode)
 
     desc_lines: list[str] = [v["bluf"]]
     ind_str = _indicator_line(v)
@@ -1849,8 +1927,9 @@ def render_discord_brief_embed(
             }
         )
 
+    footer_prefix = f"{resolved_env_mode.value} · " if resolved_env_mode is not None else ""
     footer_text = (
-        f"编号 {v['id']} · 策略 {v['strategy_name']} · "
+        f"{footer_prefix}编号 {v['id']} · 策略 {v['strategy_name']} · "
         f"发出 {v['created_str']} · 有效至 {v['expires_str']}"
     )
     embed = _enforce_discord_embed_limits(

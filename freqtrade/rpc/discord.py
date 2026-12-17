@@ -15,7 +15,10 @@ from freqtrade.rpc import RPC, RPCHandler
 from freqtrade.rpc import webhook as _webhook_mod
 from freqtrade.rpc.brief_protocol import (
     format_discord_pentagon_event_embed,
+    prefix_notification_env_tag,
     render_discord_brief_embed,
+    resolve_alert_action_text,
+    resolve_notification_env_mode,
     strip_emojis,
     translate_trading_term,
 )
@@ -267,6 +270,7 @@ class Discord(Webhook):
                 owner_id=self._owner_id,
                 authorized_user_ids=self._authorized_user_ids,
                 disable_emoji=self._should_strip_emoji(),
+                config=config,
             )
             self._gateway.start()
 
@@ -409,7 +413,9 @@ class Discord(Webhook):
                     if (pr is not None and float(pr) > 0)
                     else "\N{LARGE RED CIRCLE} "
                 )
+        env_mode = resolve_notification_env_mode(self._config)
         title = f"{icon}{title_zh} · {pair}" if pair else f"{icon}{title_zh}"
+        title = prefix_notification_env_tag(title, env_mode)
 
         rows: list[tuple[str, str]] = []
         for field_spec in fields:
@@ -425,7 +431,7 @@ class Discord(Webhook):
                 rows.append((zh_label, strip_emojis(val_str) if strip else val_str))
 
         action = (
-            "请立即核查实盘风险敞口与风控日志。"
+            resolve_alert_action_text(env_mode)
             if msg_type in DISCORD_ALERT_MESSAGE_TYPES
             else ""
         )
@@ -436,18 +442,21 @@ class Discord(Webhook):
             fields=rows,
             pair=pair,
             action=action,
+            footer_text=env_mode.value,
             disable_emoji=strip,
         )
 
     def _build_embed_payload(
         self, msg: dict[str, Any], fields: list[dict[str, str]]
     ) -> dict[str, Any]:
+        env_mode = resolve_notification_env_mode(self._config)
         approval_signal = msg.get("approval_signal")
         if isinstance(approval_signal, dict):
             return render_discord_brief_embed(
                 approval_signal,
                 include_components=(self._mode == "bot_app"),
                 disable_emoji=self._should_strip_emoji(),
+                env_mode=env_mode,
             )
 
         if self._is_pentagon_style():
@@ -463,6 +472,7 @@ class Discord(Webhook):
         title = msg_type.value
         if data.get("pair"):
             title = f"Trade: {data['pair']} {msg_type.value}"
+        title = prefix_notification_env_tag(title, env_mode)
 
         embed_fields: list[dict[str, Any]] = []
         inline = msg_type in _INLINE_TRUE_TYPES

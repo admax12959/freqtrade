@@ -22,6 +22,7 @@ import secrets
 import ssl
 import threading
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -30,8 +31,10 @@ import certifi
 from freqtrade.persistence import Trade
 from freqtrade.rpc.approval import is_min_size_token, parse_callback_fraction
 from freqtrade.rpc.brief_protocol import (
+    NotificationEnvMode,
     format_local_datetime,
     render_discord_brief_embed,
+    resolve_notification_env_mode,
 )
 
 
@@ -104,8 +107,10 @@ class DiscordInteractionGateway:
         owner_id: str = "",
         authorized_user_ids: list[str] | tuple[str, ...] = (),
         disable_emoji: bool = True,
+        config: Mapping[str, Any] | None = None,
     ) -> None:
         self._rpc = rpc
+        self._config = config
         self._bot_token = str(bot_token or "").strip()
         self._application_id = str(application_id or "").strip()
         self._allowed_channels: frozenset[str] = frozenset(
@@ -133,6 +138,13 @@ class DiscordInteractionGateway:
     @property
     def is_ready(self) -> bool:
         return self._ready_event.is_set()
+
+    def _resolve_env_mode(self) -> NotificationEnvMode:
+        cfg = self._config
+        if cfg is None:
+            ft = getattr(self._rpc, "_freqtrade", None)
+            cfg = getattr(ft, "config", None)
+        return resolve_notification_env_mode(cfg if isinstance(cfg, Mapping) else None)
 
     def start(self) -> None:
         if not self._bot_token or self._thread is not None:
@@ -540,6 +552,7 @@ class DiscordInteractionGateway:
             sig,
             include_components=True,
             disable_emoji=self._disable_emoji,
+            env_mode=self._resolve_env_mode(),
         )
         await self._edit_original_response(session, app_id, token, updated_payload)
 
@@ -568,6 +581,7 @@ class DiscordInteractionGateway:
                 disable_emoji=self._disable_emoji,
                 settled_status=sig.status,
                 settled_detail=f"{detail} ({format_local_datetime()})",
+                env_mode=self._resolve_env_mode(),
             )
             edited = await self._edit_original_response(session, app_id, token, updated_payload)
             if not edited:
@@ -633,6 +647,7 @@ class DiscordInteractionGateway:
                 disable_emoji=self._disable_emoji,
                 settled_status=sig.status,
                 settled_detail=f"{detail} ({format_local_datetime()})",
+                env_mode=self._resolve_env_mode(),
             )
             edited = await self._edit_original_response(session, app_id, token, updated_payload)
             if not edited:

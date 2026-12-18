@@ -299,6 +299,13 @@ extend-ignore = [
 "freqtrade/freqai/**/*.py" = [
   "S311",  # Standard pseudo-random generators are not suitable for cryptographic purposes
 ]
+"freqtrade/wickcatch/core/**/*.py" = [
+  "E501",  # Embedded stdlib wick_catch reference package uses 120-char lines
+  "C901",  # Pure reducer and simulation benchmark functions kept monolithic for auditability
+  "B008",  # Frozen dataclass defaults (EngineConfig/BudgetConfig/AttributionConfig)
+]
+"tests/wickcatch/test_core_*.py" = ["E501", "C901"]
+"tests/wickcatch/formal/**/*.py" = ["E501", "C901"]
 "tests/**.py" = [
   "S101",  # allow assert in tests
   "S104",  #  Possible binding to all interfaces

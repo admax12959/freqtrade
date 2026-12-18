@@ -50,18 +50,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from wick_catch.engine import (
-    Admission,
-    EngineBootState,
-    EngineConfig,
-    GateReason,
-    SlotObservation,
-    TierStats,
-    make_state,
-)
-from wick_catch.fsm import StrategyEvent, StrategyState
-from wick_catch.prob_model import BetaPosterior
-from wick_catch.replay import read_jsonl, replay
 
 from freqtrade.rpc.api_server.api_approvals import router as approvals_router
 from freqtrade.rpc.api_server.api_auth import create_token, http_basic_or_jwt_token
@@ -81,6 +69,18 @@ from freqtrade.rpc.discord_gateway import DiscordInteractionGateway
 from freqtrade.wickcatch import mode_code
 from freqtrade.wickcatch.adapter_strategy import WickCatchRuntime, WickCatchStrategy
 from freqtrade.wickcatch.approval_bridge import ApprovalBridge
+from freqtrade.wickcatch.core.engine import (
+    Admission,
+    EngineBootState,
+    EngineConfig,
+    GateReason,
+    SlotObservation,
+    TierStats,
+    make_state,
+)
+from freqtrade.wickcatch.core.fsm import StrategyEvent, StrategyState
+from freqtrade.wickcatch.core.prob_model import BetaPosterior
+from freqtrade.wickcatch.core.replay import read_jsonl, replay
 from freqtrade.wickcatch.feeds import ReadOnlyFeedHub, is_feed_stale
 from freqtrade.wickcatch.ledger import LedgerOverflowError, WickLedger
 from freqtrade.wickcatch.telemetry import WS_CLOSE_RESYNC, TelemetryHub
@@ -934,7 +934,7 @@ def test_state_frame_position_and_p_adverse_match_exit_model(
 
 def test_crash_restart_tail_recovery_and_bit_exact_replay(tmp_path: Path) -> None:
     """Regression (#56 P0 #3): crash after bars -> Run 2 replays tail & matches 100%."""
-    from wick_catch.replay import read_ledger
+    from freqtrade.wickcatch.core.replay import read_ledger
 
     cfg = _base_config(tmp_path)
     db = tmp_path / "wick_ledger.test.sqlite"
@@ -1046,3 +1046,92 @@ def test_head_seq_parity_and_contiguous_stream_cold_and_restart(tmp_path: Path) 
         assert [e["seq"] for e in all_evs] == list(range(1, h3 + 1))
     finally:
         rt2.close()
+
+
+# ---- 10. Regression tests for #17 (native resolver + idempotent _halt_all) ---
+
+
+@settings(max_examples=50, deadline=None, derandomize=True)
+@given(st.integers(2, 25), st.floats(-1000.0, 0.0))
+def test_repeated_identical_halt_is_idempotent_on_head_seq(n_ticks: int, bad_equity: float) -> None:
+    """Regression (#17, AGENTS.md 7.3): repeated invalid_equity ticks emit HALT only once."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        rt = WickCatchRuntime(config=_base_config(tmp), ledger_path=tmp / "idem.sqlite")
+        try:
+            rt.tick(equity=bad_equity, observations={}, ref_prices={}, now_ms=1000, now_mono=1.0)
+            after_first = rt.ledger.head_seq
+            assert rt.halted_reason == "invalid_equity"
+            assert all(s.fsm.state is StrategyState.HALTED for s in rt.slots.values())
+            for k in range(2, n_ticks + 1):
+                rt.tick(
+                    equity=bad_equity,
+                    observations={},
+                    ref_prices={},
+                    now_ms=1000 + k * 1000,
+                    now_mono=1.0 + k,
+                )
+                assert rt.ledger.head_seq == after_first
+            rt.ledger.flush()
+            evs, db_head = rt.ledger.reader().list_events(after_seq=0, limit=500)
+            assert db_head == after_first
+            assert sum(1 for e in evs if e["event_kind"] == "HALT") == 1
+        finally:
+            rt.close()
+
+
+@settings(max_examples=30, deadline=None, derandomize=True)
+@given(st.lists(st.sampled_from(["reason_a", "reason_b", "reason_c"]), min_size=1, max_size=20))
+def test_halt_all_emits_only_when_reason_changes(reasons: list[str]) -> None:
+    """Regression (#17): consecutive identical halt reasons do not inflate head_seq."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        rt = WickCatchRuntime(config=_base_config(tmp), ledger_path=tmp / "r_idem.sqlite")
+        try:
+            expected_halts = 0
+            prev = None
+            for i, r in enumerate(reasons):
+                rt.halt_or_resume("halt", note=r)
+                if r != prev:
+                    expected_halts += 1
+                    prev = r
+                rt.ledger.flush()
+                evs, _ = rt.ledger.reader().list_events(after_seq=0, limit=500)
+                assert sum(1 for e in evs if e["event_kind"] == "HALT") == expected_halts
+                assert i >= 0
+        finally:
+            rt.close()
+
+
+def test_strategy_resolver_loads_wick_catch_natively_without_shim(tmp_path: Path) -> None:
+    """Regression (#17): StrategyResolver discovers WickCatchStrategy with no --strategy-path."""
+    from freqtrade.resolvers.strategy_resolver import StrategyResolver
+    from freqtrade.rpc.api_server.api_wick import _runtime_from_rpc
+
+    cfg = {
+        "strategy": "WickCatchStrategy",
+        "user_data_dir": tmp_path,  # empty dir: zero user_data/ shim!
+        "stake_currency": "USDT",
+        "stake_amount": "unlimited",
+        "dry_run": True,
+        "timeframe": "1m",
+        "manual_approval_required": True,
+        "cancel_open_orders_on_exit": False,
+        "trading_mode": "spot",
+        "margin_mode": "",
+        "exchange": {"name": "binance", "pair_whitelist": list(SYMBOLS)},
+    }
+    strat = StrategyResolver.load_strategy(cfg)
+    assert type(strat).__name__ == "WickCatchStrategy"
+    strat.dp = None  # type: ignore[assignment]
+    strat.bot_start()
+    try:
+        assert isinstance(strat.runtime, WickCatchRuntime)
+        fake_rpc = SimpleNamespace(_freqtrade=SimpleNamespace(strategy=strat))
+        assert _runtime_from_rpc(fake_rpc) is strat.runtime
+    finally:
+        strat.ft_bot_cleanup()

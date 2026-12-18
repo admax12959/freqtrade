@@ -15,10 +15,9 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from wick_catch.engine import ApprovalChannel, ApprovalState
-
 from freqtrade.rpc.approval import PendingSignal, SignalApprovalManager
 from freqtrade.rpc.brief_protocol import BriefMetric
+from freqtrade.wickcatch.core.engine import ApprovalChannel, ApprovalState
 
 
 WICK_ENTRY_TAG_PREFIX = "wick"

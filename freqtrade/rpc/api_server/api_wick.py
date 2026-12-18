@@ -23,7 +23,6 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from wick_catch.engine import Admission
 
 from freqtrade.constants import Config
 from freqtrade.rpc.api_server.api_auth import validate_ws_token
@@ -31,6 +30,7 @@ from freqtrade.rpc.api_server.deps import get_config, get_rpc_optional
 from freqtrade.rpc.rpc import RPC
 from freqtrade.wickcatch import mode_code
 from freqtrade.wickcatch.adapter_strategy import WickCatchRuntime
+from freqtrade.wickcatch.core.engine import Admission
 from freqtrade.wickcatch.ledger import WickLedgerReader, ledger_path_for_mode
 from freqtrade.wickcatch.telemetry import WS_CLOSE_RESYNC
 
@@ -62,6 +62,12 @@ class EpisodeFilterBody(BaseModel):
     filter: dict[str, Any] = Field(default_factory=dict)
 
 
+def _is_runtime(obj: Any) -> bool:
+    if isinstance(obj, WickCatchRuntime):
+        return True
+    return type(obj).__name__ == "WickCatchRuntime" and callable(getattr(obj, "build_status", None))
+
+
 def _runtime_from_rpc(rpc: RPC | None) -> WickCatchRuntime | None:
     if rpc is None:
         return None
@@ -69,11 +75,11 @@ def _runtime_from_rpc(rpc: RPC | None) -> WickCatchRuntime | None:
     if ft is None:
         return None
     direct = getattr(ft, "wick_runtime", None)
-    if isinstance(direct, WickCatchRuntime):
+    if _is_runtime(direct):
         return direct
     strat = getattr(ft, "strategy", None)
     rt = getattr(strat, "runtime", None) if strat is not None else None
-    return rt if isinstance(rt, WickCatchRuntime) else None
+    return rt if _is_runtime(rt) else None
 
 
 def _require_runtime(rpc: RPC | None) -> WickCatchRuntime:

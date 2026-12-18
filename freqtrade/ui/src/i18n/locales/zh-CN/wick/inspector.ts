@@ -68,6 +68,22 @@ export const wickInspectorZhCN = {
     ladderDist: '距现价 -{{dist}}',
     noData: '--',
   },
+  ruler: {
+    title: '接针距离直观标尺（从低到高）',
+    subtitle: '一眼看懂：现价在右边，越往左跌得越深；只有价格跌穿橙色探针触及蓝色防线才会接针',
+    tierLabel: '第 {{tier}} 档',
+    lowLabel: '本分钟针尖',
+    refLabel: 'OKX',
+    liveLabel: '币安现价',
+    highLabel: '本分钟最高',
+    gapToTier1: '距第 1 档还差 -{{dist}}',
+  },
+  heatmap: {
+    title: '全市场 15 主流币实时联动热力图（OKX 参考篮子）',
+    subtitle: '如果只有 1 个币变红，多为孤立假针；如果大片一起变红，说明全市场恐慌砸盘（流动性溢价窗口）',
+    waiting: '等待 15 币篮子实时行情接入',
+    summary: '当前 {{dropping}} / {{total}} 个币同步走弱',
+  },
   spikeTape: {
     title: '实时插针异动雷达记录',
     caption: '达到 2.5 倍正常波动或单分钟跌幅 0.5% 以上的异动明细',

@@ -6,10 +6,12 @@ import { ApprovalPanel } from '@/components/wick/inspector/ApprovalPanel';
 import { AttributionStrip } from '@/components/wick/inspector/AttributionStrip';
 import { BudgetBar } from '@/components/wick/inspector/BudgetBar';
 import { GateTable } from '@/components/wick/inspector/GateTable';
+import { MarketBreadthGrid } from '@/components/wick/inspector/MarketBreadthGrid';
 import { PriceChart } from '@/components/wick/inspector/PriceChart';
 import { StateHeader } from '@/components/wick/inspector/StateHeader';
 import { SymbolRail } from '@/components/wick/inspector/SymbolRail';
 import { WickPlainSummary } from '@/components/wick/inspector/WickPlainSummary';
+import { WickPriceRuler } from '@/components/wick/inspector/WickPriceRuler';
 import { WickRadarStrip } from '@/components/wick/inspector/WickRadarStrip';
 import { WickSpikeTape } from '@/components/wick/inspector/WickSpikeTape';
 import { useWickApprovals } from '@/components/wick/inspector/useWickApprovals';
@@ -85,7 +87,9 @@ export function InspectorPage() {
         {hasPending ? approvalPanel : null}
         <WickPlainSummary frame={frame} executionPolicy={stream.executionPolicy} />
         <WickRadarStrip frame={frame} />
+        <WickPriceRuler frame={frame} />
         <PriceChart symbol={frame.symbol} fsmState={frame.fsm_state} events={stream.events} />
+        <MarketBreadthGrid coins={stream.hb?.basket_coins ?? []} />
         <Divider />
         <WickSpikeTape events={stream.events} />
         <Divider />

@@ -31,6 +31,13 @@ from freqtrade.rpc.rpc import RPC
 from freqtrade.wickcatch import mode_code
 from freqtrade.wickcatch.adapter_strategy import WickCatchRuntime
 from freqtrade.wickcatch.core.engine import Admission, parse_execution_policy
+from freqtrade.wickcatch.history_analyst import (
+    Bar1m,
+    build_llm_analysis_bundle,
+    coerce_bars,
+    run_posthoc_llm_analysis,
+    scan_historical_wicks,
+)
 from freqtrade.wickcatch.ledger import WickLedgerReader, ledger_path_for_mode
 from freqtrade.wickcatch.telemetry import WS_CLOSE_RESYNC
 
@@ -60,6 +67,132 @@ class CancelRequest(BaseModel):
 
 class EpisodeFilterBody(BaseModel):
     filter: dict[str, Any] = Field(default_factory=dict)
+
+
+class HistoryAnalyzeRequest(BaseModel):
+    scope: Literal["batch", "single"] = "batch"
+    wick_id: str | None = None
+    symbol: list[str] | None = None
+    min_z: float = Field(default=2.0, ge=0.5, le=20.0)
+    min_dd: float = Field(default=0.0015, ge=0.0005, le=0.5)
+    limit: int = Field(default=120, ge=1, le=500)
+    question: str = Field(default="", max_length=500)
+
+
+class HistoryBundleRequest(BaseModel):
+    scope: Literal["batch", "single"] = "batch"
+    wick_id: str | None = None
+    symbol: list[str] | None = None
+    min_z: float = Field(default=2.0, ge=0.5, le=20.0)
+    min_dd: float = Field(default=0.0015, ge=0.0005, le=0.5)
+    limit: int = Field(default=120, ge=1, le=500)
+    question: str = Field(default="", max_length=500)
+
+
+_REF_OHLCV_CACHE: dict[str, tuple[float, dict[int, Bar1m]]] = {}
+_REF_CACHE_TTL_S = 60.0
+
+
+def _fetch_okx_ref_bars_cached(symbols: list[str], limit: int = 300) -> dict[str, dict[int, Bar1m]]:
+    """Best-effort cached public OKX 1m candle lookup for cross-venue historical alignment."""
+    import time as _time
+
+    now = _time.monotonic()
+    out: dict[str, dict[int, Bar1m]] = {}
+    missing: list[str] = []
+    for sym in symbols:
+        cached = _REF_OHLCV_CACHE.get(sym)
+        if cached is not None and (now - cached[0]) < _REF_CACHE_TTL_S:
+            out[sym] = cached[1]
+        else:
+            missing.append(sym)
+    if not missing:
+        return out
+    try:
+        import ccxt
+
+        ex = ccxt.okx({"enableRateLimit": True, "timeout": 3500})
+        for sym in missing:
+            try:
+                raw = ex.fetch_ohlcv(sym, timeframe="1m", limit=limit)
+                bars = coerce_bars(raw or [])
+                indexed = {b.ts_ms: b for b in bars}
+                _REF_OHLCV_CACHE[sym] = (now, indexed)
+                out[sym] = indexed
+            except Exception:
+                logger.debug("OKX historical 1m fetch skipped for %s", sym, exc_info=True)
+    except Exception:
+        logger.debug("OKX historical 1m client unavailable", exc_info=True)
+    return out
+
+
+def _scan_history_for_request(
+    *,
+    config: Config,
+    rpc: RPC | None,
+    symbols: list[str] | None,
+    min_z: float,
+    min_dd: float,
+    limit: int,
+    include_okx: bool = True,
+) -> dict[str, Any]:
+    import time as _time
+
+    rt = _runtime_from_rpc(rpc)
+    raw_bars = rt.get_recent_bars() if rt is not None else {}
+    if symbols:
+        sym_set = set(symbols)
+        raw_bars = {s: rows for s, rows in raw_bars.items() if s in sym_set}
+    bars_by_sym = {s: coerce_bars(rows) for s, rows in raw_bars.items() if rows}
+    ref_bars = (
+        _fetch_okx_ref_bars_cached(list(bars_by_sym.keys()))
+        if (include_okx and bars_by_sym)
+        else {}
+    )
+    cfg = rt.cfg if rt is not None else None
+    scanned = scan_historical_wicks(
+        bars_by_sym,
+        ref_bars_by_symbol=ref_bars,
+        min_dd=min_dd,
+        min_z=min_z,
+        limit=limit,
+        **({"cfg": cfg} if cfg is not None else {}),
+    )
+    return {
+        **scanned,
+        "symbols_scanned": sorted(bars_by_sym.keys()),
+        "bars_per_symbol": {s: len(v) for s, v in bars_by_sym.items()},
+        "okx_aligned": bool(ref_bars),
+        "generated_at_ms": int(_time.time() * 1000),
+    }
+
+
+def _list_saved_llm_analyses(reader: WickLedgerReader, limit: int = 20) -> list[dict[str, Any]]:
+    import sqlite3
+
+    if not reader.path.exists():
+        return []
+    con = sqlite3.connect(f"file:{reader.path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            "SELECT seq, ts_ms, payload_json FROM events "
+            "WHERE kind = 'METRIC' AND payload_json LIKE '%\"wick_llm_review\"%' "
+            "ORDER BY seq DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    finally:
+        con.close()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"])
+            if payload.get("kind") == "wick_llm_review":
+                out.append({"seq": int(row["seq"]), **payload})
+        except Exception:
+            logger.debug("Skipping malformed wick_llm_review row", exc_info=True)
+            continue
+    return out
 
 
 def _is_runtime(obj: Any) -> bool:
@@ -343,6 +476,100 @@ def post_exports(
 def post_replays(body: EpisodeFilterBody, config: Config = Depends(get_config)) -> dict[str, Any]:
     rpc = get_rpc_optional()
     return _reader_for(config, rpc).run_replay(body.filter)
+
+
+@router.get("/history/wicks")
+async def get_history_wicks(
+    symbol: list[str] | None = Query(default=None),
+    min_z: float = Query(default=2.0, ge=0.5, le=20.0),
+    min_dd: float = Query(default=0.0015, ge=0.0005, le=0.5),
+    limit: int = Query(default=120, ge=1, le=500),
+    config: Config = Depends(get_config),
+) -> dict[str, Any]:
+    rpc = get_rpc_optional()
+    return await asyncio.to_thread(
+        _scan_history_for_request,
+        config=config,
+        rpc=rpc,
+        symbols=symbol,
+        min_z=min_z,
+        min_dd=min_dd,
+        limit=limit,
+        include_okx=True,
+    )
+
+
+@router.post("/history/llm-bundle")
+async def post_history_llm_bundle(
+    body: HistoryBundleRequest,
+    config: Config = Depends(get_config),
+) -> dict[str, Any]:
+    rpc = get_rpc_optional()
+    scanned = await asyncio.to_thread(
+        _scan_history_for_request,
+        config=config,
+        rpc=rpc,
+        symbols=body.symbol,
+        min_z=body.min_z,
+        min_dd=body.min_dd,
+        limit=body.limit,
+        include_okx=True,
+    )
+    return build_llm_analysis_bundle(
+        scan_result=scanned,
+        scope=body.scope,
+        wick_id=body.wick_id,
+        question=body.question,
+    )
+
+
+@router.post("/history/analyze")
+async def post_history_analyze(
+    body: HistoryAnalyzeRequest,
+    config: Config = Depends(get_config),
+) -> dict[str, Any]:
+    rpc = get_rpc_optional()
+    rt = _runtime_from_rpc(rpc)
+    scanned = await asyncio.to_thread(
+        _scan_history_for_request,
+        config=config,
+        rpc=rpc,
+        symbols=body.symbol,
+        min_z=body.min_z,
+        min_dd=body.min_dd,
+        limit=body.limit,
+        include_okx=True,
+    )
+    bundle = build_llm_analysis_bundle(
+        scan_result=scanned,
+        scope=body.scope,
+        wick_id=body.wick_id,
+        question=body.question,
+    )
+    try:
+        result = await run_posthoc_llm_analysis(
+            config=config,
+            bundle=bundle,
+            question=body.question,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("Post-hoc Wick LLM analysis failed: %s", exc)
+        raise HTTPException(status_code=502, detail=f"LLM 分析调用失败: {exc}") from exc
+    if rt is not None:
+        rt.record_llm_analysis(result)
+    return result
+
+
+@router.get("/history/analyses")
+def get_history_analyses(
+    limit: int = Query(default=20, ge=1, le=100),
+    config: Config = Depends(get_config),
+) -> dict[str, Any]:
+    rpc = get_rpc_optional()
+    reader = _reader_for(config, rpc)
+    return {"items": _list_saved_llm_analyses(reader, limit=limit)}
 
 
 @ws_router.websocket("/ws")

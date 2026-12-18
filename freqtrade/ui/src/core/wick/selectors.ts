@@ -6,8 +6,8 @@ export type WickBannerKind = 'engine_halt' | 'engine_boot' | 'ref_stale' | 'link
 
 export interface WickBanner {
   kind: WickBannerKind;
-  /** Seconds since the last frame, for link_stale. */
-  ageSeconds?: number;
+  /** Wall-clock ms of the last frame, for link_stale; the view renders the live age. */
+  lastFrameAtMs?: number;
   /** Symbols whose quote inputs are stale, for engine_halt. */
   symbols?: string[];
   reason?: string;
@@ -17,13 +17,12 @@ export interface WickBanner {
  * Exactly one banner, highest priority first:
  * engine fail-closed > reference venue stale > UI link stale.
  * The link banner never claims the engine stopped; the engine banner only reports
- * what the backend itself said.
+ * what the backend itself said. Time-independent, so it can run inside a store selector.
  */
 export function selectWickBanner(
   stream: WickStreamState,
   conn: WickConnState,
   lastFrameAtMs: number | null,
-  nowMs: number,
 ): WickBanner | null {
   const hb = stream.hb;
   if (hb) {
@@ -46,10 +45,7 @@ export function selectWickBanner(
     }
   }
   if ((conn === 'stale' || conn === 'degraded_rest') && lastFrameAtMs !== null) {
-    return {
-      kind: 'link_stale',
-      ageSeconds: Math.max(0, Math.round((nowMs - lastFrameAtMs) / 1000)),
-    };
+    return { kind: 'link_stale', lastFrameAtMs };
   }
   return null;
 }

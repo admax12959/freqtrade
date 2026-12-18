@@ -1,8 +1,22 @@
-import { useMemo, useState } from 'react';
-import { Alert, Badge, Box, Button, Divider, Drawer, Group, SimpleGrid, Stack, Text } from '@mantine/core';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActionIcon,
+  Alert,
+  Badge,
+  Box,
+  Button,
+  Divider,
+  Drawer,
+  Group,
+  SimpleGrid,
+  Stack,
+  Text,
+} from '@mantine/core';
+import { IconChevronLeft, IconChevronRight } from '@tabler/icons-react';
 import type * as echarts from 'echarts';
 import { useTranslation } from 'react-i18next';
 import { EChartBox } from '@/components/charts/EChartBox';
+import { isAbortError } from '@/components/llm/formatters';
 import { wickApi } from '@/core/api/wickApi';
 import type { WickHistoryItem, WickLlmAnalysis } from '@/core/api/wickTypes';
 import { fmtClock, fmtNumber, fmtPercent, fmtPrice } from '../format';
@@ -10,16 +24,61 @@ import { formatTs } from './recordsFormat';
 
 export interface WickReplayDrawerProps {
   botId: string;
-  item: WickHistoryItem | null;
+  /** The list the user is stepping through, in display order. */
+  items: readonly WickHistoryItem[];
+  /** Index of the open item in `items`; -1 means closed. */
+  index: number;
+  onIndexChange: (index: number) => void;
   onClose: () => void;
   onAnalyzed?: (analysis: WickLlmAnalysis) => void;
 }
 
-export function WickReplayDrawer({ botId, item, onClose, onAnalyzed }: WickReplayDrawerProps) {
+const NUM = { fontVariantNumeric: 'tabular-nums' } as const;
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
+export function WickReplayDrawer({
+  botId,
+  items,
+  index,
+  onIndexChange,
+  onClose,
+  onAnalyzed,
+}: WickReplayDrawerProps) {
   const { t } = useTranslation('wick');
-  const [analyzing, setAnalyzing] = useState(false);
-  const [analysis, setAnalysis] = useState<WickLlmAnalysis | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const item = index >= 0 ? (items[index] ?? null) : null;
+  const total = items.length;
+
+  /** Results are keyed by wick id, so a reply can never land on a different wick. */
+  const [analyses, setAnalyses] = useState<Record<string, WickLlmAnalysis>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [analyzingId, setAnalyzingId] = useState<string | null>(null);
+  const controllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => controllerRef.current?.abort(), []);
+
+  const opened = item !== null;
+  useEffect(() => {
+    if (!opened) return undefined;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || isTypingTarget(e.target)) {
+        return;
+      }
+      if (e.key === 'ArrowLeft' && index > 0) {
+        e.preventDefault();
+        onIndexChange(index - 1);
+      } else if (e.key === 'ArrowRight' && index < total - 1) {
+        e.preventDefault();
+        onIndexChange(index + 1);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [opened, index, total, onIndexChange]);
 
   const chartOption = useMemo<echarts.EChartsOption | null>(() => {
     if (!item || item.candles.length === 0) return null;
@@ -32,29 +91,31 @@ export function WickReplayDrawer({ botId, item, onClose, onAnalyzed }: WickRepla
     const markLines: Array<Record<string, unknown>> = [
       {
         yAxis: item.shadow_entry_price,
-        name: 'Entry',
         lineStyle: { color: '#339af0', type: 'dashed' },
-        label: { formatter: `接针 ${fmtPrice(item.shadow_entry_price)}` },
+        label: {
+          formatter: t('records.history.mark.entry', { price: fmtPrice(item.shadow_entry_price) }),
+        },
       },
       {
         yAxis: item.shadow_target_price,
-        name: 'Target',
         lineStyle: { color: '#20c997', type: 'dashed' },
-        label: { formatter: `目标 ${fmtPrice(item.shadow_target_price)}` },
+        label: {
+          formatter: t('records.history.mark.target', { price: fmtPrice(item.shadow_target_price) }),
+        },
       },
     ];
     if (wickIdx >= 0) {
       markLines.push({
         xAxis: labels[wickIdx],
         lineStyle: { color: '#fd7e14', type: 'dotted' },
-        label: { formatter: '插针 t0' },
+        label: { formatter: t('records.history.mark.wick') },
       });
     }
     if (exitIdx >= 0) {
       markLines.push({
         xAxis: labels[exitIdx],
         lineStyle: { color: '#20c997', type: 'dotted' },
-        label: { formatter: '模拟出场' },
+        label: { formatter: t('records.history.mark.exit') },
       });
     }
 
@@ -84,41 +145,98 @@ export function WickReplayDrawer({ botId, item, onClose, onAnalyzed }: WickRepla
         },
       ],
     };
-  }, [item]);
+  }, [item, t]);
 
-  const runSingleAnalysis = async () => {
-    if (!item) return;
-    setAnalyzing(true);
-    setError(null);
-    setAnalysis(null);
+  const runSingleAnalysis = async (target: WickHistoryItem) => {
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    const { signal } = controller;
+    setAnalyzingId(target.id);
+    setErrors((prev) => {
+      const next = { ...prev };
+      delete next[target.id];
+      return next;
+    });
     try {
-      const res = await wickApi.analyzeHistory(botId, {
-        scope: 'single',
-        wick_id: item.id,
-        symbol: [item.symbol],
-        min_dd: Math.min(0.001, item.drawdown * 0.9),
-        min_z: Math.min(1.5, item.z_score * 0.9),
-      });
-      setAnalysis(res);
+      const res = await wickApi.analyzeHistory(
+        botId,
+        {
+          scope: 'single',
+          wick_id: target.id,
+          symbol: [target.symbol],
+          min_dd: Math.min(0.001, target.drawdown * 0.9),
+          min_z: Math.min(1.5, target.z_score * 0.9),
+        },
+        { signal },
+      );
+      if (signal.aborted) return;
+      setAnalyses((prev) => ({ ...prev, [target.id]: res }));
       onAnalyzed?.(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (signal.aborted || isAbortError(err)) return;
+      setErrors((prev) => ({
+        ...prev,
+        [target.id]: err instanceof Error ? err.message : String(err),
+      }));
     } finally {
-      setAnalyzing(false);
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+        setAnalyzingId(null);
+      }
     }
   };
 
+  const close = () => {
+    controllerRef.current?.abort();
+    controllerRef.current = null;
+    setAnalyzingId(null);
+    setErrors({});
+    onClose();
+  };
+
+  const analysis = item ? (analyses[item.id] ?? null) : null;
+  const error = item ? (errors[item.id] ?? null) : null;
+  const analyzing = item !== null && analyzingId === item.id;
+
   return (
     <Drawer
-      opened={item !== null}
-      onClose={() => {
-        setAnalysis(null);
-        setError(null);
-        onClose();
-      }}
+      opened={opened}
+      onClose={close}
       position="right"
       size="xl"
-      title={item ? t('records.history.drawerTitle', { symbol: item.symbol }) : ''}
+      title={
+        item ? (
+          <Group gap="sm" wrap="nowrap">
+            <Text fw={600}>{t('records.history.drawerTitle', { symbol: item.symbol })}</Text>
+            <Group gap={2} wrap="nowrap" aria-keyshortcuts="ArrowLeft ArrowRight">
+              <ActionIcon
+                variant="subtle"
+                size="sm"
+                disabled={index <= 0}
+                onClick={() => onIndexChange(index - 1)}
+                aria-label={t('records.history.step.prev')}
+                data-testid="wick-replay-prev"
+              >
+                <IconChevronLeft size={16} />
+              </ActionIcon>
+              <Text size="xs" c="dimmed" style={NUM} data-testid="wick-replay-position">
+                {t('records.history.step.position', { index: index + 1, total })}
+              </Text>
+              <ActionIcon
+                variant="subtle"
+                size="sm"
+                disabled={index >= total - 1}
+                onClick={() => onIndexChange(index + 1)}
+                aria-label={t('records.history.step.next')}
+                data-testid="wick-replay-next"
+              >
+                <IconChevronRight size={16} />
+              </ActionIcon>
+            </Group>
+          </Group>
+        ) : null
+      }
     >
       {item ? (
         <Stack gap="md" data-testid="wick-replay-drawer">
@@ -161,7 +279,7 @@ export function WickReplayDrawer({ botId, item, onClose, onAnalyzed }: WickRepla
             </div>
           ) : null}
 
-          <SimpleGrid cols={3} spacing="sm" style={{ fontVariantNumeric: 'tabular-nums' }}>
+          <SimpleGrid cols={3} spacing="sm" style={NUM}>
             <div>
               <Text size="xs" c="dimmed">
                 {t('records.history.cols.drop')}
@@ -197,7 +315,12 @@ export function WickReplayDrawer({ botId, item, onClose, onAnalyzed }: WickRepla
               <Text size="sm" fw={600}>
                 {t('records.llm.title')}
               </Text>
-              <Button size="xs" loading={analyzing} onClick={runSingleAnalysis}>
+              <Button
+                size="xs"
+                loading={analyzing}
+                onClick={() => void runSingleAnalysis(item)}
+                data-testid="wick-replay-analyze"
+              >
                 {analyzing ? t('records.llm.running') : t('records.llm.runSingle')}
               </Button>
             </Group>
@@ -209,14 +332,16 @@ export function WickReplayDrawer({ botId, item, onClose, onAnalyzed }: WickRepla
             {analysis ? (
               <Box
                 p="sm"
+                data-testid="wick-replay-analysis"
                 style={{
-                  border: '1px solid var(--mantine-color-default-border)',
-                  borderRadius: 6,
+                  borderLeft: '3px solid var(--mantine-color-violet-5)',
+                  background: 'var(--mantine-color-default)',
+                  borderRadius: 4,
                 }}
               >
                 <Stack gap={6}>
                   <Group gap="xs">
-                    <Badge size="xs" variant="light" color="blue">
+                    <Badge size="xs" variant="light" color="violet">
                       {analysis.model}
                     </Badge>
                     {analysis.latency_ms ? (

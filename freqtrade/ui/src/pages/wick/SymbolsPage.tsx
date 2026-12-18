@@ -13,9 +13,15 @@ import type {
   WickStatus,
   WickSymbolRow,
 } from '@/core/api/wickTypes';
-import { BUDGET_WARN_RATIO, budgetRatio, selectWriteGuard } from '@/core/wick/selectors';
+import { BUDGET_WARN_RATIO, budgetRatio } from '@/core/wick/selectors';
 import { useBotStore } from '@/store/botStore';
-import { useWickStore } from '@/store/wickStore';
+import {
+  useWickBudgetLimit,
+  useWickBudgetUsedMap,
+  useWickFsmMap,
+  useWickMode,
+  useWickWriteGuard,
+} from '@/store/wickSelectors';
 
 const POLL_MS = 5_000;
 
@@ -33,10 +39,11 @@ interface PendingCancel {
 export function SymbolsPage() {
   const { t } = useTranslation('wick');
   const botId = useBotStore((s) => s.activeBotId);
-  const stream = useWickStore((s) => s.stream);
-  const conn = useWickStore((s) => s.conn);
-  const guard = selectWriteGuard(stream, conn);
-  const live = stream.mode === 'live';
+  const guard = useWickWriteGuard();
+  const live = useWickMode() === 'live';
+  const liveFsm = useWickFsmMap();
+  const liveBudget = useWickBudgetUsedMap();
+  const budgetLimit = useWickBudgetLimit();
 
   const [status, setStatus] = useState<WickStatus | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -44,31 +51,45 @@ export function SymbolsPage() {
   const [change, setChange] = useState<PendingChange | null>(null);
   const [cancel, setCancel] = useState<PendingCancel | null>(null);
   const epoch = useRef(0);
+  const inflight = useRef<AbortController | null>(null);
 
+  /** Latest call wins: a new load aborts the previous request and drops its late answer. */
   const load = useCallback(async () => {
     if (!botId) {
       return;
     }
+    inflight.current?.abort();
+    const ctrl = new AbortController();
+    inflight.current = ctrl;
     const mine = ++epoch.current;
     try {
-      const res = await wickApi.getStatus(botId);
+      const res = await wickApi.getStatus(botId, { signal: ctrl.signal });
       if (mine === epoch.current) {
         setStatus(res);
         setLoadFailed(false);
       }
     } catch {
-      if (mine === epoch.current) {
+      if (mine === epoch.current && !ctrl.signal.aborted) {
         setLoadFailed(true);
       }
     }
   }, [botId]);
 
+  // Poll only while the tab is visible; refresh at once when it becomes visible again.
   useEffect(() => {
     void load();
-    const id = setInterval(() => void load(), POLL_MS);
+    const id = setInterval(() => {
+      if (!document.hidden) void load();
+    }, POLL_MS);
+    const onVisible = () => {
+      if (!document.hidden) void load();
+    };
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
       epoch.current += 1;
+      inflight.current?.abort();
     };
   }, [load]);
 
@@ -155,10 +176,9 @@ export function SymbolsPage() {
           </Table.Thead>
           <Table.Tbody>
             {rows.map((row) => {
-              const live_ = stream.symbols[row.symbol];
-              const fsm = live_?.fsm_state ?? row.fsm_state;
-              const budgetUsed = live_?.budget_used ?? row.budget_used;
-              const ratio = budgetRatio(budgetUsed, stream.hb?.portfolio_budget.limit ?? 0);
+              const fsm = liveFsm[row.symbol] ?? row.fsm_state;
+              const budgetUsed = liveBudget[row.symbol] ?? row.budget_used;
+              const ratio = budgetRatio(budgetUsed, budgetLimit);
               const shown = optimistic[row.symbol] ?? row.admission;
               const applying = optimistic[row.symbol] !== undefined;
               const removed = row.effective_admission === 'DRAINING' && row.admission === 'OPEN';

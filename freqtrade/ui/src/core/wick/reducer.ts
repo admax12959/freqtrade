@@ -10,6 +10,8 @@ import type {
 } from '@/core/api/wickTypes';
 
 export const WICK_EVENT_CAP = 500;
+/** Live spike events kept apart from the shared ledger so routine events never evict them. */
+export const WICK_SPIKE_CAP = 200;
 /** Consecutive heartbeats announcing a head_seq beyond what we applied before we resync. */
 export const WICK_BEHIND_HB_LIMIT = 3;
 
@@ -20,6 +22,8 @@ export interface WickStreamState {
   executionPolicy: WickExecutionPolicy | null;
   lastSeq: number;
   events: WickEventFrame[];
+  /** Live wick spikes in seq order, bounded by WICK_SPIKE_CAP; identity changes only when a spike lands. */
+  spikes: WickEventFrame[];
   symbols: Record<string, WickStateFrame>;
   hb: WickHeartbeat | null;
   behindHbCount: number;
@@ -39,6 +43,7 @@ export function initialWickStreamState(): WickStreamState {
     executionPolicy: null,
     lastSeq: 0,
     events: [],
+    spikes: [],
     symbols: {},
     hb: null,
     behindHbCount: 0,
@@ -49,12 +54,22 @@ function capEvents(events: WickEventFrame[]): WickEventFrame[] {
   return events.length > WICK_EVENT_CAP ? events.slice(events.length - WICK_EVENT_CAP) : events;
 }
 
+export function isSpikeEvent(e: WickEventFrame): boolean {
+  return e.event_kind === 'REF_SNAPSHOT' && e.payload.kind === 'live_wick_spike';
+}
+
+function capSpikes(spikes: WickEventFrame[]): WickEventFrame[] {
+  return spikes.length > WICK_SPIKE_CAP ? spikes.slice(spikes.length - WICK_SPIKE_CAP) : spikes;
+}
+
 function applySnapshot(state: WickStreamState, snap: WickSnapshotFrame): WickApplyResult {
   const symbols: Record<string, WickStateFrame> = {};
   for (const s of snap.symbols) {
     symbols[s.symbol] = s;
   }
-  const events = capEvents([...snap.events].sort((a, b) => a.seq - b.seq));
+  const sorted = [...snap.events].sort((a, b) => a.seq - b.seq);
+  const events = capEvents(sorted);
+  const spikes = capSpikes(sorted.filter(isSpikeEvent));
   return {
     outcome: 'applied',
     state: {
@@ -63,6 +78,7 @@ function applySnapshot(state: WickStreamState, snap: WickSnapshotFrame): WickApp
       executionPolicy: snap.execution_policy ?? state.executionPolicy,
       lastSeq: snap.head_seq,
       events,
+      spikes,
       symbols,
       hb: state.hb,
       behindHbCount: 0,
@@ -102,6 +118,7 @@ export function applyWickFrame(state: WickStreamState, frame: WickServerFrame): 
           ...state,
           lastSeq: frame.seq,
           events: capEvents([...state.events, frame]),
+          spikes: isSpikeEvent(frame) ? capSpikes([...state.spikes, frame]) : state.spikes,
         },
       };
     }

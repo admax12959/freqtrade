@@ -141,9 +141,12 @@ class ReadOnlyFeedHub:
         self._enabled = enabled
         self._own: dict[str, VenueTick] = {}
         self._ref: dict[str, VenueTick] = {}
+        self._own_proxy: Mapping[str, VenueTick] = MappingProxyType({})
+        self._ref_proxy: Mapping[str, VenueTick] = MappingProxyType({})
         self._own_last: float | None = None
         self._ref_last: float | None = None
-        self._snapshot = FeedSnapshot(MappingProxyType({}), MappingProxyType({}), None, None)
+        self._last_price_emit: dict[str, tuple[float, float]] = {}
+        self._snapshot = FeedSnapshot(self._own_proxy, self._ref_proxy, None, None)
         self._stop = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -209,13 +212,23 @@ class ReadOnlyFeedHub:
         )
         if venue == "own":
             self._own_last = now_m
+            self._own_proxy = MappingProxyType(dict(self._own))
             if self._on_price is not None:
-                self._on_price(symbol, price, now_ms)
+                prev_emit = self._last_price_emit.get(symbol)
+                should_emit = (
+                    prev_emit is None
+                    or (now_m - prev_emit[0]) >= 0.20
+                    or abs(price - prev_emit[1]) / max(prev_emit[1], 1e-12) >= 0.0002
+                )
+                if should_emit:
+                    self._last_price_emit[symbol] = (now_m, price)
+                    self._on_price(symbol, price, now_ms)
         else:
             self._ref_last = now_m
+            self._ref_proxy = MappingProxyType(dict(self._ref))
         self._snapshot = FeedSnapshot(
-            MappingProxyType(dict(self._own)),
-            MappingProxyType(dict(self._ref)),
+            self._own_proxy,
+            self._ref_proxy,
             self._own_last,
             self._ref_last,
         )
@@ -228,9 +241,11 @@ class ReadOnlyFeedHub:
                 table[symbol] = VenueTick(
                     tick.price, tick.price, tick.price, tick.mono_s, tick.ts_ms
                 )
+        self._own_proxy = MappingProxyType(dict(self._own))
+        self._ref_proxy = MappingProxyType(dict(self._ref))
         self._snapshot = FeedSnapshot(
-            MappingProxyType(dict(self._own)),
-            MappingProxyType(dict(self._ref)),
+            self._own_proxy,
+            self._ref_proxy,
             self._own_last,
             self._ref_last,
         )

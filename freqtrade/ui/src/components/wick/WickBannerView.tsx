@@ -1,18 +1,28 @@
 import { Alert, Progress, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
-import { selectWickBanner } from '@/core/wick/selectors';
+import { useShallow } from 'zustand/react/shallow';
+import { selectWickBanner, type WickBanner } from '@/core/wick/selectors';
 import { useWickStore } from '@/store/wickStore';
-import { useNow } from './useNow';
+import { SecondsSince } from './useNow';
 
 /** One banner at most; a thin progress bar while resyncing or connecting. */
 export function WickBannerView() {
   const { t } = useTranslation('wick');
-  const stream = useWickStore((s) => s.stream);
   const conn = useWickStore((s) => s.conn);
-  const lastFrameAtMs = useWickStore((s) => s.lastFrameAtMs);
-  const now = useNow(1000);
-  const banner = selectWickBanner(stream, conn, lastFrameAtMs, now);
-  const isObserveOnly = stream.executionPolicy === 'observe_only';
+  const isObserveOnly = useWickStore((s) => s.stream.executionPolicy === 'observe_only');
+  // Flattened to primitives so the banner re-renders only when what it says changes.
+  const flat = useWickStore(
+    useShallow((s) => {
+      const b = selectWickBanner(s.stream, s.conn, s.lastFrameAtMs);
+      return {
+        kind: b?.kind ?? null,
+        reason: b?.reason,
+        symbols: b?.symbols?.join(', '),
+        lastFrameAtMs: b?.lastFrameAtMs,
+      };
+    }),
+  );
+  const banner: FlatBanner | null = flat.kind === null ? null : { ...flat, kind: flat.kind };
 
   return (
     <>
@@ -35,7 +45,15 @@ export function WickBannerView() {
   );
 }
 
-function BannerBody({ banner }: { banner: NonNullable<ReturnType<typeof selectWickBanner>> }) {
+/** WickBanner with its symbol list pre-joined, so it compares shallowly. */
+interface FlatBanner {
+  kind: WickBanner['kind'];
+  reason?: string;
+  symbols?: string;
+  lastFrameAtMs?: number;
+}
+
+function BannerBody({ banner }: { banner: FlatBanner }) {
   const { t } = useTranslation('wick');
   switch (banner.kind) {
     case 'engine_boot':
@@ -48,8 +66,8 @@ function BannerBody({ banner }: { banner: NonNullable<ReturnType<typeof selectWi
       return (
         <Alert color="red" variant="light" title={t('shell.banner.engineHaltTitle')} data-testid="wick-banner" data-kind="engine_halt">
           <Text size="sm">
-            {banner.symbols && banner.symbols.length > 0
-              ? t('shell.banner.engineHaltStale', { symbols: banner.symbols.join(', ') })
+            {banner.symbols
+              ? t('shell.banner.engineHaltStale', { symbols: banner.symbols })
               : banner.reason
                 ? t('shell.banner.engineHaltReason', { reason: banner.reason })
                 : t('shell.banner.engineHaltFeed')}
@@ -65,7 +83,11 @@ function BannerBody({ banner }: { banner: NonNullable<ReturnType<typeof selectWi
     case 'link_stale':
       return (
         <Alert color="gray" variant="light" title={t('shell.banner.linkStaleTitle')} data-testid="wick-banner" data-kind="link_stale">
-          <Text size="sm">{t('shell.banner.linkStaleBody', { seconds: banner.ageSeconds ?? 0 })}</Text>
+          <Text size="sm">
+            <SecondsSince fromMs={banner.lastFrameAtMs ?? Date.now()}>
+              {(seconds) => t('shell.banner.linkStaleBody', { seconds })}
+            </SecondsSince>
+          </Text>
         </Alert>
       );
     default: {

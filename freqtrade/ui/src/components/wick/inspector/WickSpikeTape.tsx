@@ -1,10 +1,13 @@
-import { useId } from 'react';
+import { memo, useId, useMemo } from 'react';
 import { Badge, Box, Stack, Table, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
-import type { WickActivityLevel, WickEventFrame } from '@/core/api/wickTypes';
+import type { WickActivityLevel } from '@/core/api/wickTypes';
+import { useWickSpikes } from '@/store/wickSelectors';
 import { fmtClock, fmtNumber, fmtPercent } from '../format';
+import { NUM } from '../renderHints';
 
-const MAX_SPIKES = 15;
+/** Rows shown; the store keeps a larger dedicated buffer so routine events never evict spikes. */
+const MAX_ROWS = 50;
 
 const VERDICT_COLOR: Record<string, string> = {
   ISOLATED_PROBE: 'orange',
@@ -16,19 +19,17 @@ function num(v: unknown): number | null {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
 
-export function WickSpikeTape({ events }: { events: WickEventFrame[] }) {
+/** Newest-first live spike list. Re-renders only when a spike lands. */
+export const WickSpikeTape = memo(function WickSpikeTape() {
   const { t } = useTranslation('wick');
   const captionId = useId();
-
-  const spikes = events
-    .filter((e) => e.event_kind === 'REF_SNAPSHOT' && e.payload.kind === 'live_wick_spike')
-    .slice(-MAX_SPIKES)
-    .reverse();
+  const buffer = useWickSpikes();
+  const spikes = useMemo(() => buffer.slice(-MAX_ROWS).reverse(), [buffer]);
 
   return (
     <Stack gap={6} data-testid="wick-spike-tape">
-      <Text size="sm" fw={600} id={captionId}>
-        {t('inspector.spikeTape.title')}
+      <Text size="xs" c="dimmed" id={captionId}>
+        {t('inspector.spikeTape.caption')}
       </Text>
       {spikes.length === 0 ? (
         <Text size="sm" c="dimmed">
@@ -39,19 +40,9 @@ export function WickSpikeTape({ events }: { events: WickEventFrame[] }) {
           tabIndex={0}
           role="region"
           aria-labelledby={captionId}
-          style={{ overflowX: 'auto', fontVariantNumeric: 'tabular-nums' }}
+          style={{ ...NUM, overflow: 'auto', maxHeight: 420 }}
         >
-          <Table verticalSpacing={4} withRowBorders>
-            <caption
-              style={{
-                textAlign: 'left',
-                fontSize: 'var(--mantine-font-size-xs)',
-                color: 'var(--mantine-color-dimmed)',
-                marginBottom: 4,
-              }}
-            >
-              {t('inspector.spikeTape.caption')}
-            </caption>
+          <Table verticalSpacing={4} withRowBorders stickyHeader aria-labelledby={captionId}>
             <Table.Thead>
               <Table.Tr>
                 <Table.Th scope="col">{t('inspector.spikeTape.columns.time')}</Table.Th>
@@ -103,4 +94,4 @@ export function WickSpikeTape({ events }: { events: WickEventFrame[] }) {
       )}
     </Stack>
   );
-}
+});

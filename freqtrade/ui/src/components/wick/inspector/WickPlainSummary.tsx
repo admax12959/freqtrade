@@ -1,6 +1,8 @@
-import { Badge, Box, Group, Stack, Text } from '@mantine/core';
+import { memo, type ReactNode } from 'react';
+import { Badge, Box, Group, SimpleGrid, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import type { WickActivityLevel, WickExecutionPolicy, WickStateFrame } from '@/core/api/wickTypes';
+import { NUM } from '../renderHints';
 import { fmtNumber, fmtPercent, fmtPrice } from '../format';
 
 const ACTIVITY_COLOR: Record<WickActivityLevel, string> = {
@@ -11,21 +13,36 @@ const ACTIVITY_COLOR: Record<WickActivityLevel, string> = {
   MARKET_PANIC_SPIKE: 'red',
 };
 
-function fmtSpread(bps: number | null | undefined): string {
-  if (bps === null || bps === undefined || !Number.isFinite(bps)) {
-    return '--';
-  }
-  const sign = bps >= 0 ? '+' : '';
-  return `${sign}${bps.toFixed(1)} bps`;
-}
+/** z at or above this is an abnormal move; the same threshold the spike tape uses. */
+const Z_ALERT = 2.5;
 
 export interface WickPlainSummaryProps {
   frame: WickStateFrame;
   executionPolicy: WickExecutionPolicy | null;
 }
 
-/** Beginner-first 3-line plain-language briefing of live wick telemetry and strategy decisions. */
-export function WickPlainSummary({ frame, executionPolicy }: WickPlainSummaryProps) {
+function Stat({ label, value, color }: { label: string; value: ReactNode; color?: string }) {
+  return (
+    <Stack gap={2}>
+      <Text size="xs" c="dimmed">
+        {label}
+      </Text>
+      <Text fz={22} fw={700} lh={1.2} c={color} style={NUM}>
+        {value}
+      </Text>
+    </Stack>
+  );
+}
+
+/**
+ * The page's answer to "is anything happening, and what will the system do?":
+ * one verdict sentence, three load-bearing numbers, then the decision and the plan.
+ * Every number here appears nowhere else above the fold.
+ */
+export const WickPlainSummary = memo(function WickPlainSummary({
+  frame,
+  executionPolicy,
+}: WickPlainSummaryProps) {
   const { t } = useTranslation('wick');
   const radar = frame.wick_radar ?? null;
   const activity: WickActivityLevel = radar?.activity ?? 'CALM';
@@ -33,19 +50,9 @@ export function WickPlainSummary({ frame, executionPolicy }: WickPlainSummaryPro
   const tier1 = radar?.theoretical_ladder?.[0] ?? null;
   const warmup = radar?.warmup ?? null;
 
-  const marketText = radar
-    ? t('inspector.plain.marketLine', {
-        symbol: frame.symbol,
-        ownPrice: fmtPrice(radar.own_price ?? frame.price),
-        drop: `-${fmtPercent(radar.own_wick_dd, 2)}`,
-        z: fmtNumber(radar.own_wick_z, 1),
-        rebound: fmtPercent(radar.own_rebound_ratio, 0),
-        refPrice: fmtPrice(radar.ref_price),
-        spread: fmtSpread(radar.venue_spread_bps),
-        total: radar.basket_total,
-        dropping: radar.basket_dropping,
-      })
-    : t('inspector.plain.marketWaiting', { symbol: frame.symbol });
+  const verdict = radar
+    ? t(`inspector.plain.verdict.${activity}`, { symbol: frame.symbol })
+    : t('inspector.plain.verdictWaiting', { symbol: frame.symbol });
 
   let gateSentence: string;
   if (frame.gate_reason === 'COLD_START') {
@@ -65,72 +72,71 @@ export function WickPlainSummary({ frame, executionPolicy }: WickPlainSummaryPro
   }
   const systemText =
     executionPolicy === 'observe_only'
-      ? `${t('inspector.plain.systemObservePrefix')} ${gateSentence}`
+      ? `${t('inspector.plain.systemObservePrefix')}${gateSentence}`
       : gateSentence;
 
   const planText = tier1
     ? t('inspector.plain.planWithLadder', {
         tier1Price: fmtPrice(tier1.limit_price),
-        tier1Dist: `-${fmtPercent(tier1.distance_pct, 2)}`,
+        tier1Dist: fmtPercent(tier1.distance_pct, 2),
       })
     : t('inspector.plain.planWaiting', { zReq: warmup?.z_required ?? 30 });
 
+  const zAlert = radar !== null && radar.own_wick_z >= Z_ALERT;
+
   return (
     <Box
-      p="sm"
+      component="section"
+      aria-label={t('inspector.plain.title')}
+      pl="md"
       data-testid="wick-plain-summary"
       data-activity={activity}
-      style={{
-        borderLeft: `3px solid var(--mantine-color-${color}-6)`,
-        background: 'var(--mantine-color-default)',
-        borderRadius: 4,
-      }}
+      style={{ borderLeft: `3px solid var(--mantine-color-${color}-6)` }}
     >
-      <Stack gap={8}>
-        <Group justify="space-between" align="center" wrap="wrap" gap="xs">
-          <Group gap="xs" align="center">
-            <Text size="sm" fw={700}>
-              {t('inspector.plain.title')}
-            </Text>
-            <Badge
-              color={color}
-              variant={activity === 'CALM' ? 'light' : 'filled'}
-              size="sm"
-              aria-live="polite"
-              data-testid="wick-activity-badge"
-            >
-              {t(`enums.activity.${activity}`)}
-            </Badge>
-          </Group>
-          {radar ? (
-            <Text size="xs" c="dimmed" style={{ fontVariantNumeric: 'tabular-nums' }}>
-              {frame.symbol} · {fmtPrice(radar.own_price ?? frame.price)} · -
-              {fmtPercent(radar.own_wick_dd, 2)} ({fmtNumber(radar.own_wick_z, 1)}x)
-            </Text>
-          ) : null}
+      <Stack gap="md">
+        <Group gap="sm" align="center" wrap="wrap">
+          <Badge
+            color={color}
+            variant={activity === 'CALM' ? 'light' : 'filled'}
+            size="md"
+            aria-live="polite"
+            data-testid="wick-activity-badge"
+          >
+            {t(`enums.activity.${activity}`)}
+          </Badge>
+          <Text fz={18} fw={600} lh={1.4}>
+            {verdict}
+          </Text>
         </Group>
 
-        <Stack gap={4}>
-          <Text size="sm" lh={1.55}>
-            <Text span fw={600} c="dimmed" mr={6}>
-              {t('inspector.plain.marketLabel')}:
-            </Text>
-            {marketText}
-          </Text>
-          <Text size="sm" lh={1.55}>
-            <Text span fw={600} c="dimmed" mr={6}>
-              {t('inspector.plain.systemLabel')}:
-            </Text>
+        {radar ? (
+          <SimpleGrid cols={3} spacing="lg" maw={560}>
+            <Stat
+              label={t('inspector.plain.stats.drop')}
+              value={`-${fmtPercent(radar.own_wick_dd, 2)}`}
+              color={zAlert ? 'red' : undefined}
+            />
+            <Stat
+              label={t('inspector.plain.stats.z')}
+              value={t('inspector.plain.stats.zValue', { z: fmtNumber(radar.own_wick_z, 1) })}
+              color={zAlert ? 'red' : undefined}
+            />
+            <Stat
+              label={t('inspector.plain.stats.tier1')}
+              value={tier1 ? `-${fmtPercent(tier1.distance_pct, 2)}` : t('inspector.plain.stats.warmup')}
+            />
+          </SimpleGrid>
+        ) : null}
+
+        <Stack gap={4} maw={760}>
+          <Text size="sm" lh={1.6}>
             {systemText}
           </Text>
-          <Text size="sm" lh={1.55}>
-            <Text span fw={600} c="dimmed" mr={6}>
-              {t('inspector.plain.planLabel')}:
-            </Text>
+          <Text size="sm" lh={1.6} c="dimmed">
             {planText}
           </Text>
         </Stack>
       </Stack>
     </Box>
   );
-}
+});

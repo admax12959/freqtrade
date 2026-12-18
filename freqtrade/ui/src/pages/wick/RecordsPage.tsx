@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
-import { Divider, Stack, Text, Title } from '@mantine/core';
-import { useNavigate, useParams } from 'react-router-dom';
+import { Stack, Tabs, Text } from '@mantine/core';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
+import { wickApi } from '@/core/api/wickApi';
 import { EpisodeDrawer } from '@/components/wick/records/EpisodeDrawer';
 import { EpisodeFilters } from '@/components/wick/records/EpisodeFilters';
 import { EpisodeTable } from '@/components/wick/records/EpisodeTable';
@@ -19,20 +20,12 @@ import { useEpisodeList } from '@/components/wick/records/useEpisodeList';
 import { useBotStore } from '@/store/botStore';
 import { useWickStore } from '@/store/wickStore';
 
-export function RecordsPage() {
-  const { t } = useTranslation('wick');
-  const navigate = useNavigate();
-  const { episodeId: rawEpisodeId } = useParams<{ episodeId: string }>();
-  const episodeId = useMemo(() => {
-    if (!rawEpisodeId) return null;
-    try {
-      return decodeURIComponent(rawEpisodeId);
-    } catch {
-      return rawEpisodeId;
-    }
-  }, [rawEpisodeId]);
+type RecordsTab = 'lab' | 'episodes';
 
-  const botId = useBotStore((s) => s.activeBotId);
+const EPISODES_PATH = `${recordsPath()}?tab=episodes`;
+
+function EpisodesSection({ botId, episodeId }: { botId: string; episodeId: string | null }) {
+  const navigate = useNavigate();
   const streamMode = useWickStore((s) => s.stream.mode);
 
   const [draft, setDraft] = useState<FilterDraft>(EMPTY_DRAFT);
@@ -55,20 +48,8 @@ export function RecordsPage() {
     return [...set].sort();
   }, [list.items, draft.symbol]);
 
-  if (!botId) {
-    return (
-      <Text size="sm" c="dimmed">
-        {t('records.noBot')}
-      </Text>
-    );
-  }
-
   return (
-    <Stack gap="lg">
-      <Title order={3}>{t('records.tabs.history')}</Title>
-      <WickHistoryView botId={botId} />
-      <Divider />
-      <Title order={4}>{t('records.title')}</Title>
+    <Stack gap="md">
       <EpisodeFilters
         draft={draft}
         onDraftChange={setDraft}
@@ -86,8 +67,70 @@ export function RecordsPage() {
       <EpisodeDrawer
         botId={botId}
         episodeId={episodeId}
-        onClose={() => navigate(recordsPath())}
+        onClose={() => navigate(EPISODES_PATH)}
       />
     </Stack>
+  );
+}
+
+export function RecordsPage() {
+  const { t } = useTranslation('wick');
+  const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+  const { episodeId: rawEpisodeId } = useParams<{ episodeId: string }>();
+  const episodeId = useMemo(() => {
+    if (!rawEpisodeId) return null;
+    try {
+      return decodeURIComponent(rawEpisodeId);
+    } catch {
+      return rawEpisodeId;
+    }
+  }, [rawEpisodeId]);
+
+  const botId = useBotStore((s) => s.activeBotId);
+  const labAvailable = typeof wickApi.getHistoryWicks === 'function';
+  const tab: RecordsTab =
+    !labAvailable || episodeId !== null || params.get('tab') === 'episodes' ? 'episodes' : 'lab';
+
+  /** Panels mount on first visit and then stay mounted, so filters survive tab switches. */
+  const [visited, setVisited] = useState<ReadonlySet<RecordsTab>>(() => new Set([tab]));
+  if (!visited.has(tab)) {
+    setVisited(new Set([...visited, tab]));
+  }
+
+  if (!botId) {
+    return (
+      <Text size="sm" c="dimmed">
+        {t('records.noBot')}
+      </Text>
+    );
+  }
+
+  if (!labAvailable) {
+    return <EpisodesSection botId={botId} episodeId={episodeId} />;
+  }
+
+  const selectTab = (value: string | null) => {
+    const next: RecordsTab = value === 'episodes' ? 'episodes' : 'lab';
+    if (episodeId !== null) {
+      navigate(`${recordsPath()}?tab=${next}`);
+      return;
+    }
+    setParams(next === 'lab' ? {} : { tab: next }, { replace: true });
+  };
+
+  return (
+    <Tabs value={tab} onChange={selectTab} keepMounted>
+      <Tabs.List mb="md">
+        <Tabs.Tab value="lab">{t('records.tabs.history')}</Tabs.Tab>
+        <Tabs.Tab value="episodes">{t('records.tabs.episodes')}</Tabs.Tab>
+      </Tabs.List>
+      <Tabs.Panel value="lab">
+        {visited.has('lab') ? <WickHistoryView botId={botId} /> : null}
+      </Tabs.Panel>
+      <Tabs.Panel value="episodes">
+        {visited.has('episodes') ? <EpisodesSection botId={botId} episodeId={episodeId} /> : null}
+      </Tabs.Panel>
+    </Tabs>
   );
 }

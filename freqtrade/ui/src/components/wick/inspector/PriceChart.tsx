@@ -83,6 +83,16 @@ export function PriceChart({ symbol, fsmState, events, height = 320 }: PriceChar
       yAxis: { type: 'value', scale: true },
       series: [
         priceSeries,
+        line('refPrice', t('inspector.chart.refPrice'), {
+          lineStyle: { width: 1.5, type: 'dashed', color: '#845ef7' },
+        }),
+        line('candleLow', t('inspector.chart.candleLow'), {
+          lineStyle: { width: 1.25, type: 'dotted', color: '#fd7e14' },
+        }),
+        line('tier1Price', t('inspector.chart.tier1Price'), {
+          step: 'end',
+          lineStyle: { width: 1.25, type: 'dashed', color: '#15aabf' },
+        }),
         line('quote', t('inspector.chart.quote'), { step: 'end', lineStyle: { type: 'dashed', color: '#339af0' } }),
         line('hardStop', t('inspector.chart.hardStop'), { step: 'end', lineStyle: { color: '#fa5252' } }),
         line('trailing', t('inspector.chart.trailing'), { step: 'end', lineStyle: { color: '#20c997' } }),

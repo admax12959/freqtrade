@@ -23,6 +23,7 @@ export function WickLayout() {
   const { t } = useTranslation('wick');
   const botId = useBotStore((s) => s.activeBotId);
   const conn = useWickStore((s) => s.conn);
+  const executionPolicy = useWickStore((s) => s.stream.executionPolicy);
 
   useEffect(() => {
     if (!botId) {
@@ -37,6 +38,16 @@ export function WickLayout() {
       <Group justify="space-between" wrap="nowrap">
         <Group gap="sm">
           <ModeBadge />
+          {executionPolicy === 'observe_only' ? (
+            <Badge
+              color="indigo"
+              variant="light"
+              data-testid="wick-policy-badge"
+              data-policy={executionPolicy}
+            >
+              {t('enums.policy.observe_only')}
+            </Badge>
+          ) : null}
           <Badge color={CONN_COLOR[conn]} variant="dot" data-testid="wick-conn-badge" data-conn={conn}>
             {t(`shell.conn.${conn}`)}
           </Badge>

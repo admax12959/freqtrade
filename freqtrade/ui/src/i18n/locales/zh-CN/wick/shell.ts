@@ -19,6 +19,8 @@ export const wickShellZhCN = {
     refStaleBody: '归因学习已暂停,不影响正常报价。',
     linkStaleTitle: '行情推送中断',
     linkStaleBody: '以下是 {{seconds}} 秒前的数据。',
+    observeOnlyTitle: '当前为实战只观测模式（已硬拦截开单、平单与撤单）',
+    observeOnlyBody: '已接入币安与 OKX 实时行情进行插针监控与演练，不会向交易所发送任何下单或平仓指令。',
   },
   halt: {
     button: '暂停新挂单',

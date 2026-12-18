@@ -19,6 +19,8 @@ export const wickShellEn = {
     refStaleBody: 'Attribution learning is paused. Quoting is not affected.',
     linkStaleTitle: 'Market data link interrupted',
     linkStaleBody: 'Showing data from {{seconds}} seconds ago.',
+    observeOnlyTitle: 'Live observe-only mode (entries, exits, and cancels hard-blocked)',
+    observeOnlyBody: 'Connected to live Binance and OKX feeds for real-time wick monitoring; zero orders will ever be sent to the exchange.',
   },
   halt: {
     button: 'Stop new quotes',

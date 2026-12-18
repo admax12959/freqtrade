@@ -6,6 +6,9 @@ export const WICK_SERIES_CAPACITY = 2400;
 
 export const WICK_SERIES_KEYS = [
   'price',
+  'refPrice',
+  'candleLow',
+  'tier1Price',
   'quote',
   'hardStop',
   'trailing',
@@ -47,7 +50,11 @@ function orGap(v: number | null | undefined): number {
 export function recordStateFrame(frame: WickStateFrame): void {
   const set = getSeriesSet(frame.symbol);
   const t = frame.ts_ms;
+  const radar = frame.wick_radar;
   set.price.push(t, orGap(frame.price));
+  set.refPrice.push(t, orGap(radar?.ref_price));
+  set.candleLow.push(t, orGap(radar?.own_candle_low));
+  set.tier1Price.push(t, orGap(radar?.theoretical_ladder?.[0]?.limit_price));
   set.quote.push(t, orGap(frame.quote?.price));
   set.hardStop.push(t, orGap(frame.position?.hard_stop_price));
   set.trailing.push(t, orGap(frame.position?.trailing_stop_price));

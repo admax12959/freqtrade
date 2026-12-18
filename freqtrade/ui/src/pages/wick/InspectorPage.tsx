@@ -9,6 +9,9 @@ import { GateTable } from '@/components/wick/inspector/GateTable';
 import { PriceChart } from '@/components/wick/inspector/PriceChart';
 import { StateHeader } from '@/components/wick/inspector/StateHeader';
 import { SymbolRail } from '@/components/wick/inspector/SymbolRail';
+import { WickPlainSummary } from '@/components/wick/inspector/WickPlainSummary';
+import { WickRadarStrip } from '@/components/wick/inspector/WickRadarStrip';
+import { WickSpikeTape } from '@/components/wick/inspector/WickSpikeTape';
 import { useWickApprovals } from '@/components/wick/inspector/useWickApprovals';
 import { SnapshotView } from '@/components/wick/records/SnapshotView';
 import { useNow } from '@/components/wick/useNow';
@@ -80,7 +83,11 @@ export function InspectorPage() {
           </Group>
         </Group>
         {hasPending ? approvalPanel : null}
+        <WickPlainSummary frame={frame} executionPolicy={stream.executionPolicy} />
+        <WickRadarStrip frame={frame} />
         <PriceChart symbol={frame.symbol} fsmState={frame.fsm_state} events={stream.events} />
+        <Divider />
+        <WickSpikeTape events={stream.events} />
         <Divider />
         <Group align="flex-start" grow wrap="nowrap" gap="xl">
           <Stack gap="xs">

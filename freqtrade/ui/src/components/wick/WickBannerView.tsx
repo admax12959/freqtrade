@@ -12,13 +12,25 @@ export function WickBannerView() {
   const lastFrameAtMs = useWickStore((s) => s.lastFrameAtMs);
   const now = useNow(1000);
   const banner = selectWickBanner(stream, conn, lastFrameAtMs, now);
+  const isObserveOnly = stream.executionPolicy === 'observe_only';
 
   return (
     <>
       {conn === 'resyncing' || conn === 'connecting' ? (
         <Progress value={100} animated size="xs" aria-label={t(`shell.conn.${conn}`)} />
       ) : null}
-      {banner === null ? null : <BannerBody banner={banner} />}
+      {banner !== null ? (
+        <BannerBody banner={banner} />
+      ) : isObserveOnly ? (
+        <Alert
+          color="blue"
+          variant="light"
+          title={t('shell.banner.observeOnlyTitle')}
+          data-testid="wick-observe-banner"
+        >
+          <Text size="sm">{t('shell.banner.observeOnlyBody')}</Text>
+        </Alert>
+      ) : null}
     </>
   );
 }

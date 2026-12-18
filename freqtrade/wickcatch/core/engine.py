@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
 
-from .attribution import WickRegime
+from .attribution import AttributionConfig, WickRegime
 from .fsm import StrategyEvent, StrategyState
 from .prob_model import (
     DEFAULT_TIERS,
@@ -78,6 +78,108 @@ class GateReason(Enum):
     DRAINING = "DRAINING"
     HALTED = "HALTED"
     BELOW_MIN_NOTIONAL = "BELOW_MIN_NOTIONAL"
+
+
+class ExecutionPolicy(Enum):
+    """Single authoritative control point governing exchange order execution."""
+
+    APPROVAL_REQUIRED = "approval_required"
+    OBSERVE_ONLY = "observe_only"
+
+
+def parse_execution_policy(raw: object) -> ExecutionPolicy:
+    """Parse ``wick_catch.execution_policy`` fail-closed."""
+    if raw is None or raw == "":
+        return ExecutionPolicy.APPROVAL_REQUIRED
+    if isinstance(raw, ExecutionPolicy):
+        return raw
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        for member in ExecutionPolicy:
+            if member.value == norm:
+                return member
+    raise ValueError(
+        f"invalid execution_policy {raw!r}; expected one of "
+        f"{sorted(m.value for m in ExecutionPolicy)}"
+    )
+
+
+class WickActivityLevel(Enum):
+    """Closed real-time intrabar wick activity classification for live observation."""
+
+    CALM = "CALM"
+    RIPPLE = "RIPPLE"
+    ISOLATED_PROBE = "ISOLATED_PROBE"
+    CROSS_VENUE_SPIKE = "CROSS_VENUE_SPIKE"
+    MARKET_PANIC_SPIKE = "MARKET_PANIC_SPIKE"
+
+
+def classify_live_wick_activity(
+    *,
+    own_wick_dd: float,
+    own_wick_z: float,
+    rho_venue: float | None,
+    basket_breadth: float | None,
+    cfg: AttributionConfig = AttributionConfig(),
+) -> WickActivityLevel:
+    """Deterministic real-time intrabar wick classification aligned with AttributionConfig."""
+    dd = own_wick_dd if math.isfinite(own_wick_dd) and own_wick_dd > 0.0 else 0.0
+    z = own_wick_z if math.isfinite(own_wick_z) and own_wick_z > 0.0 else 0.0
+    if z < 2.5 and dd < 0.005:
+        if z >= 1.5 or dd >= 0.0025:
+            return WickActivityLevel.RIPPLE
+        return WickActivityLevel.CALM
+    if basket_breadth is not None and math.isfinite(basket_breadth) and basket_breadth >= cfg.breadth_sync_min:
+        return WickActivityLevel.MARKET_PANIC_SPIKE
+    if rho_venue is not None and math.isfinite(rho_venue) and rho_venue >= cfg.rho_sync_min:
+        return WickActivityLevel.CROSS_VENUE_SPIKE
+    return WickActivityLevel.ISOLATED_PROBE
+
+
+def theoretical_ladder(
+    state: EngineState,
+    cfg: EngineConfig,
+    symbol: str,
+    ref_price: float,
+    views: Sequence[TierView] | None = None,
+) -> tuple[dict[str, float | int | None], ...]:
+    """Compute theoretical multi-tier wick-catch ladder prices without fabricating cold quantiles."""
+    if not math.isfinite(ref_price) or ref_price <= 0.0:
+        return ()
+    if len(state.z_sorted) < cfg.min_samples:
+        return ()
+    sigma = sigma_hat(state, symbol)
+    if sigma is None or not math.isfinite(sigma) or sigma <= 0.0:
+        return ()
+    quantiles = ladder_z_quantiles(state.z_sorted, cfg.alphas, cfg.min_samples)
+    tier_list = tuple(views) if views is not None else tier_views(state, cfg)
+    prior_total = BetaPosterior().alpha + BetaPosterior().beta
+    rungs: list[dict[str, float | int | None]] = []
+    for idx, (alpha, q) in enumerate(zip(cfg.alphas, quantiles, strict=True)):
+        depth = rung_depth(q, sigma, cfg.d_min, cfg.d_max)
+        limit_px = ref_price * (1.0 - depth)
+        tv = tier_list[idx] if idx < len(tier_list) else None
+        st = state.tiers[idx] if idx < len(state.tiers) else None
+        posterior_obs = (
+            max(0.0, (st.posterior.alpha + st.posterior.beta) - prior_total)
+            if st is not None
+            else 0.0
+        )
+        rungs.append(
+            {
+                "tier": idx,
+                "alpha": float(alpha),
+                "depth": float(depth),
+                "limit_price": float(limit_px),
+                "distance_pct": float(depth),
+                "p_lcb": float(tv.p_lcb) if tv is not None else None,
+                "ev_lcb_bps": float(tv.ev_lcb * 10000.0)
+                if (tv is not None and tv.ev_lcb is not None)
+                else None,
+                "posterior_obs": round(posterior_obs),
+            }
+        )
+    return tuple(rungs)
 
 
 QUOTABLE_STATES = frozenset({StrategyState.IDLE, StrategyState.QUOTING})

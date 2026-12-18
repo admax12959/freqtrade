@@ -474,3 +474,109 @@ describe('HaltControl live resume confirmation', () => {
     );
   });
 });
+
+describe('Observe-only banner and beginner real-time Wick Radar UI', () => {
+  it('shows observe-only banner when execution_policy is observe_only and no higher-priority halt exists', () => {
+    seedStream('live');
+    useWickStore.getState().ingest(
+      makeHb(10, { mode: 'live', execution_policy: 'observe_only' }),
+      Date.now(),
+    );
+    render(
+      <Wrapper>
+        <WickBannerView />
+      </Wrapper>,
+    );
+    expect(screen.getByTestId('wick-observe-banner')).toHaveTextContent('实战只观测模式');
+  });
+
+  it('renders plain-language summary, radar strip, and spike tape for live wick telemetry', () => {
+    seedStream('live');
+    const now = Date.now();
+    useWickStore.getState().ingest(
+      makeSnapshot(12, {
+        mode: 'live',
+        execution_policy: 'observe_only',
+        symbols: [
+          makeState('BTC/USDT', {
+            ts_ms: now,
+            decided_at_ms: now - 500,
+            price: 44_300,
+            gate_reason: 'COLD_START',
+            wick_radar: {
+              own_price: 44_300,
+              own_candle_open: 45_000,
+              own_candle_high: 45_020,
+              own_candle_low: 44_100,
+              own_wick_dd: 0.02,
+              own_rebound_ratio: 0.222,
+              own_wick_z: 4.5,
+              ref_price: 44_290,
+              ref_wick_dd: 0.019,
+              venue_spread_bps: 2.26,
+              rho_venue_live: 0.95,
+              basket_total: 15,
+              basket_dropping: 11,
+              basket_breadth: 11 / 15,
+              activity: 'MARKET_PANIC_SPIKE',
+              theoretical_ladder: [
+                {
+                  tier: 0,
+                  alpha: 0.95,
+                  depth: 0.012,
+                  limit_price: 43_768.4,
+                  distance_pct: 0.012,
+                  p_lcb: 0,
+                  ev_lcb_bps: null,
+                  posterior_obs: 0,
+                },
+              ],
+              warmup: {
+                z_count: 168,
+                z_required: 30,
+                returns_count: 168,
+                returns_window: 168,
+                posterior_obs: 0,
+              },
+            },
+          }),
+        ],
+        events: [
+          makeEvent(12, {
+            symbol: 'BTC/USDT',
+            event_kind: 'REF_SNAPSHOT',
+            payload: {
+              kind: 'live_wick_spike',
+              activity: 'MARKET_PANIC_SPIKE',
+              own_wick_dd: 0.02,
+              own_wick_z: 4.5,
+              own_rebound_ratio: 0.22,
+              rho_venue: 0.95,
+              basket_breadth: 0.73,
+            },
+          }),
+        ],
+      }),
+      now,
+    );
+    useWickStore.getState().ingest(
+      makeHb(12, { mode: 'live', execution_policy: 'observe_only' }),
+      now,
+    );
+
+    render(
+      <Wrapper>
+        <InspectorPage />
+      </Wrapper>,
+    );
+
+    expect(screen.getByTestId('wick-plain-summary')).toHaveAttribute(
+      'data-activity',
+      'MARKET_PANIC_SPIKE',
+    );
+    expect(screen.getByTestId('wick-activity-badge')).toHaveTextContent('全市场恐慌急跌');
+    expect(screen.getByTestId('wick-plain-summary')).toHaveTextContent('只观测模式');
+    expect(screen.getByTestId('wick-radar-strip')).toHaveTextContent('11 / 15');
+    expect(screen.getByTestId('wick-spike-tape')).toHaveTextContent('BTC/USDT');
+  });
+});

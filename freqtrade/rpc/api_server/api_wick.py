@@ -30,7 +30,7 @@ from freqtrade.rpc.api_server.deps import get_config, get_rpc_optional
 from freqtrade.rpc.rpc import RPC
 from freqtrade.wickcatch import mode_code
 from freqtrade.wickcatch.adapter_strategy import WickCatchRuntime
-from freqtrade.wickcatch.core.engine import Admission
+from freqtrade.wickcatch.core.engine import Admission, parse_execution_policy
 from freqtrade.wickcatch.ledger import WickLedgerReader, ledger_path_for_mode
 from freqtrade.wickcatch.telemetry import WS_CLOSE_RESYNC
 
@@ -154,6 +154,9 @@ def get_status(config: Config = Depends(get_config)) -> dict[str, Any]:
     whitelist = list(config.get("exchange", {}).get("pair_whitelist") or ())
     return {
         "mode": mode_code(config),
+        "execution_policy": parse_execution_policy(
+            config.get("wick_catch", {}).get("execution_policy")
+        ).value,
         "run_id": "",
         "boot_state": "SHUTTING_DOWN",
         "head_seq": head,
@@ -188,6 +191,9 @@ def get_snapshot(config: Config = Depends(get_config)) -> dict[str, Any]:
         "reset": True,
         "run_id": "",
         "mode": mode_code(config),
+        "execution_policy": parse_execution_policy(
+            config.get("wick_catch", {}).get("execution_policy")
+        ).value,
         "head_seq": head,
         "symbols": [],
         "events": events,

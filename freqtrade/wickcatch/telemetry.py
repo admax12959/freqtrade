@@ -45,6 +45,7 @@ class TelemetryHub:
         *,
         run_id: str,
         mode: str,
+        execution_policy: str = "approval_required",
         ring_size: int = DEFAULT_RING_SIZE,
         state_interval_s: float = STATE_FLUSH_INTERVAL_S,
         heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S,
@@ -52,6 +53,7 @@ class TelemetryHub:
     ) -> None:
         self.run_id = run_id
         self.mode = mode
+        self.execution_policy = execution_policy
         self._state_interval_s = state_interval_s
         self._heartbeat_interval_s = heartbeat_interval_s
         self._lock = threading.Lock()
@@ -136,6 +138,7 @@ class TelemetryHub:
                 "reset": True,
                 "run_id": self.run_id,
                 "mode": self.mode,
+                "execution_policy": self.execution_policy,
                 "head_seq": self._head_seq,
                 "symbols": list(self._states.values()),
                 "events": list(self._ring),
@@ -168,6 +171,7 @@ class TelemetryHub:
             "ts_ms": int(time.time() * 1000),
             "head_seq": head,
             "mode": mode,
+            "execution_policy": self.execution_policy,
             "boot_state": "AWAITING_STARTUP_RECONCILE",
             "halted_reason": None,
             "feed": {

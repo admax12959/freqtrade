@@ -6,6 +6,55 @@
  */
 
 export type WickMode = 'test' | 'dry_run' | 'live';
+export type WickExecutionPolicy = 'approval_required' | 'observe_only';
+
+export const WICK_ACTIVITY_LEVELS = [
+  'CALM',
+  'RIPPLE',
+  'ISOLATED_PROBE',
+  'CROSS_VENUE_SPIKE',
+  'MARKET_PANIC_SPIKE',
+] as const;
+export type WickActivityLevel = (typeof WICK_ACTIVITY_LEVELS)[number];
+
+export interface WickLadderRung {
+  tier: number;
+  alpha: number;
+  depth: number;
+  limit_price: number;
+  distance_pct: number;
+  p_lcb: number | null;
+  ev_lcb_bps: number | null;
+  posterior_obs: number;
+}
+
+export interface WickWarmupInfo {
+  z_count: number;
+  z_required: number;
+  returns_count: number;
+  returns_window: number;
+  posterior_obs: number;
+}
+
+export interface WickRadar {
+  own_price: number | null;
+  own_candle_open: number | null;
+  own_candle_high: number | null;
+  own_candle_low: number | null;
+  own_wick_dd: number;
+  own_rebound_ratio: number;
+  own_wick_z: number;
+  ref_price: number | null;
+  ref_wick_dd: number | null;
+  venue_spread_bps: number | null;
+  rho_venue_live: number | null;
+  basket_total: number;
+  basket_dropping: number;
+  basket_breadth: number | null;
+  activity: WickActivityLevel;
+  theoretical_ladder: WickLadderRung[];
+  warmup: WickWarmupInfo;
+}
 
 export const WICK_FSM_STATES = [
   'IDLE',
@@ -125,6 +174,8 @@ export interface WickStateFrame {
   p_adverse: WickPAdverse | null;
   /** Tail-loss budget currently consumed by this symbol, quote currency. */
   budget_used: number;
+  /** Real-time wick radar & beginner telemetry computed by the backend. */
+  wick_radar?: WickRadar | null;
 }
 
 export interface WickPortfolioBudget {
@@ -139,6 +190,7 @@ export interface WickHeartbeat {
   ts_ms: number;
   head_seq: number;
   mode: WickMode;
+  execution_policy?: WickExecutionPolicy;
   boot_state: WickBootState;
   halted_reason: string | null;
   feed: {
@@ -168,6 +220,7 @@ export interface WickSnapshotFrame {
   reset: boolean;
   run_id: string;
   mode: WickMode;
+  execution_policy?: WickExecutionPolicy;
   head_seq: number;
   symbols: WickStateFrame[];
   events: WickEventFrame[];
@@ -210,6 +263,7 @@ export interface WickSymbolRow {
 
 export interface WickStatus {
   mode: WickMode;
+  execution_policy?: WickExecutionPolicy;
   run_id: string;
   boot_state: WickBootState;
   head_seq: number;

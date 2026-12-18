@@ -58,16 +58,21 @@ from freqtrade.wickcatch.core.engine import (
     EngineBootState,
     EngineConfig,
     EngineState,
+    ExecutionPolicy,
     GateReason,
     QuotePlan,
     SlotObservation,
     SlotSnapshot,
+    WickActivityLevel,
     WindowClosed,
     admits_entry,
+    classify_live_wick_activity,
     initial_state,
     next_boot_state,
+    parse_execution_policy,
     reconcile_slot,
     step,
+    theoretical_ladder,
 )
 from freqtrade.wickcatch.core.fsm import StrategyEvent, StrategyFSM, StrategyState
 from freqtrade.wickcatch.core.prob_model import HARD_STOP_LOSS, trailing_stop_pnl
@@ -119,6 +124,7 @@ class _SlotRuntime:
         self.u_peak: float = 0.0
         self.cooldown_until_ms: int = 0
         self.last_bar_ts_ms: int = 0
+        self.last_spike_candle_ts_ms: int = 0
         self.last_episode_ts_ms: int | None = None
         self.last_attribution: dict[str, Any] = {
             "status": "NONE",
@@ -149,6 +155,12 @@ class WickCatchRuntime:
         self.config = config
         self.cfg = engine_cfg or EngineConfig()
         self.mode = mode_code(config)
+        wick_cfg = config.get("wick_catch", {})
+        self.execution_policy = parse_execution_policy(wick_cfg.get("execution_policy"))
+        raw_obs_eq = float(wick_cfg.get("observe_equity", config.get("dry_run_wallet") or 10_000.0))
+        if not math.isfinite(raw_obs_eq) or raw_obs_eq <= 0.0:
+            raw_obs_eq = 10_000.0
+        self.observe_equity = raw_obs_eq
         self.run_id = run_id or f"run-{uuid4().hex[:10]}"
         self.engine_sha = _engine_git_sha()
         self.boot_state = EngineBootState.AWAITING_STARTUP_RECONCILE
@@ -182,7 +194,10 @@ class WickCatchRuntime:
         db_path = ledger_path or ledger_path_for_mode(user_data, self.mode)
         self.ledger = WickLedger(db_path)
         self.telemetry = TelemetryHub(
-            run_id=self.run_id, mode=self.mode, initial_head_seq=self.ledger.head_seq
+            run_id=self.run_id,
+            mode=self.mode,
+            execution_policy=self.execution_policy.value,
+            initial_head_seq=self.ledger.head_seq,
         )
         self.telemetry.set_heartbeat_provider(self.build_heartbeat)
 
@@ -463,9 +478,16 @@ class WickCatchRuntime:
         mono: float,
         t0_ns: int,
     ) -> Decision | None:
-        if not math.isfinite(equity) or equity <= 0.0:
+        effective_equity = equity
+        if (
+            self.execution_policy is ExecutionPolicy.OBSERVE_ONLY
+            and (not math.isfinite(effective_equity) or effective_equity <= 0.0)
+        ):
+            effective_equity = self.observe_equity
+        if not math.isfinite(effective_equity) or effective_equity <= 0.0:
             self._halt_all("invalid_equity", ts_ms)
             return None
+        equity = effective_equity
 
         pending_map = (
             self.approval_bridge.active_entry_reservations()
@@ -548,12 +570,15 @@ class WickCatchRuntime:
 
         quote_by_sym = {q.symbol: q for q in decision.quotes}
         tiers_by_idx = {tv.tier: tv for tv in decision.tiers}
+        basket_total, basket_dropping, basket_breadth = self._compute_basket_breadth(snap.ref)
         for sym in all_symbols:
             slot = self.slots[sym]
             q = quote_by_sym.get(sym)
             # D2 conservative: request cancel confirmation on stale/drain/halt.
+            # Under OBSERVE_ONLY, zero order-mutating requests are ever dispatched.
             if (
-                sym in orders
+                self.execution_policy is not ExecutionPolicy.OBSERVE_ONLY
+                and sym in orders
                 and (
                     own_stale
                     or self.effective_admission(sym) is Admission.DRAINING
@@ -579,8 +604,10 @@ class WickCatchRuntime:
                 )
 
             # Mandatory manual approval for ALL eligible entry placements.
+            # Under OBSERVE_ONLY, never submit executable entry approval cards.
             if (
-                q is not None
+                self.execution_policy is not ExecutionPolicy.OBSERVE_ONLY
+                and q is not None
                 and q.gate is GateReason.ELIGIBLE
                 and q.tier is not None
                 and q.limit_price is not None
@@ -610,6 +637,20 @@ class WickCatchRuntime:
                     slot.active_ref_price = ref_prices[sym]
                     slot.last_episode_ts_ms = ts_ms
 
+            wick_radar = self._build_wick_radar(
+                sym=sym,
+                slot=slot,
+                decision=decision,
+                own_tick=snap.own.get(sym),
+                ref_tick=snap.ref.get(sym),
+                fallback_price=ref_prices.get(sym),
+                sigma=q.sigma_hat if q is not None else self.state.sigmas.get(sym),
+                basket_total=basket_total,
+                basket_dropping=basket_dropping,
+                basket_breadth=basket_breadth,
+                ts_ms=ts_ms,
+            )
+
             pos_info = pos_details.get(sym)
             if pos_info is None:
                 obs_sym = observations.get(sym)
@@ -620,6 +661,11 @@ class WickCatchRuntime:
                     px_fallback = slot.active_limit_price or ref_prices.get(sym) or 0.0
                     if px_fallback > 0.0:
                         pos_info = (pos_n_sym / px_fallback, px_fallback)
+            live_px = (
+                snap.own[sym].price
+                if (sym in snap.own and not own_stale)
+                else ref_prices.get(sym)
+            )
             self.telemetry.publish_state(
                 sym,
                 self._build_state_frame(
@@ -629,7 +675,7 @@ class WickCatchRuntime:
                     decision=decision,
                     as_of_seq=dec_seq,
                     ts_ms=ts_ms,
-                    price=ref_prices.get(sym),
+                    price=live_px,
                     pending_entry=pending_map.get(sym),
                     order_ref=orders.get(sym),
                     pos_info=pos_info,
@@ -640,6 +686,7 @@ class WickCatchRuntime:
                         + float(positions.get(sym, 0.0))
                     )
                     * self.cfg.tail_loss,
+                    wick_radar=wick_radar,
                 ),
             )
 
@@ -658,6 +705,8 @@ class WickCatchRuntime:
     ) -> tuple[bool, float]:
         """Fail-closed gate used by ``confirm_trade_entry`` and ``custom_stake_amount``."""
         with self._lock:
+            if self.execution_policy is ExecutionPolicy.OBSERVE_ONLY:
+                return False, 0.0
             if self.boot_state is not EngineBootState.READY or self.halted_reason is not None:
                 return False, 0.0
             if self.approval_bridge is None:
@@ -760,6 +809,7 @@ class WickCatchRuntime:
             "ts_ms": int(time.time() * 1000),
             "head_seq": self.ledger.head_seq,
             "mode": self.mode,
+            "execution_policy": self.execution_policy.value,
             "boot_state": boot,
             "halted_reason": halted,
             "feed": {
@@ -807,6 +857,7 @@ class WickCatchRuntime:
                 )
             return {
                 "mode": self.mode,
+                "execution_policy": self.execution_policy.value,
                 "run_id": self.run_id,
                 "boot_state": self.boot_state.value,
                 "head_seq": self.ledger.head_seq,
@@ -827,6 +878,141 @@ class WickCatchRuntime:
             "max_us": samples[-1] / 1000.0,
         }
 
+    @staticmethod
+    def _compute_basket_breadth(
+        ref_ticks: Any,
+    ) -> tuple[int, int, float | None]:
+        """Compute live 15-coin reference basket drop breadth in O(|basket|)."""
+        total = len(ref_ticks)
+        if total == 0:
+            return 0, 0, None
+        dropping = 0
+        for tick in ref_ticks.values():
+            op = tick.candle_open
+            is_down = op is not None and op > 0.0 and tick.price < op * 0.999
+            if tick.intrabar_drawdown >= 0.002 or is_down:
+                dropping += 1
+        return total, dropping, float(dropping / total)
+
+    def _build_wick_radar(
+        self,
+        *,
+        sym: str,
+        slot: _SlotRuntime,
+        decision: Decision,
+        own_tick: Any | None,
+        ref_tick: Any | None,
+        fallback_price: float | None,
+        sigma: float | None,
+        basket_total: int,
+        basket_dropping: int,
+        basket_breadth: float | None,
+        ts_ms: int,
+    ) -> dict[str, Any]:
+        own_px = own_tick.price if own_tick is not None else fallback_price
+        own_open = own_tick.candle_open if own_tick is not None else None
+        own_high = own_tick.candle_high if own_tick is not None else None
+        own_low = own_tick.candle_low if own_tick is not None else None
+        own_dd = own_tick.intrabar_drawdown if own_tick is not None else 0.0
+        own_reb = own_tick.intrabar_rebound_ratio if own_tick is not None else 0.0
+        own_z = (own_dd / sigma) if (sigma is not None and sigma > 0.0) else 0.0
+
+        ref_px = ref_tick.price if ref_tick is not None else None
+        ref_dd = ref_tick.intrabar_drawdown if ref_tick is not None else None
+        spread_bps = (
+            ((own_px - ref_px) / ref_px) * 10000.0
+            if (own_px is not None and ref_px is not None and ref_px > 0.0)
+            else None
+        )
+        rho_live = (
+            (ref_dd / own_dd)
+            if (ref_dd is not None and own_dd >= 1e-6)
+            else None
+        )
+        activity = classify_live_wick_activity(
+            own_wick_dd=own_dd,
+            own_wick_z=own_z,
+            rho_venue=rho_live,
+            basket_breadth=basket_breadth,
+        )
+        if activity in (
+            WickActivityLevel.ISOLATED_PROBE,
+            WickActivityLevel.CROSS_VENUE_SPIKE,
+            WickActivityLevel.MARKET_PANIC_SPIKE,
+        ):
+            candle_key = (
+                own_tick.candle_ts_ms
+                if (own_tick is not None and own_tick.candle_ts_ms is not None)
+                else (ts_ms // 60_000) * 60_000
+            )
+            if candle_key > slot.last_spike_candle_ts_ms:
+                slot.last_spike_candle_ts_ms = candle_key
+                self._record_event(
+                    ts_ms,
+                    sym,
+                    "REF_SNAPSHOT",
+                    {
+                        "kind": "live_wick_spike",
+                        "activity": activity.value,
+                        "own_price": own_px,
+                        "ref_price": ref_px,
+                        "own_wick_dd": own_dd,
+                        "ref_wick_dd": ref_dd,
+                        "own_wick_z": own_z,
+                        "own_rebound_ratio": own_reb,
+                        "rho_venue": rho_live,
+                        "basket_total": basket_total,
+                        "basket_dropping": basket_dropping,
+                        "basket_breadth": basket_breadth,
+                        "candle_ts_ms": candle_key,
+                    },
+                )
+
+        ladder = (
+            list(
+                theoretical_ladder(
+                    self.state,
+                    self.cfg,
+                    sym,
+                    own_px,
+                    decision.tiers,
+                )
+            )
+            if (own_px is not None and own_px > 0.0)
+            else []
+        )
+        posterior_obs = round(
+            sum(
+                max(0.0, (t.posterior.alpha + t.posterior.beta) - 6.0)
+                for t in self.state.tiers
+            )
+        )
+        return {
+            "own_price": own_px,
+            "own_candle_open": own_open,
+            "own_candle_high": own_high,
+            "own_candle_low": own_low,
+            "own_wick_dd": float(own_dd),
+            "own_rebound_ratio": float(own_reb),
+            "own_wick_z": float(own_z),
+            "ref_price": ref_px,
+            "ref_wick_dd": ref_dd,
+            "venue_spread_bps": spread_bps,
+            "rho_venue_live": rho_live,
+            "basket_total": basket_total,
+            "basket_dropping": basket_dropping,
+            "basket_breadth": basket_breadth,
+            "activity": activity.value,
+            "theoretical_ladder": ladder,
+            "warmup": {
+                "z_count": len(self.state.z_fifo),
+                "z_required": self.cfg.min_samples,
+                "returns_count": len(self.state.returns.get(sym, ())),
+                "returns_window": self.cfg.returns_window,
+                "posterior_obs": posterior_obs,
+            },
+        }
+
     def _build_state_frame(
         self,
         *,
@@ -842,6 +1028,7 @@ class WickCatchRuntime:
         pos_info: tuple[float, float] | None,
         own_stale: bool,
         budget_used: float,
+        wick_radar: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         gate = quote.gate if quote is not None else GateReason.ELIGIBLE
         if slot.fsm.state is StrategyState.HALTED:
@@ -948,6 +1135,7 @@ class WickCatchRuntime:
             "attribution": dict(slot.last_attribution),
             "p_adverse": wire_p_adverse,
             "budget_used": budget_used,
+            "wick_radar": wick_radar,
         }
 
 
@@ -976,9 +1164,15 @@ class WickCatchStrategy(IStrategy):
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__(config)
         self.runtime: WickCatchRuntime | None = None
+        policy = parse_execution_policy(config.get("wick_catch", {}).get("execution_policy"))
+        if policy is ExecutionPolicy.OBSERVE_ONLY:
+            # Hard-disable exchange-side stop-loss order management in observe-only mode.
+            self.order_types = {**self.order_types, "stoploss_on_exchange": False}
 
     def bot_start(self, **kwargs: Any) -> None:
-        from freqtrade.wickcatch.adapter_strategy import WickCatchRuntime as CanonicalRuntime
+        from freqtrade.wickcatch.adapter_strategy import (  # noqa: PLW0406
+            WickCatchRuntime as CanonicalRuntime,
+        )
 
         mgr = self.dp.get_approval_manager() if self.dp is not None else None
         self.runtime = CanonicalRuntime(
@@ -1035,6 +1229,22 @@ class WickCatchStrategy(IStrategy):
         for pair in all_pairs:
             df = self.dp.get_pair_dataframe(pair, self.timeframe)
             if not df.empty:
+                slot = self.runtime.slots.setdefault(pair, _SlotRuntime(fsm_since_ms=now_ms))
+                tail_df = (
+                    df.iloc[-self.runtime.cfg.returns_window :]
+                    if slot.last_bar_ts_ms == 0
+                    else df.iloc[-1:]
+                )
+                for row_idx in range(len(tail_df)):
+                    row = tail_df.iloc[row_idx]
+                    row_open_ms = int(row["date"].timestamp() * 1000)
+                    op = float(row["open"])
+                    lo = float(row["low"])
+                    cl = float(row["close"])
+                    if op > 0.0:
+                        self.runtime.ingest_closed_bar(
+                            pair, max(0.0, (op - lo) / op), (cl - op) / op, row_open_ms
+                        )
                 last = df.iloc[-1]
                 close = float(last["close"])
                 ref_prices[pair] = close
@@ -1043,12 +1253,6 @@ class WickCatchStrategy(IStrategy):
                 # next candle is due at last_open_ms + 2 * bar_ms.
                 overdue_ms = max(0.0, float(now_ms - (last_open_ms + 2 * bar_ms)))
                 candle_ages.append(overdue_ms)
-                op = float(last["open"])
-                lo = float(last["low"])
-                if op > 0.0:
-                    self.runtime.ingest_closed_bar(
-                        pair, max(0.0, (op - lo) / op), (close - op) / op, last_open_ms
-                    )
         self.runtime.tick(
             equity=equity,
             observations=observations,
@@ -1100,7 +1304,9 @@ class WickCatchStrategy(IStrategy):
         side: str,
         **kwargs: Any,
     ) -> float:
-        if self.runtime is None or not entry_tag or not entry_tag.startswith("approved:"):
+        if self.runtime is None or self.runtime.execution_policy is ExecutionPolicy.OBSERVE_ONLY:
+            return 0.0
+        if not entry_tag or not entry_tag.startswith("approved:"):
             return 0.0
         if (
             self.runtime.boot_state is not EngineBootState.READY
@@ -1133,7 +1339,7 @@ class WickCatchStrategy(IStrategy):
         side: str,
         **kwargs: Any,
     ) -> bool:
-        if self.runtime is None:
+        if self.runtime is None or self.runtime.execution_policy is ExecutionPolicy.OBSERVE_ONLY:
             return False
         res = self.runtime._last_reservation
         ok, _ = self.runtime.authorize_entry_execution(
@@ -1158,6 +1364,11 @@ class WickCatchStrategy(IStrategy):
         current_time: datetime,
         **kwargs: Any,
     ) -> bool:
+        if (
+            self.runtime is not None
+            and self.runtime.execution_policy is ExecutionPolicy.OBSERVE_ONLY
+        ):
+            return False
         # Protective exits must never deadlock behind manual entry approval.
         return exit_reason in PROTECTIVE_EXIT_REASONS or exit_reason in (
             "force_exit",
@@ -1196,7 +1407,7 @@ class WickCatchStrategy(IStrategy):
         current_profit: float,
         **kwargs: Any,
     ) -> str | None:
-        if self.runtime is None:
+        if self.runtime is None or self.runtime.execution_policy is ExecutionPolicy.OBSERVE_ONLY:
             return None
         return self.runtime.evaluate_exit(
             pair=pair,

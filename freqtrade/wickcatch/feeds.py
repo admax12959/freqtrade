@@ -49,6 +49,44 @@ class VenueTick:
     window_low: float
     mono_s: float
     ts_ms: int
+    candle_open: float | None = None
+    candle_high: float | None = None
+    candle_low: float | None = None
+    candle_ts_ms: int | None = None
+
+    @property
+    def intrabar_drawdown(self) -> float:
+        """Current 1m intrabar downward wick depth ``max(0, (open - low) / open)``."""
+        op = (
+            self.candle_open
+            if self.candle_open is not None and self.candle_open > 0.0
+            else self.window_high
+        )
+        lo = (
+            self.candle_low
+            if self.candle_low is not None and self.candle_low > 0.0
+            else self.window_low
+        )
+        if op <= 0.0 or lo <= 0.0:
+            return 0.0
+        return max(0.0, (op - lo) / op)
+
+    @property
+    def intrabar_rebound_ratio(self) -> float:
+        """Fraction of current 1m lower wick already recovered, in ``[0, 1]``."""
+        op = (
+            self.candle_open
+            if self.candle_open is not None and self.candle_open > 0.0
+            else self.window_high
+        )
+        lo = (
+            self.candle_low
+            if self.candle_low is not None and self.candle_low > 0.0
+            else self.window_low
+        )
+        if op <= lo or op <= 0.0:
+            return 0.0
+        return max(0.0, min(1.0, (self.price - lo) / (op - lo)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,8 +162,10 @@ class ReadOnlyFeedHub:
         low: float | None = None,
         mono_s: float | None = None,
         ts_ms: int | None = None,
+        candle_open: float | None = None,
+        candle_ts_ms: int | None = None,
     ) -> FeedSnapshot:
-        """O(1) update of one symbol's window high/low and publish a new immutable snapshot."""
+        """O(1) update of symbol window + 1m candle OHLC and publish immutable snapshot."""
         if not math.isfinite(price) or price <= 0.0:
             raise ValueError(f"price must be finite and > 0, got {price!r}")
         now_m = time.monotonic() if mono_s is None else float(mono_s)
@@ -134,7 +174,39 @@ class ReadOnlyFeedHub:
         prev = table.get(symbol)
         hi = max(price, high if high is not None else price, prev.window_high if prev else price)
         lo = min(price, low if low is not None else price, prev.window_low if prev else price)
-        table[symbol] = VenueTick(price, hi, lo, now_m, now_ms)
+        c_open: float | None = None
+        c_high: float | None = None
+        c_low: float | None = None
+        c_ts: int | None = candle_ts_ms
+        if candle_open is not None and math.isfinite(candle_open) and candle_open > 0.0:
+            same_bar = prev is not None and c_ts is not None and prev.candle_ts_ms == c_ts
+            valid_hi = high if (high is not None and math.isfinite(high) and high > 0.0) else price
+            valid_lo = low if (low is not None and math.isfinite(low) and low > 0.0) else price
+            raw_hi = max(price, candle_open, valid_hi)
+            raw_lo = min(price, candle_open, valid_lo)
+            c_open = (
+                prev.candle_open
+                if (same_bar and prev.candle_open is not None)
+                else float(candle_open)
+            )
+            c_high = (
+                max(raw_hi, prev.candle_high)
+                if (same_bar and prev.candle_high is not None)
+                else raw_hi
+            )
+            c_low = (
+                min(raw_lo, prev.candle_low)
+                if (same_bar and prev.candle_low is not None)
+                else raw_lo
+            )
+        elif prev is not None and prev.candle_open is not None and c_ts is None:
+            c_open = prev.candle_open
+            c_high = max(price, prev.candle_high if prev.candle_high is not None else price)
+            c_low = min(price, prev.candle_low if prev.candle_low is not None else price)
+            c_ts = prev.candle_ts_ms
+        table[symbol] = VenueTick(
+            price, hi, lo, now_m, now_ms, c_open, c_high, c_low, c_ts
+        )
         if venue == "own":
             self._own_last = now_m
             if self._on_price is not None:
@@ -230,13 +302,21 @@ class ReadOnlyFeedHub:
                 backoff = 1.0
                 if candles:
                     last = candles[-1]
-                    close = float(last[4])
+                    open_px = float(last[1])
                     high = float(last[2])
                     low = float(last[3])
-                    ts_ms = int(last[0])
+                    close = float(last[4])
+                    candle_ts_ms = int(last[0])
                     if close > 0.0:
                         self.update(
-                            venue=venue, symbol=symbol, price=close, high=high, low=low, ts_ms=ts_ms
+                            venue=venue,
+                            symbol=symbol,
+                            price=close,
+                            high=high,
+                            low=low,
+                            ts_ms=int(time.time() * 1000),
+                            candle_open=open_px if open_px > 0.0 else None,
+                            candle_ts_ms=candle_ts_ms,
                         )
             except asyncio.CancelledError:
                 raise

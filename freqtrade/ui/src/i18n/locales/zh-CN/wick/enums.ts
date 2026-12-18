@@ -5,6 +5,17 @@ export const wickEnumsZhCN = {
     live: '[实战模式]',
     unconfirmed: '模式未确认',
   },
+  policy: {
+    approval_required: '人工审批下单',
+    observe_only: '只观测 · 禁开平单',
+  },
+  activity: {
+    CALM: '行情平稳 · 无插针',
+    RIPPLE: '轻度下探 · 密切观察',
+    ISOLATED_PROBE: '疑似本所孤立插针',
+    CROSS_VENUE_SPIKE: '单币跨所急跌',
+    MARKET_PANIC_SPIKE: '全市场恐慌急跌',
+  },
   fsm: {
     IDLE: '空闲',
     QUOTING: '挂单中',
@@ -44,6 +55,13 @@ export const wickEnumsZhCN = {
     BUDGET: '组合预算',
     INPUT_FRESH: '输入新鲜度',
     MIN_NOTIONAL: '最小下单额',
+  },
+  gateCheckHint: {
+    P_LCB: '按保守统计估算反弹成功概率，大于 0 才考虑挂单',
+    EV_LCB: '扣掉手续费和滑点后，平均每笔接针仍需有正收益',
+    BUDGET: '即使所有持仓和挂单同时暴跌 15%，总亏损也不超过上限',
+    INPUT_FRESH: '币安实时行情 10 秒内有更新，防止用过期价格乱挂单',
+    MIN_NOTIONAL: '算出的单笔金额需达到交易所最小下单额',
   },
   regime: {
     ISOLATED_WICK: '孤立插针',

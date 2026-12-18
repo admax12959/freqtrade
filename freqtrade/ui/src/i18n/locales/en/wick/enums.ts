@@ -5,6 +5,17 @@ export const wickEnumsEn = {
     live: '[Live mode]',
     unconfirmed: 'Mode unconfirmed',
   },
+  policy: {
+    approval_required: 'Manual approval',
+    observe_only: 'Observe only · No orders',
+  },
+  activity: {
+    CALM: 'Calm · No wick',
+    RIPPLE: 'Mild dip · Watching',
+    ISOLATED_PROBE: 'Isolated venue wick',
+    CROSS_VENUE_SPIKE: 'Cross-venue single-coin drop',
+    MARKET_PANIC_SPIKE: 'Market-wide panic drop',
+  },
   fsm: {
     IDLE: 'Idle',
     QUOTING: 'Quoting',
@@ -44,6 +55,13 @@ export const wickEnumsEn = {
     BUDGET: 'Portfolio budget',
     INPUT_FRESH: 'Input freshness',
     MIN_NOTIONAL: 'Minimum notional',
+  },
+  gateCheckHint: {
+    P_LCB: 'Conservative rebound probability lower bound; must be above 0',
+    EV_LCB: 'Expected return after fees and slippage must stay positive',
+    BUDGET: 'Worst-case simultaneous -15% crash loss stays within portfolio cap',
+    INPUT_FRESH: 'Live Binance feed updated within 10s to avoid stale quotes',
+    MIN_NOTIONAL: 'Calculated order size meets the exchange minimum notional',
   },
   regime: {
     ISOLATED_WICK: 'Isolated wick',

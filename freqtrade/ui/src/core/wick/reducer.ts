@@ -1,6 +1,7 @@
 import type {
   WickApprovalChannel,
   WickEventFrame,
+  WickExecutionPolicy,
   WickHeartbeat,
   WickMode,
   WickServerFrame,
@@ -16,6 +17,7 @@ export interface WickStreamState {
   /** Null until the first snapshot has been applied. */
   runId: string | null;
   mode: WickMode | null;
+  executionPolicy: WickExecutionPolicy | null;
   lastSeq: number;
   events: WickEventFrame[];
   symbols: Record<string, WickStateFrame>;
@@ -34,6 +36,7 @@ export function initialWickStreamState(): WickStreamState {
   return {
     runId: null,
     mode: null,
+    executionPolicy: null,
     lastSeq: 0,
     events: [],
     symbols: {},
@@ -57,6 +60,7 @@ function applySnapshot(state: WickStreamState, snap: WickSnapshotFrame): WickApp
     state: {
       runId: snap.run_id,
       mode: snap.mode,
+      executionPolicy: snap.execution_policy ?? state.executionPolicy,
       lastSeq: snap.head_seq,
       events,
       symbols,
@@ -121,10 +125,11 @@ export function applyWickFrame(state: WickStreamState, frame: WickServerFrame): 
         return { state, outcome: 'ignored' };
       }
       const behind = frame.head_seq > state.lastSeq ? state.behindHbCount + 1 : 0;
+      const policy = frame.execution_policy ?? state.executionPolicy;
       if (behind >= WICK_BEHIND_HB_LIMIT) {
-        return { state: { ...state, hb: frame, behindHbCount: behind }, outcome: 'resync' };
+        return { state: { ...state, executionPolicy: policy, hb: frame, behindHbCount: behind }, outcome: 'resync' };
       }
-      return { state: { ...state, hb: frame, behindHbCount: behind }, outcome: 'applied' };
+      return { state: { ...state, executionPolicy: policy, hb: frame, behindHbCount: behind }, outcome: 'applied' };
     }
 
     default: {

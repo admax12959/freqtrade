@@ -26,6 +26,33 @@ class RPCStrategyMsg(RPCSendMsgBase):
     msg: str
 
 
+class RPCWickOpportunityMsg(RPCSendMsgBase):
+    """Non-blocking WickCatch opportunity / spike bypass notification."""
+
+    type: Literal[RPCMessageType.WICK_OPPORTUNITY]
+    pair: str
+    symbols: list[str]
+    activity: str
+    activity_label: str
+    execution_policy: str
+    execution_label: str
+    env_mode: str
+    own_wick_dd: float
+    ref_wick_dd: float | None
+    own_wick_z: float
+    rho_venue: float | None
+    basket_dropping: int
+    basket_total: int
+    basket_breadth: float | None
+    ref_price: float | None
+    suggested_limit_price: float | None
+    gate_reason: str
+    gate_label: str
+    title: str
+    summary: str
+    msg: str
+
+
 class RPCProtectionMsg(RPCSendMsgBase):
     type: Literal[RPCMessageType.PROTECTION_TRIGGER, RPCMessageType.PROTECTION_TRIGGER_GLOBAL]
     id: int
@@ -152,6 +179,7 @@ RPCOrderMsg = RPCEntryMsg | RPCExitMsg | RPCExitCancelMsg | RPCCancelMsg
 RPCSendMsg = (
     RPCStatusMsg
     | RPCStrategyMsg
+    | RPCWickOpportunityMsg
     | RPCProtectionMsg
     | RPCLiquidationWarningMsg
     | RPCWhitelistMsg

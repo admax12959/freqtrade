@@ -32,6 +32,7 @@ _P1_TYPES: frozenset[RPCMessageType] = frozenset(
         RPCMessageType.EXIT,
         RPCMessageType.EXIT_FILL,
         RPCMessageType.WARNING,
+        RPCMessageType.WICK_OPPORTUNITY,
     }
 )
 _SENTINEL_PRIORITY = 99

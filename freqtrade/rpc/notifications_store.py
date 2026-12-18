@@ -17,6 +17,12 @@ from urllib.parse import urlparse
 from freqtrade.constants import Config
 from freqtrade.llm.crypto import SecretBox, mask_secret
 from freqtrade.llm.ssrf import SSRFBlockedError, SSRFPolicy, is_ip_allowed, validate_url_static
+from freqtrade.wickcatch.opportunity_notifier import (
+    DEFAULT_COOLDOWN_SEC,
+    WickOpportunityLevel,
+    clamp_cooldown_sec,
+    normalize_wick_opportunity_level,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -55,6 +61,7 @@ DISCORD_EVENT_KEYS: tuple[str, ...] = (
     "startup",
     "status",
     "strategy_msg",
+    "wick_opportunity",
 )
 
 DISCORD_EVENT_DEFAULTS: dict[str, bool] = {
@@ -72,6 +79,7 @@ DISCORD_EVENT_DEFAULTS: dict[str, bool] = {
     "startup": True,
     "status": False,
     "strategy_msg": True,
+    "wick_opportunity": True,
 }
 
 TELEGRAM_SETTING_KEYS: tuple[str, ...] = (
@@ -89,6 +97,7 @@ TELEGRAM_SETTING_KEYS: tuple[str, ...] = (
     "startup",
     "status",
     "strategy_msg",
+    "wick_opportunity",
 )
 
 BRIEF_STYLE_OPTIONS: frozenset[str] = frozenset({"default", "decision", "pentagon"})
@@ -99,6 +108,7 @@ WEBHOOK_EVENT_KEYS: tuple[str, ...] = (
     "warning",
     "exception",
     "startup",
+    "wick_opportunity",
 )
 
 DEFAULT_WEBHOOK_EVENT_TEMPLATES: dict[str, dict[str, str]] = {
@@ -119,6 +129,15 @@ DEFAULT_WEBHOOK_EVENT_TEMPLATES: dict[str, dict[str, str]] = {
     "warning": {"type": "{type}", "status": "{status}"},
     "exception": {"type": "{type}", "status": "{status}"},
     "startup": {"type": "{type}", "status": "{status}"},
+    "wick_opportunity": {
+        "type": "{type}",
+        "pair": "{pair}",
+        "activity": "{activity}",
+        "execution_policy": "{execution_policy}",
+        "env_mode": "{env_mode}",
+        "title": "{title}",
+        "summary": "{summary}",
+    },
 }
 
 DEFAULT_WEBHOOK_RAW_TEMPLATES: dict[str, dict[str, str]] = {
@@ -127,6 +146,7 @@ DEFAULT_WEBHOOK_RAW_TEMPLATES: dict[str, dict[str, str]] = {
     "warning": {"data": "[{type}] {status}"},
     "exception": {"data": "[{type}] {status}"},
     "startup": {"data": "[{type}] {status}"},
+    "wick_opportunity": {"data": "{title} | {summary}"},
 }
 
 
@@ -469,6 +489,7 @@ def _seed_webhook_runtime(config: Config) -> dict[str, Any]:
         "warning": True,
         "exception": True,
         "startup": False,
+        "wick_opportunity": True,
     }
     events = {key: bool(cfg.get(key, default_events[key])) for key in WEBHOOK_EVENT_KEYS}
     return {
@@ -618,6 +639,7 @@ def _decrypt_webhook(stored: dict[str, Any], box: SecretBox) -> dict[str, Any]:
         "warning": True,
         "exception": True,
         "startup": False,
+        "wick_opportunity": True,
     }
     events = {key: bool(raw_events.get(key, default_events[key])) for key in WEBHOOK_EVENT_KEYS}
     fmt = str(stored.get("format") or "json").strip().lower()
@@ -682,6 +704,33 @@ def _apply_global_brief_style_to_config(config: Config, brief_style: str) -> Non
             ch_cfg["brief_style"] = normalized
 
 
+def _normalize_wick_opportunity_cfg(raw: Any) -> dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    return {
+        "level": normalize_wick_opportunity_level(
+            src.get("level", WickOpportunityLevel.MARKET_PANIC_ONLY.value)
+        ).value,
+        "cooldown_sec": clamp_cooldown_sec(src.get("cooldown_sec", DEFAULT_COOLDOWN_SEC)),
+        "notify_in_observe_only": bool(src.get("notify_in_observe_only", True)),
+    }
+
+
+def _resolve_global_wick_opportunity(raw: dict[str, Any], config: Config) -> dict[str, Any]:
+    """Resolve the single global wick_opportunity bypass policy (store > config > default)."""
+    if isinstance(raw.get("wick_opportunity"), dict):
+        return _normalize_wick_opportunity_cfg(raw["wick_opportunity"])
+    if isinstance(config.get("wick_opportunity"), dict):
+        return _normalize_wick_opportunity_cfg(config["wick_opportunity"])
+    return _normalize_wick_opportunity_cfg(None)
+
+
+def _apply_global_wick_opportunity_to_config(
+    config: Config, wick_opportunity: dict[str, Any]
+) -> None:
+    """Apply the single global wick_opportunity policy into runtime config in memory."""
+    config["wick_opportunity"] = _normalize_wick_opportunity_cfg(wick_opportunity)
+
+
 def get_effective_runtime(config: Config) -> dict[str, Any]:
     """Return decrypted effective config for global settings, discord, telegram, and webhook."""
     with _STORE_LOCK:
@@ -690,6 +739,7 @@ def get_effective_runtime(config: Config) -> dict[str, Any]:
         box = _get_secret_box(config) if raw else None
         disable_emoji = _resolve_global_disable_emoji(raw, config)
         brief_style = _resolve_global_brief_style(raw, config)
+        wick_opportunity = _resolve_global_wick_opportunity(raw, config)
 
         seeded_discord = _seed_discord_runtime(config)
         if box is not None and isinstance(raw.get("discord"), dict):
@@ -715,6 +765,7 @@ def get_effective_runtime(config: Config) -> dict[str, Any]:
         return {
             "disable_emoji": disable_emoji,
             "brief_style": brief_style,
+            "wick_opportunity": wick_opportunity,
             "discord": discord,
             "telegram": telegram,
             "webhook": webhook,
@@ -730,6 +781,7 @@ def runtime_to_public(effective: dict[str, Any]) -> dict[str, Any]:
     return {
         "disable_emoji": bool(effective.get("disable_emoji", True)),
         "brief_style": _normalize_brief_style(effective.get("brief_style"), "default"),
+        "wick_opportunity": _normalize_wick_opportunity_cfg(effective.get("wick_opportunity")),
         "discord": {
             "enabled": bool(d["enabled"]),
             "mode": d["mode"],
@@ -945,6 +997,7 @@ def apply_stored_notifications_to_config(config: Config) -> None:
         box = _get_secret_box(config)
         disable_emoji = _resolve_global_disable_emoji(raw, config)
         brief_style = _resolve_global_brief_style(raw, config)
+        wick_opportunity = _resolve_global_wick_opportunity(raw, config)
 
         if isinstance(raw.get("discord"), dict):
             discord_rt = _decrypt_discord(
@@ -971,10 +1024,11 @@ def apply_stored_notifications_to_config(config: Config) -> None:
 
         _apply_global_disable_emoji_to_config(config, disable_emoji)
         _apply_global_brief_style_to_config(config, brief_style)
+        _apply_global_wick_opportunity_to_config(config, wick_opportunity)
 
 
 def save_notifications_global_config(config: Config, payload: dict[str, Any]) -> dict[str, Any]:
-    """Persist and apply single global notification controls (disable_emoji, brief_style)."""
+    """Persist and apply single global notification controls."""
     with _STORE_LOCK:
         effective = get_effective_runtime(config)
         disable_emoji = (
@@ -987,12 +1041,26 @@ def save_notifications_global_config(config: Config, payload: dict[str, Any]) ->
             if "brief_style" in payload and payload["brief_style"] is not None
             else _normalize_brief_style(effective.get("brief_style"), "default")
         )
+        cur_wick = _normalize_wick_opportunity_cfg(effective.get("wick_opportunity"))
+        raw_wick_patch = payload.get("wick_opportunity")
+        if isinstance(raw_wick_patch, dict):
+            merged_wick = {
+                "level": raw_wick_patch.get("level", cur_wick["level"]),
+                "cooldown_sec": raw_wick_patch.get("cooldown_sec", cur_wick["cooldown_sec"]),
+                "notify_in_observe_only": raw_wick_patch.get(
+                    "notify_in_observe_only", cur_wick["notify_in_observe_only"]
+                ),
+            }
+            wick_opportunity = _normalize_wick_opportunity_cfg(merged_wick)
+        else:
+            wick_opportunity = cur_wick
 
         store_path, _, _ = resolve_notifications_paths(config)
         raw_store = _read_raw_store(store_path)
         raw_store["version"] = _STORE_VERSION
         raw_store["disable_emoji"] = disable_emoji
         raw_store["brief_style"] = brief_style
+        raw_store["wick_opportunity"] = wick_opportunity
         for ch in ("discord", "telegram"):
             if isinstance(raw_store.get(ch), dict):
                 raw_store[ch].pop("disable_emoji", None)
@@ -1001,12 +1069,14 @@ def save_notifications_global_config(config: Config, payload: dict[str, Any]) ->
 
         effective["disable_emoji"] = disable_emoji
         effective["brief_style"] = brief_style
+        effective["wick_opportunity"] = wick_opportunity
         effective["discord"]["disable_emoji"] = disable_emoji
         effective["discord"]["brief_style"] = brief_style
         effective["telegram"]["disable_emoji"] = disable_emoji
         effective["telegram"]["brief_style"] = brief_style
         _apply_global_disable_emoji_to_config(config, disable_emoji)
         _apply_global_brief_style_to_config(config, brief_style)
+        _apply_global_wick_opportunity_to_config(config, wick_opportunity)
         return effective
 
 

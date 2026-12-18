@@ -1030,15 +1030,22 @@ def test_unified_fields_echo_back_legacy_store_fallback_and_validation(
     assert data["discord"]["events"]["protection_trigger"] is False
     assert data["discord"]["events"]["protection_trigger_global"] is False
     assert data["discord"]["events"]["entry"] is False
-    assert len(data["discord"]["events"]) == 14
+    assert data["discord"]["events"]["wick_opportunity"] is True
+    assert len(data["discord"]["events"]) == 15
+    assert data["wick_opportunity"] == {
+        "level": "market_panic_only",
+        "cooldown_sec": 300,
+        "notify_in_observe_only": True,
+    }
 
-    # Telegram echoes env fallback + all 14 settings
+    # Telegram echoes env fallback + all 15 settings
     assert data["telegram"]["has_token"] is True
     assert data["telegram"]["chat_id"] == "998877665"
     assert data["telegram"]["notification_settings"]["status"] == "silent"
     assert data["telegram"]["notification_settings"]["strategy_msg"] == "off"
     assert data["telegram"]["notification_settings"]["exception"] == "silent"
-    assert len(data["telegram"]["notification_settings"]) == 14
+    assert data["telegram"]["notification_settings"]["wick_opportunity"] == "on"
+    assert len(data["telegram"]["notification_settings"]) == 15
 
     # Reject non-snowflake in Discord authorized_user_ids
     bad_auth = client.put(

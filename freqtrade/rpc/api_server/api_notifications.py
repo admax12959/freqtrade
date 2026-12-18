@@ -39,6 +39,12 @@ from freqtrade.rpc.notifications_store import (
     validate_telegram_token,
 )
 from freqtrade.rpc.rpc_manager import NOTIFICATION_MODULE_NAMES, RPCManager
+from freqtrade.wickcatch.opportunity_notifier import (
+    DEFAULT_COOLDOWN_SEC,
+    MAX_COOLDOWN_SEC,
+    MIN_COOLDOWN_SEC,
+    build_sample_wick_opportunity_msg,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -48,6 +54,8 @@ router = APIRouter(prefix="/notifications", tags=["Notifications"])
 TelegramSettingValue = Literal["on", "silent", "off"]
 BriefStyleCanonical = Literal["default", "decision"]
 BriefStyleInput = Literal["default", "decision", "pentagon"]
+WickOpportunityLevelLiteral = Literal["market_panic_only", "all_spikes", "eligible_only"]
+NotificationTestSampleType = Literal["connectivity", "wick_opportunity"]
 
 
 # --- Pydantic Schemas ---
@@ -68,6 +76,7 @@ class DiscordEventsModel(BaseModel):
     startup: bool = True
     status: bool = False
     strategy_msg: bool = True
+    wick_opportunity: bool = True
 
 
 class DiscordNotificationOut(BaseModel):
@@ -125,6 +134,7 @@ class TelegramNotificationSettingsModel(BaseModel):
     startup: TelegramSettingValue = "on"
     status: TelegramSettingValue = "on"
     strategy_msg: TelegramSettingValue = "on"
+    wick_opportunity: TelegramSettingValue = "on"
 
 
 class TelegramNotificationOut(BaseModel):
@@ -159,6 +169,7 @@ class WebhookEventsModel(BaseModel):
     warning: bool = True
     exception: bool = True
     startup: bool = False
+    wick_opportunity: bool = True
 
 
 class WebhookNotificationOut(BaseModel):
@@ -183,9 +194,24 @@ class WebhookNotificationUpdate(BaseModel):
     events: WebhookEventsModel = Field(default_factory=WebhookEventsModel)
 
 
+class WickOpportunityPolicyOut(BaseModel):
+    level: WickOpportunityLevelLiteral = "market_panic_only"
+    cooldown_sec: int = Field(
+        default=DEFAULT_COOLDOWN_SEC, ge=MIN_COOLDOWN_SEC, le=MAX_COOLDOWN_SEC
+    )
+    notify_in_observe_only: bool = True
+
+
+class WickOpportunityPolicyUpdate(BaseModel):
+    level: WickOpportunityLevelLiteral | None = None
+    cooldown_sec: int | None = Field(default=None, ge=MIN_COOLDOWN_SEC, le=MAX_COOLDOWN_SEC)
+    notify_in_observe_only: bool | None = None
+
+
 class NotificationsGlobalUpdate(BaseModel):
     disable_emoji: bool | None = None
     brief_style: BriefStyleInput | None = None
+    wick_opportunity: WickOpportunityPolicyUpdate | None = None
 
 
 class NotificationsConfigOut(BaseModel):
@@ -193,6 +219,7 @@ class NotificationsConfigOut(BaseModel):
     active_channels: list[str]
     disable_emoji: bool
     brief_style: BriefStyleCanonical
+    wick_opportunity: WickOpportunityPolicyOut
     discord: DiscordNotificationOut
     telegram: TelegramNotificationOut
     webhook: WebhookNotificationOut
@@ -205,6 +232,7 @@ class NotificationsUpdateOut(NotificationsConfigOut):
 class NotificationTestRequest(BaseModel):
     target: Literal["primary", "alert"] = "primary"
     message: str | None = None
+    sample_type: NotificationTestSampleType = "connectivity"
 
 
 class NotificationTestOut(BaseModel):
@@ -274,6 +302,7 @@ def _build_config_response(
         ),
         disable_emoji=bool(public["disable_emoji"]),
         brief_style=public["brief_style"],
+        wick_opportunity=WickOpportunityPolicyOut(**public["wick_opportunity"]),
         discord=DiscordNotificationOut(**public["discord"]),
         telegram=TelegramNotificationOut(**public["telegram"]),
         webhook=WebhookNotificationOut(**public["webhook"]),
@@ -326,11 +355,48 @@ def _build_discord_test_embed(
     *,
     disable_emoji: bool = True,
     brief_style: str = "default",
+    sample_type: NotificationTestSampleType = "connectivity",
 ) -> dict[str, Any]:
     now_str = format_local_datetime()
     is_alert = target == "alert"
     style = str(brief_style or "default").strip().lower()
     strip = bool(disable_emoji)
+
+    if sample_type == "wick_opportunity":
+        sample = build_sample_wick_opportunity_msg(bot_name=bot_name, disable_emoji=strip)
+        bluf = (message or "").strip() or str(sample["summary"])
+        rows: list[tuple[str, Any]] = [
+            ("交易对", sample["pair"]),
+            ("插针定性", sample["activity_label"]),
+            ("执行策略", sample["execution_label"]),
+            ("风控门控", sample["gate_label"]),
+            ("全市场下跌广度", f"{sample['basket_dropping']}/{sample['basket_total']} (100%)"),
+            ("发送时间", now_str),
+        ]
+        if bot_name:
+            rows.insert(0, ("实例名称", bot_name))
+        if style in ("pentagon", "decision"):
+            return format_discord_pentagon_event_embed(
+                category="alert",
+                title=str(sample["title"]),
+                bluf=bluf,
+                fields=rows,
+                pair=str(sample["pair"]),
+                action="仅观察模式 (未下单), 此消息为连通与样式模拟。",
+                footer_text=f"测试模式 · 接针机会模拟 · {now_str}",
+                disable_emoji=strip,
+            )
+        fields = [{"name": k, "value": str(v), "inline": True} for k, v in rows]
+        return {
+            "embeds": [
+                {
+                    "title": str(sample["title"]),
+                    "description": str(sample["msg"])[:2048],
+                    "color": 0xF59E0B,
+                    "fields": fields,
+                }
+            ]
+        }
 
     if style in ("pentagon", "decision"):
         channel_label = "告警频道" if is_alert else "主频道"
@@ -478,6 +544,7 @@ async def test_notification_channel(
     req = payload or NotificationTestRequest()
     target = req.target
     custom_message = req.message
+    sample_type = req.sample_type
     effective = get_effective_runtime(config)
     bot_name = str(config.get("bot_name") or "")
 
@@ -492,6 +559,7 @@ async def test_notification_channel(
             bot_name,
             disable_emoji=global_disable_emoji,
             brief_style=global_brief_style,
+            sample_type=sample_type,
         )
     if channel == "telegram":
         t_eff = effective["telegram"]
@@ -502,8 +570,17 @@ async def test_notification_channel(
             bot_name,
             disable_emoji=global_disable_emoji,
             brief_style=global_brief_style,
+            sample_type=sample_type,
         )
-    return await _test_webhook(effective["webhook"], config, target, custom_message, bot_name)
+    return await _test_webhook(
+        effective["webhook"],
+        config,
+        target,
+        custom_message,
+        bot_name,
+        disable_emoji=global_disable_emoji,
+        sample_type=sample_type,
+    )
 
 
 async def _test_discord(
@@ -514,6 +591,7 @@ async def _test_discord(
     *,
     disable_emoji: bool = True,
     brief_style: str = "default",
+    sample_type: NotificationTestSampleType = "connectivity",
 ) -> NotificationTestOut:
     mode = d["mode"]
     timeout = float(d.get("timeout", 10))
@@ -524,6 +602,7 @@ async def _test_discord(
         bot_name,
         disable_emoji=disable_emoji,
         brief_style=brief_style,
+        sample_type=sample_type,
     )
 
     if mode == "bot_app":
@@ -668,6 +747,54 @@ async def _test_discord(
         )
 
 
+def _build_telegram_test_text(
+    target: str,
+    custom_message: str | None,
+    bot_name: str,
+    *,
+    disable_emoji: bool,
+    brief_style: str,
+    sample_type: NotificationTestSampleType,
+) -> str:
+    style = str(brief_style or "default").strip().lower()
+    if sample_type == "wick_opportunity":
+        sample = build_sample_wick_opportunity_msg(bot_name=bot_name, disable_emoji=disable_emoji)
+        if style in ("pentagon", "decision"):
+            return format_pentagon_notification(
+                title=str(sample["title"]),
+                bluf=(custom_message or "").strip() or str(sample["summary"]),
+                fields={
+                    "实例名称": bot_name or "Freqtrade",
+                    "交易对": sample["pair"],
+                    "插针定性": sample["activity_label"],
+                    "执行策略": sample["execution_label"],
+                    "风控门控": sample["gate_label"],
+                },
+                disable_emoji=disable_emoji,
+            )
+        text = (custom_message or "").strip() or str(sample["msg"])
+        return strip_emojis(text) if disable_emoji else text
+    if style in ("pentagon", "decision"):
+        bluf = (custom_message or "").strip() or (
+            "Telegram 推送与审批指令 (/pending, /approve, /reject) 连通正常。"
+        )
+        icon = "" if disable_emoji else "\N{WHITE HEAVY CHECK MARK} "
+        return format_pentagon_notification(
+            title=f"[测试模式] {icon}Telegram 连通测试",
+            bluf=bluf,
+            fields={
+                "实例名称": bot_name or "Freqtrade",
+                "目标通道": target,
+            },
+            disable_emoji=disable_emoji,
+        )
+    prefix = f"[测试模式] [{bot_name}] " if bot_name else "[测试模式] "
+    text = (custom_message or "").strip() or (
+        f"{prefix}Freqtrade Telegram notification test succeeded."
+    )
+    return strip_emojis(text) if disable_emoji else text
+
+
 async def _test_telegram(
     t: dict[str, Any],
     target: str,
@@ -676,6 +803,7 @@ async def _test_telegram(
     *,
     disable_emoji: bool = True,
     brief_style: str = "default",
+    sample_type: NotificationTestSampleType = "connectivity",
 ) -> NotificationTestOut:
     token = t.get("token", "")
     chat_id = t.get("chat_id", "")
@@ -706,28 +834,14 @@ async def _test_telegram(
             detail=_sanitize_detail(str(exc), secrets),
         )
 
-    style = str(brief_style or "default").strip().lower()
-    if style in ("pentagon", "decision"):
-        bluf = (custom_message or "").strip() or (
-            "Telegram 推送与审批指令 (/pending, /approve, /reject) 连通正常。"
-        )
-        icon = "" if disable_emoji else "\N{WHITE HEAVY CHECK MARK} "
-        text = format_pentagon_notification(
-            title=f"[测试模式] {icon}Telegram 连通测试",
-            bluf=bluf,
-            fields={
-                "实例名称": bot_name or "Freqtrade",
-                "目标通道": target,
-            },
-            disable_emoji=disable_emoji,
-        )
-    else:
-        prefix = f"[测试模式] [{bot_name}] " if bot_name else "[测试模式] "
-        text = (custom_message or "").strip() or (
-            f"{prefix}Freqtrade Telegram notification test succeeded."
-        )
-        if disable_emoji:
-            text = strip_emojis(text)
+    text = _build_telegram_test_text(
+        target,
+        custom_message,
+        bot_name,
+        disable_emoji=disable_emoji,
+        brief_style=brief_style,
+        sample_type=sample_type,
+    )
     body: dict[str, Any] = {
         "chat_id": chat_id,
         "text": text,
@@ -791,6 +905,9 @@ async def _test_webhook(
     target: str,
     custom_message: str | None,
     bot_name: str,
+    *,
+    disable_emoji: bool = True,
+    sample_type: NotificationTestSampleType = "connectivity",
 ) -> NotificationTestOut:
     fmt = w.get("format", "json")
     url = w.get("url", "")
@@ -821,13 +938,30 @@ async def _test_webhook(
             detail=_sanitize_detail(str(exc), secrets),
         )
 
-    text = (custom_message or "").strip() or "Freqtrade webhook notification test."
-    payload_dict = {
-        "type": "test",
-        "target": target,
-        "bot_name": bot_name,
-        "message": text,
-    }
+    if sample_type == "wick_opportunity":
+        sample = build_sample_wick_opportunity_msg(bot_name=bot_name, disable_emoji=disable_emoji)
+        text = (custom_message or "").strip() or f"{sample['title']} | {sample['summary']}"
+        payload_dict = {
+            "type": "wick_opportunity",
+            "target": target,
+            "bot_name": bot_name,
+            "env_mode": sample["env_mode"],
+            "pair": sample["pair"],
+            "symbols": sample["symbols"],
+            "activity": sample["activity"],
+            "execution_policy": sample["execution_policy"],
+            "title": sample["title"],
+            "summary": sample["summary"],
+            "message": text,
+        }
+    else:
+        text = (custom_message or "").strip() or "Freqtrade webhook notification test."
+        payload_dict = {
+            "type": "test",
+            "target": target,
+            "bot_name": bot_name,
+            "message": text,
+        }
     policy = build_webhook_ssrf_policy(config)
     transport = PinnedAsyncHTTPTransport(policy)
     t0 = time.perf_counter()

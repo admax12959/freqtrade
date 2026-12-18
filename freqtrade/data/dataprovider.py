@@ -880,6 +880,10 @@ class DataProvider:
         """Return attached SignalApprovalManager (or None in backtest/hyperopt/detached)."""
         return self.__approval_manager
 
+    def get_rpc_manager(self) -> RPCManager | None:
+        """Return attached RPCManager for non-blocking bypass notifications (or None)."""
+        return self.__rpc
+
     def _set_llm_ttl(self, ttl_secs: float) -> None:
         self.__llm_ttl_secs = max(1.0, float(ttl_secs))
 

@@ -16,6 +16,7 @@ from freqtrade.wickcatch.adapter_strategy import PROTECTIVE_EXIT_REASONS, WickCa
 from freqtrade.wickcatch.core.prob_model import HARD_STOP_LOSS
 from freqtrade.wickcatch.history_analyst import (
     Bar1m,
+    _build_pinned_transport,
     build_llm_analysis_bundle,
     parse_llm_review_payload,
     run_posthoc_llm_analysis,
@@ -257,3 +258,7 @@ def test_pbt_posthoc_llm_analysis_uses_real_llm_store_runtime(
     assert strip_emojis(res["headline"]) == res["headline"]
     assert res["prompt_tokens"] == 100
     assert res["completion_tokens"] == 50
+
+    # Regression (Fixes #25): real PinnedAsyncHTTPTransport builds without invalid kwargs.
+    real_transport = _build_pinned_transport(cfg)
+    assert isinstance(real_transport, httpx.AsyncHTTPTransport)

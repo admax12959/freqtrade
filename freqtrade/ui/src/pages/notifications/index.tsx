@@ -43,7 +43,9 @@ import type {
   NotificationBriefStyle,
   NotificationChannelName,
   NotificationsConfigResponse,
+  NotificationsGlobalUpdatePayload,
   NotificationsUpdateResponse,
+  NotificationTestSampleType,
   NotificationTestTarget,
   TelegramNotificationConfig,
   TelegramNotificationSetting,
@@ -54,6 +56,8 @@ import type {
   WebhookNotificationConfig,
   WebhookNotificationEvents,
   WebhookNotificationUpdatePayload,
+  WickOpportunityLevel,
+  WickOpportunityPolicyConfig,
 } from '@/core/api/types';
 import { resourceCoordinator } from '@/core/state/epochResource';
 import { useDelayedBusy } from '@/core/timing/useDelayedBusy';
@@ -81,7 +85,7 @@ const UNIFIED_EVENT_GROUPS: readonly {
   },
   {
     groupKey: 'system',
-    keys: ['startup', 'status', 'strategy_msg'],
+    keys: ['startup', 'status', 'strategy_msg', 'wick_opportunity'],
   },
 ];
 
@@ -91,7 +95,14 @@ const WEBHOOK_EVENT_KEYS: readonly (keyof WebhookNotificationEvents)[] = [
   'warning',
   'exception',
   'startup',
+  'wick_opportunity',
 ];
+
+const DEFAULT_WICK_OPP_POLICY: WickOpportunityPolicyConfig = {
+  level: 'market_panic_only',
+  cooldown_sec: 300,
+  notify_in_observe_only: true,
+};
 
 const NON_AUTH_INPUT_PROPS = {
   autoComplete: 'off',
@@ -161,6 +172,7 @@ const DEFAULT_DISCORD_EVENTS: DiscordNotificationEvents = {
   startup: true,
   status: false,
   strategy_msg: true,
+  wick_opportunity: true,
 };
 
 const DEFAULT_TELEGRAM_SETTINGS: TelegramNotificationSettings = {
@@ -178,6 +190,7 @@ const DEFAULT_TELEGRAM_SETTINGS: TelegramNotificationSettings = {
   startup: 'on',
   status: 'on',
   strategy_msg: 'on',
+  wick_opportunity: 'on',
 };
 
 const DEFAULT_DISCORD_FORM: DiscordFormValues = {
@@ -226,6 +239,7 @@ const DEFAULT_WEBHOOK_FORM: WebhookFormValues = {
     warning: true,
     exception: true,
     startup: false,
+    wick_opportunity: true,
   },
 };
 
@@ -274,7 +288,7 @@ function toWebhookFormValues(cfg: WebhookNotificationConfig): WebhookFormValues 
     retries: cfg.retries,
     retry_delay: cfg.retry_delay,
     timeout: cfg.timeout,
-    events: { ...cfg.events },
+    events: { ...DEFAULT_WEBHOOK_FORM.events, ...cfg.events },
   };
 }
 
@@ -632,6 +646,7 @@ export function NotificationsPage() {
   const [error, setError] = useState<string | null>(null);
   const [savingChannel, setSavingChannel] = useState<NotificationChannelName | null>(null);
   const [savingGlobal, setSavingGlobal] = useState(false);
+  const [cooldownDraft, setCooldownDraft] = useState<number>(DEFAULT_WICK_OPP_POLICY.cooldown_sec);
   const [testingKey, setTestingKey] = useState<string | null>(null);
   const [discordAuthDraft, setDiscordAuthDraft] = useState('');
   const [telegramAuthDraft, setTelegramAuthDraft] = useState('');
@@ -740,10 +755,7 @@ export function NotificationsPage() {
     });
   };
 
-  const handleUpdateGlobal = async (patch: {
-    disable_emoji?: boolean;
-    brief_style?: NotificationBriefStyle;
-  }) => {
+  const handleUpdateGlobal = async (patch: NotificationsGlobalUpdatePayload) => {
     if (!activeBotId) {
       return;
     }
@@ -752,6 +764,7 @@ export function NotificationsPage() {
       const res = await notificationsApi.updateGlobal(activeBotId, patch);
       if (mountedRef.current) {
         setConfig(res);
+        setCooldownDraft(res.wick_opportunity?.cooldown_sec ?? DEFAULT_WICK_OPP_POLICY.cooldown_sec);
         const label = t('notifications.globalChannelLabel');
         notifications.show({
           color: 'teal',
@@ -919,14 +932,18 @@ export function NotificationsPage() {
   const handleTest = async (
     channel: NotificationChannelName,
     target: NotificationTestTarget = 'primary',
+    sampleType: NotificationTestSampleType = 'connectivity',
   ) => {
     if (!activeBotId) {
       return;
     }
-    const key = `${channel}:${target}`;
+    const key = `${channel}:${target}:${sampleType}`;
     setTestingKey(key);
     try {
-      const res = await notificationsApi.testChannel(activeBotId, channel, { target });
+      const res = await notificationsApi.testChannel(activeBotId, channel, {
+        target,
+        ...(sampleType !== 'connectivity' ? { sample_type: sampleType } : {}),
+      });
       const channelLabel = t(`notifications.tabs.${channel}`);
       const metrics = t('notifications.testResultSummary', {
         status: res.http_status ?? '—',
@@ -977,6 +994,27 @@ export function NotificationsPage() {
       : config?.discord.mode === 'webhook'
         ? Boolean(config.discord.has_alert_webhook_url)
         : false;
+
+  const wickOppPolicy: WickOpportunityPolicyConfig =
+    config?.wick_opportunity ?? DEFAULT_WICK_OPP_POLICY;
+
+  useEffect(() => {
+    setCooldownDraft(wickOppPolicy.cooldown_sec);
+  }, [wickOppPolicy.cooldown_sec]);
+
+  const wickOppLevelOptions = [
+    { label: t('notifications.wickOpportunity.levelPanic'), value: 'market_panic_only' },
+    { label: t('notifications.wickOpportunity.levelAll'), value: 'all_spikes' },
+    { label: t('notifications.wickOpportunity.levelEligible'), value: 'eligible_only' },
+  ];
+
+  const commitCooldownDraft = () => {
+    const nextVal = clampInt(cooldownDraft, 30, 3600, wickOppPolicy.cooldown_sec);
+    setCooldownDraft(nextVal);
+    if (nextVal !== wickOppPolicy.cooldown_sec) {
+      void handleUpdateGlobal({ wick_opportunity: { cooldown_sec: nextVal } });
+    }
+  };
 
   const briefStyleOptions = [
     { label: t('notifications.briefStyles.default'), value: 'default' },
@@ -1090,6 +1128,85 @@ export function NotificationsPage() {
         >
           <Text size="sm">{t('notifications.webserverAlert')}</Text>
         </Alert>
+      ) : null}
+
+      {config ? (
+        <Card
+          withBorder
+          radius="md"
+          p="sm"
+          data-testid="notifications-wick-opportunity-card"
+        >
+          <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+            <Stack gap={2}>
+              <Text size="sm" fw={600}>
+                {t('notifications.wickOpportunity.title')}
+              </Text>
+              <Text size="xs" c="dimmed">
+                {t('notifications.wickOpportunity.hint')}
+              </Text>
+            </Stack>
+            <Group gap="md" align="center" wrap="wrap">
+              <Group gap={6} align="center">
+                <Text size="xs" c="dimmed" fw={500}>
+                  {t('notifications.wickOpportunity.levelLabel')}
+                </Text>
+                <SegmentedControl
+                  size="xs"
+                  value={wickOppPolicy.level}
+                  disabled={savingGlobal}
+                  onChange={(val) =>
+                    void handleUpdateGlobal({
+                      wick_opportunity: { level: val as WickOpportunityLevel },
+                    })
+                  }
+                  data={wickOppLevelOptions}
+                  data-testid="wick-opp-level-control"
+                />
+              </Group>
+              <Group gap={6} align="center">
+                <Text size="xs" c="dimmed" fw={500}>
+                  {t('notifications.wickOpportunity.cooldownLabel')}
+                </Text>
+                <NumberInput
+                  size="xs"
+                  w={88}
+                  min={30}
+                  max={3600}
+                  step={30}
+                  allowDecimal={false}
+                  disabled={savingGlobal}
+                  value={cooldownDraft}
+                  onChange={(val) => {
+                    if (typeof val === 'number' && Number.isFinite(val)) {
+                      setCooldownDraft(val);
+                    }
+                  }}
+                  onBlur={commitCooldownDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitCooldownDraft();
+                    }
+                  }}
+                  aria-label={t('notifications.wickOpportunity.cooldownLabel')}
+                  data-testid="wick-opp-cooldown-input"
+                />
+              </Group>
+              <Switch
+                size="sm"
+                label={t('notifications.wickOpportunity.observeLabel')}
+                checked={wickOppPolicy.notify_in_observe_only}
+                disabled={savingGlobal}
+                onChange={(e) =>
+                  void handleUpdateGlobal({
+                    wick_opportunity: { notify_in_observe_only: e.currentTarget.checked },
+                  })
+                }
+                data-testid="wick-opp-observe-switch"
+              />
+            </Group>
+          </Group>
+        </Card>
       ) : null}
 
       {showSkeleton ? (
@@ -1351,7 +1468,7 @@ export function NotificationsPage() {
                               variant="default"
                               leftSection={<IconSend size={14} />}
                               disabled={discordDirty}
-                              loading={testingKey === 'discord:primary'}
+                              loading={testingKey === 'discord:primary:connectivity'}
                               onClick={() => void handleTest('discord', 'primary')}
                               data-testid="discord-test-primary-btn"
                             >
@@ -1371,7 +1488,7 @@ export function NotificationsPage() {
                                 variant="default"
                                 leftSection={<IconSend size={14} />}
                                 disabled={discordDirty}
-                                loading={testingKey === 'discord:alert'}
+                                loading={testingKey === 'discord:alert:connectivity'}
                                 onClick={() => void handleTest('discord', 'alert')}
                                 data-testid="discord-test-alert-btn"
                               >
@@ -1380,6 +1497,31 @@ export function NotificationsPage() {
                             </span>
                           </Tooltip>
                         ) : null}
+                        <Tooltip label={t('notifications.saveBeforeTest')} disabled={!discordDirty}>
+                          <span>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="light"
+                              leftSection={<IconSend size={14} />}
+                              disabled={discordDirty}
+                              loading={
+                                testingKey ===
+                                `discord:${hasDiscordAlertTarget ? 'alert' : 'primary'}:wick_opportunity`
+                              }
+                              onClick={() =>
+                                void handleTest(
+                                  'discord',
+                                  hasDiscordAlertTarget ? 'alert' : 'primary',
+                                  'wick_opportunity',
+                                )
+                              }
+                              data-testid="discord-test-wick-btn"
+                            >
+                              {t('notifications.testWickSample')}
+                            </Button>
+                          </span>
+                        </Tooltip>
                         <Button
                           size="xs"
                           type="submit"
@@ -1549,11 +1691,32 @@ export function NotificationsPage() {
                               variant="default"
                               leftSection={<IconSend size={14} />}
                               disabled={telegramDirty}
-                              loading={testingKey === 'telegram:primary'}
+                              loading={testingKey === 'telegram:primary:connectivity'}
                               onClick={() => void handleTest('telegram', 'primary')}
                               data-testid="telegram-test-btn"
                             >
                               {t('notifications.testSend')}
+                            </Button>
+                          </span>
+                        </Tooltip>
+                        <Tooltip
+                          label={t('notifications.saveBeforeTest')}
+                          disabled={!telegramDirty}
+                        >
+                          <span>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="light"
+                              leftSection={<IconSend size={14} />}
+                              disabled={telegramDirty}
+                              loading={testingKey === 'telegram:primary:wick_opportunity'}
+                              onClick={() =>
+                                void handleTest('telegram', 'primary', 'wick_opportunity')
+                              }
+                              data-testid="telegram-test-wick-btn"
+                            >
+                              {t('notifications.testWickSample')}
                             </Button>
                           </span>
                         </Tooltip>
@@ -1707,11 +1870,29 @@ export function NotificationsPage() {
                               variant="default"
                               leftSection={<IconSend size={14} />}
                               disabled={webhookDirty}
-                              loading={testingKey === 'webhook:primary'}
+                              loading={testingKey === 'webhook:primary:connectivity'}
                               onClick={() => void handleTest('webhook', 'primary')}
                               data-testid="webhook-test-btn"
                             >
                               {t('notifications.testSend')}
+                            </Button>
+                          </span>
+                        </Tooltip>
+                        <Tooltip label={t('notifications.saveBeforeTest')} disabled={!webhookDirty}>
+                          <span>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="light"
+                              leftSection={<IconSend size={14} />}
+                              disabled={webhookDirty}
+                              loading={testingKey === 'webhook:primary:wick_opportunity'}
+                              onClick={() =>
+                                void handleTest('webhook', 'primary', 'wick_opportunity')
+                              }
+                              data-testid="webhook-test-wick-btn"
+                            >
+                              {t('notifications.testWickSample')}
                             </Button>
                           </span>
                         </Tooltip>

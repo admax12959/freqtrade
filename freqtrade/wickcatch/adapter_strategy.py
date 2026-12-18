@@ -45,6 +45,7 @@ from uuid import uuid4
 
 from pandas import DataFrame
 
+from freqtrade.enums import RPCMessageType
 from freqtrade.exchange import timeframe_to_msecs
 from freqtrade.persistence import Trade
 from freqtrade.strategy import IStrategy
@@ -79,6 +80,10 @@ from freqtrade.wickcatch.core.prob_model import HARD_STOP_LOSS, trailing_stop_pn
 from freqtrade.wickcatch.core.replay import encode_event, to_jsonable
 from freqtrade.wickcatch.feeds import ReadOnlyFeedHub, is_feed_stale
 from freqtrade.wickcatch.ledger import LedgerOverflowError, WickLedger, ledger_path_for_mode
+from freqtrade.wickcatch.opportunity_notifier import (
+    OpportunityCandidate,
+    WickOpportunityNotifier,
+)
 from freqtrade.wickcatch.telemetry import TelemetryHub
 
 
@@ -148,6 +153,7 @@ class WickCatchRuntime:
         config: dict[str, Any],
         engine_cfg: EngineConfig | None = None,
         approval_manager: Any | None = None,
+        rpc_manager: Any | None = None,
         ledger_path: Path | None = None,
         start_feeds: bool = False,
         run_id: str | None = None,
@@ -165,6 +171,13 @@ class WickCatchRuntime:
         self.engine_sha = _engine_git_sha()
         self.boot_state = EngineBootState.AWAITING_STARTUP_RECONCILE
         self.halted_reason: str | None = None
+        self._rpc_manager: Any | None = rpc_manager
+        self._halt_alerted_reason: str | None = None
+        self.opportunity_notifier = WickOpportunityNotifier(
+            config=config,
+            execution_policy=self.execution_policy,
+            rpc_manager=rpc_manager,
+        )
         self.dt_stale_ms = float(
             config.get("wick_catch", {}).get("dt_stale_ms", DEFAULT_DT_STALE_MS)
         )
@@ -618,6 +631,7 @@ class WickCatchRuntime:
         quote_by_sym = {q.symbol: q for q in decision.quotes}
         tiers_by_idx = {tv.tier: tv for tv in decision.tiers}
         basket_total, basket_dropping, basket_breadth = self._compute_basket_breadth(snap.ref)
+        opportunity_candidates: list[OpportunityCandidate] = []
         for sym in all_symbols:
             slot = self.slots[sym]
             q = quote_by_sym.get(sym)
@@ -684,10 +698,11 @@ class WickCatchRuntime:
                     slot.active_ref_price = ref_prices[sym]
                     slot.last_episode_ts_ms = ts_ms
 
-            wick_radar = self._build_wick_radar(
+            wick_radar, opp_candidate = self._build_wick_radar(
                 sym=sym,
                 slot=slot,
                 decision=decision,
+                quote=q,
                 own_tick=snap.own.get(sym),
                 ref_tick=snap.ref.get(sym),
                 fallback_price=ref_prices.get(sym),
@@ -695,8 +710,11 @@ class WickCatchRuntime:
                 basket_total=basket_total,
                 basket_dropping=basket_dropping,
                 basket_breadth=basket_breadth,
+                own_stale=own_stale,
                 ts_ms=ts_ms,
             )
+            if opp_candidate is not None:
+                opportunity_candidates.append(opp_candidate)
 
             pos_info = pos_details.get(sym)
             if pos_info is None:
@@ -737,8 +755,31 @@ class WickCatchRuntime:
                 ),
             )
 
+        # Non-blocking bypass dispatch: strictly off the decision critical path.
+        if opportunity_candidates:
+            self.opportunity_notifier.process_tick(opportunity_candidates, ts_ms=ts_ms)
+        self._maybe_notify_halt()
+
         self._decision_lat_ns.append(time.perf_counter_ns() - t0_ns)
         return decision
+
+    def _maybe_notify_halt(self) -> None:
+        reason = self.halted_reason
+        if reason is None:
+            self._halt_alerted_reason = None
+            return
+        if reason == self._halt_alerted_reason or self._rpc_manager is None:
+            return
+        self._halt_alerted_reason = reason
+        try:
+            self._rpc_manager.send_msg(
+                {
+                    "type": RPCMessageType.WARNING,
+                    "status": f"WickCatch 紧急熔断已激活 (原因: {reason}), 已暂停新接针挂单。",
+                }
+            )
+        except Exception:
+            logger.warning("Failed to dispatch WickCatch halt warning", exc_info=True)
 
     def authorize_entry_execution(
         self,
@@ -975,6 +1016,7 @@ class WickCatchRuntime:
                 "head_seq": self.ledger.head_seq,
                 "halted_reason": self.halted_reason,
                 "manual_approval_required": True,
+                "opportunity_notifier": self.opportunity_notifier.snapshot_stats(),
                 "symbols": rows,
             }
 
@@ -1012,6 +1054,7 @@ class WickCatchRuntime:
         sym: str,
         slot: _SlotRuntime,
         decision: Decision,
+        quote: QuotePlan | None,
         own_tick: Any | None,
         ref_tick: Any | None,
         fallback_price: float | None,
@@ -1019,8 +1062,9 @@ class WickCatchRuntime:
         basket_total: int,
         basket_dropping: int,
         basket_breadth: float | None,
+        own_stale: bool,
         ts_ms: int,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], OpportunityCandidate | None]:
         own_px = own_tick.price if own_tick is not None else fallback_price
         own_open = own_tick.candle_open if own_tick is not None else None
         own_high = own_tick.candle_high if own_tick is not None else None
@@ -1047,38 +1091,43 @@ class WickCatchRuntime:
             rho_venue=rho_live,
             basket_breadth=basket_breadth,
         )
-        if activity in (
-            WickActivityLevel.ISOLATED_PROBE,
-            WickActivityLevel.CROSS_VENUE_SPIKE,
-            WickActivityLevel.MARKET_PANIC_SPIKE,
-        ):
-            candle_key = (
-                own_tick.candle_ts_ms
-                if (own_tick is not None and own_tick.candle_ts_ms is not None)
-                else (ts_ms // 60_000) * 60_000
+        candle_key = (
+            own_tick.candle_ts_ms
+            if (own_tick is not None and own_tick.candle_ts_ms is not None)
+            else (ts_ms // 60_000) * 60_000
+        )
+        is_new_spike = False
+        if (
+            activity
+            in (
+                WickActivityLevel.ISOLATED_PROBE,
+                WickActivityLevel.CROSS_VENUE_SPIKE,
+                WickActivityLevel.MARKET_PANIC_SPIKE,
             )
-            if candle_key > slot.last_spike_candle_ts_ms:
-                slot.last_spike_candle_ts_ms = candle_key
-                self._record_event(
-                    ts_ms,
-                    sym,
-                    "REF_SNAPSHOT",
-                    {
-                        "kind": "live_wick_spike",
-                        "activity": activity.value,
-                        "own_price": own_px,
-                        "ref_price": ref_px,
-                        "own_wick_dd": own_dd,
-                        "ref_wick_dd": ref_dd,
-                        "own_wick_z": own_z,
-                        "own_rebound_ratio": own_reb,
-                        "rho_venue": rho_live,
-                        "basket_total": basket_total,
-                        "basket_dropping": basket_dropping,
-                        "basket_breadth": basket_breadth,
-                        "candle_ts_ms": candle_key,
-                    },
-                )
+            and candle_key > slot.last_spike_candle_ts_ms
+        ):
+            slot.last_spike_candle_ts_ms = candle_key
+            is_new_spike = True
+            self._record_event(
+                ts_ms,
+                sym,
+                "REF_SNAPSHOT",
+                {
+                    "kind": "live_wick_spike",
+                    "activity": activity.value,
+                    "own_price": own_px,
+                    "ref_price": ref_px,
+                    "own_wick_dd": own_dd,
+                    "ref_wick_dd": ref_dd,
+                    "own_wick_z": own_z,
+                    "own_rebound_ratio": own_reb,
+                    "rho_venue": rho_live,
+                    "basket_total": basket_total,
+                    "basket_dropping": basket_dropping,
+                    "basket_breadth": basket_breadth,
+                    "candle_ts_ms": candle_key,
+                },
+            )
 
         ladder = (
             list(
@@ -1099,7 +1148,37 @@ class WickCatchRuntime:
                 for t in self.state.tiers
             )
         )
-        return {
+        effective_gate = quote.gate if quote is not None else GateReason.COLD_START
+        if slot.fsm.state is StrategyState.HALTED:
+            effective_gate = GateReason.HALTED
+        elif own_stale and effective_gate is GateReason.ELIGIBLE:
+            effective_gate = GateReason.INPUT_STALE
+        suggested_limit = (
+            quote.limit_price
+            if (quote is not None and quote.limit_price is not None)
+            else (float(ladder[0]["limit_price"]) if ladder else None)
+        )
+        candidate: OpportunityCandidate | None = None
+        if is_new_spike or effective_gate is GateReason.ELIGIBLE:
+            candidate = OpportunityCandidate(
+                symbol=sym,
+                activity=activity,
+                candle_ts_ms=int(candle_key),
+                own_price=own_px,
+                ref_price=ref_px,
+                own_wick_dd=float(own_dd),
+                ref_wick_dd=ref_dd,
+                own_wick_z=float(own_z),
+                rho_venue=rho_live,
+                basket_dropping=basket_dropping,
+                basket_total=basket_total,
+                basket_breadth=basket_breadth,
+                gate_reason=effective_gate,
+                suggested_limit_price=suggested_limit,
+                tier=quote.tier if quote is not None else (0 if ladder else None),
+                is_new_spike=is_new_spike,
+            )
+        radar = {
             "own_price": own_px,
             "own_candle_open": own_open,
             "own_candle_high": own_high,
@@ -1124,6 +1203,7 @@ class WickCatchRuntime:
                 "posterior_obs": posterior_obs,
             },
         }
+        return radar, candidate
 
     def _build_state_frame(
         self,
@@ -1287,9 +1367,12 @@ class WickCatchStrategy(IStrategy):
         )
 
         mgr = self.dp.get_approval_manager() if self.dp is not None else None
+        get_rpc_fn = getattr(self.dp, "get_rpc_manager", None)
+        rpc_mgr = get_rpc_fn() if callable(get_rpc_fn) else None
         self.runtime = CanonicalRuntime(
             config=self.config,
             approval_manager=mgr,
+            rpc_manager=rpc_mgr,
             start_feeds=bool(self.config.get("wick_catch", {}).get("enable_ro_feeds", False)),
         )
 

@@ -26,6 +26,11 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
     active_channels: ['discord'],
     disable_emoji: true,
     brief_style: 'decision',
+    wick_opportunity: {
+      level: 'market_panic_only',
+      cooldown_sec: 300,
+      notify_in_observe_only: true,
+    },
     discord: {
       enabled: true,
       mode: 'bot_app',
@@ -58,6 +63,7 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
         startup: true,
         status: false,
         strategy_msg: true,
+        wick_opportunity: true,
       },
     },
     telegram: {
@@ -84,6 +90,7 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
         startup: 'on',
         status: 'on',
         strategy_msg: 'on',
+        wick_opportunity: 'on',
       },
     },
     webhook: {
@@ -100,6 +107,7 @@ function makeConfig(overrides: Partial<NotificationsConfigResponse> = {}): Notif
         warning: true,
         exception: true,
         startup: true,
+        wick_opportunity: true,
       },
     },
     ...overrides,
@@ -273,7 +281,16 @@ describe('NotificationsPage & BotCapabilityGuard Polish', () => {
       .spyOn(notificationsApi, 'updateGlobal')
       .mockImplementation(async (_botId, patch) => ({
         ...cfg,
-        ...patch,
+        disable_emoji: patch.disable_emoji ?? cfg.disable_emoji,
+        brief_style: patch.brief_style ?? cfg.brief_style,
+        wick_opportunity: {
+          ...(cfg.wick_opportunity ?? {
+            level: 'market_panic_only',
+            cooldown_sec: 300,
+            notify_in_observe_only: true,
+          }),
+          ...(patch.wick_opportunity ?? {}),
+        },
         reloaded: true,
       }));
     const putTelegramSpy = vi.spyOn(notificationsApi, 'updateTelegram').mockResolvedValue({
@@ -317,9 +334,27 @@ describe('NotificationsPage & BotCapabilityGuard Polish', () => {
       'true',
     );
 
-    // Unified 14 events present on Discord
+    // Unified 15 events (including wick_opportunity) present on Discord
     expect(screen.getByTestId('discord-event-entry')).toBeInTheDocument();
     expect(screen.getByTestId('discord-event-strategy_msg')).toBeInTheDocument();
+    expect(screen.getByTestId('discord-event-wick_opportunity')).toBeInTheDocument();
+
+    // Single global wick_opportunity bypass control card exists once at page level
+    expect(screen.getByTestId('notifications-wick-opportunity-card')).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('All Spikes'));
+    await waitFor(() => {
+      expect(putGlobalSpy).toHaveBeenCalledWith('bot-1', {
+        wick_opportunity: { level: 'all_spikes' },
+      });
+    });
+    const observeSwitch = screen.getByTestId('wick-opp-observe-switch');
+    expect(observeSwitch).toBeChecked();
+    fireEvent.click(observeSwitch);
+    await waitFor(() => {
+      expect(putGlobalSpy).toHaveBeenCalledWith('bot-1', {
+        wick_opportunity: { notify_in_observe_only: false },
+      });
+    });
 
     // Single global brief_style (2-state) & disable_emoji controls exist in page header (zero per-channel duplicates)
     const globalBriefStyle = screen.getByTestId('notifications-brief-style');
@@ -347,6 +382,7 @@ describe('NotificationsPage & BotCapabilityGuard Polish', () => {
     fireEvent.click(screen.getByTestId('tab-telegram'));
     expect(screen.getByTestId('telegram-bot-token-status')).toHaveTextContent('Configured · ****tg99');
     expect(screen.getByTestId('telegram-event-strategy_msg')).toBeInTheDocument();
+    expect(screen.getByTestId('telegram-event-wick_opportunity')).toBeInTheDocument();
     expect(screen.getByTestId('telegram-event-exception')).toBeInTheDocument();
 
     const tgAuthInput = screen.getByTestId('telegram-authorized-users') as HTMLInputElement;

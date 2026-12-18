@@ -1529,6 +1529,20 @@ export type TelegramNotificationSetting = 'on' | 'silent' | 'off';
 export type NotificationBriefStyle = 'default' | 'decision';
 export type WebhookFormat = 'json' | 'form' | 'raw';
 export type NotificationTestTarget = 'primary' | 'alert';
+export type NotificationTestSampleType = 'connectivity' | 'wick_opportunity';
+export type WickOpportunityLevel = 'market_panic_only' | 'all_spikes' | 'eligible_only';
+
+export interface WickOpportunityPolicyConfig {
+  level: WickOpportunityLevel;
+  cooldown_sec: number;
+  notify_in_observe_only: boolean;
+}
+
+export interface WickOpportunityPolicyUpdatePayload {
+  level?: WickOpportunityLevel;
+  cooldown_sec?: number;
+  notify_in_observe_only?: boolean;
+}
 
 export type UnifiedNotificationEventKey =
   | 'entry'
@@ -1544,7 +1558,8 @@ export type UnifiedNotificationEventKey =
   | 'exception'
   | 'startup'
   | 'status'
-  | 'strategy_msg';
+  | 'strategy_msg'
+  | 'wick_opportunity';
 
 export type DiscordNotificationEvents = Record<UnifiedNotificationEventKey, boolean>;
 
@@ -1625,6 +1640,7 @@ export interface WebhookNotificationEvents {
   warning: boolean;
   exception: boolean;
   startup: boolean;
+  wick_opportunity: boolean;
 }
 
 export interface WebhookNotificationConfig {
@@ -1652,6 +1668,7 @@ export interface WebhookNotificationUpdatePayload {
 export interface NotificationsGlobalUpdatePayload {
   disable_emoji?: boolean;
   brief_style?: NotificationBriefStyle;
+  wick_opportunity?: WickOpportunityPolicyUpdatePayload;
 }
 
 export interface NotificationsConfigResponse {
@@ -1659,6 +1676,7 @@ export interface NotificationsConfigResponse {
   active_channels: string[];
   disable_emoji: boolean;
   brief_style: NotificationBriefStyle;
+  wick_opportunity?: WickOpportunityPolicyConfig;
   discord: DiscordNotificationConfig;
   telegram: TelegramNotificationConfig;
   webhook: WebhookNotificationConfig;
@@ -1671,6 +1689,7 @@ export interface NotificationsUpdateResponse extends NotificationsConfigResponse
 export interface NotificationTestPayload {
   target?: NotificationTestTarget;
   message?: string;
+  sample_type?: NotificationTestSampleType;
 }
 
 export interface NotificationTestResponse {

@@ -44,6 +44,7 @@ DISCORD_ALERT_MESSAGE_TYPES: frozenset[RPCMessageType] = frozenset(
         RPCMessageType.PROTECTION_TRIGGER,
         RPCMessageType.PROTECTION_TRIGGER_GLOBAL,
         RPCMessageType.LIQUIDATION_WARNING,
+        RPCMessageType.WICK_OPPORTUNITY,
     }
 )
 
@@ -125,6 +126,14 @@ DEFAULT_DISCORD_FIELDS: dict[str, list[dict[str, str]]] = {
     RPCMessageType.STRATEGY_MSG.value: [
         {"Message": "{msg}"},
     ],
+    RPCMessageType.WICK_OPPORTUNITY.value: [
+        {"Pair": "{pair}"},
+        {"Activity": "{activity_label}"},
+        {"Execution": "{execution_label}"},
+        {"Gate": "{gate_label}"},
+        {"Summary": "{summary}"},
+        {"Detail": "{msg}"},
+    ],
     RPCMessageType.PROTECTION_TRIGGER.value: [
         {"Pair": "{pair}"},
         {"Reason": "{reason}"},
@@ -157,6 +166,7 @@ _PENTAGON_EVENT_TITLES: dict[RPCMessageType, str] = {
     RPCMessageType.STARTUP: "系统启动状态",
     RPCMessageType.STATUS: "系统状态通报",
     RPCMessageType.STRATEGY_MSG: "策略通报",
+    RPCMessageType.WICK_OPPORTUNITY: "接针机会预警",
     RPCMessageType.PROTECTION_TRIGGER: "交易对保护熔断触发",
     RPCMessageType.PROTECTION_TRIGGER_GLOBAL: "全局保护熔断触发",
     RPCMessageType.LIQUIDATION_WARNING: "强平风险紧急预警",
@@ -186,6 +196,11 @@ _PENTAGON_FIELD_LABELS: dict[str, str] = {
     "Current Rate": "当前价格",
     "Liquidation Price": "强平参考价",
     "Remaining": "安全缓冲余量",
+    "Activity": "插针定性",
+    "Execution": "执行策略",
+    "Gate": "风控门控",
+    "Summary": "摘要",
+    "Detail": "详细说明",
 }
 
 _INLINE_TRUE_TYPES: frozenset[RPCMessageType] = frozenset(
@@ -327,6 +342,8 @@ class Discord(Webhook):
             return 0x00FF00 if (profit_ratio is not None and profit_ratio > 0) else 0xFF0000
         if msg_type == RPCMessageType.WARNING:
             return 0xF59E0B
+        if msg_type == RPCMessageType.WICK_OPPORTUNITY:
+            return 0xF59E0B
         if msg_type in (RPCMessageType.EXCEPTION, RPCMessageType.LIQUIDATION_WARNING):
             return 0xEF4444
         if msg_type in (
@@ -431,11 +448,16 @@ class Discord(Webhook):
                     val_str = translate_trading_term(val_str)
                 rows.append((zh_label, strip_emojis(val_str) if strip else val_str))
 
-        action = (
-            resolve_alert_action_text(env_mode)
-            if msg_type in DISCORD_ALERT_MESSAGE_TYPES
-            else ""
-        )
+        if msg_type == RPCMessageType.WICK_OPPORTUNITY and data.get("execution_policy") == (
+            "observe_only"
+        ):
+            action = "仅观察模式 (未下单), 请前往 Web UI 实时接针页查看详情。"
+        else:
+            action = (
+                resolve_alert_action_text(env_mode)
+                if msg_type in DISCORD_ALERT_MESSAGE_TYPES
+                else ""
+            )
         return format_discord_pentagon_event_embed(
             category=self._pentagon_category(msg),
             title=title,

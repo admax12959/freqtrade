@@ -21,6 +21,7 @@ class RPCMessageType(StrEnum):
     LIQUIDATION_WARNING = "liquidation_warning"
 
     STRATEGY_MSG = "strategy_msg"
+    WICK_OPPORTUNITY = "wick_opportunity"
 
     WHITELIST = "whitelist"
     ANALYZED_DF = "analyzed_df"

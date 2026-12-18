@@ -970,6 +970,17 @@ class Telegram(RPCHandler):
             + self._t("tg.liq.remaining_text", advice=advice)
         )
 
+    @staticmethod
+    def _compose_passthrough_text(msg: RPCSendMsg) -> str | None:
+        msg_type = msg["type"]
+        if msg_type == RPCMessageType.STARTUP:
+            return f"{msg['status']}"
+        if msg_type == RPCMessageType.STRATEGY_MSG:
+            return f"{msg['msg']}"
+        if msg_type == RPCMessageType.WICK_OPPORTUNITY:
+            return f"{msg.get('msg') or msg.get('summary') or ''}"
+        return None
+
     def compose_message(self, msg: RPCSendMsg) -> str | None:
         if msg["type"] == RPCMessageType.ENTRY or msg["type"] == RPCMessageType.ENTRY_FILL:
             message = self._format_entry_msg(msg)
@@ -1025,10 +1036,8 @@ class Telegram(RPCHandler):
                 status=msg["status"],
             )
 
-        elif msg["type"] == RPCMessageType.STARTUP:
-            message = f"{msg['status']}"
-        elif msg["type"] == RPCMessageType.STRATEGY_MSG:
-            message = f"{msg['msg']}"
+        elif (passthrough := self._compose_passthrough_text(msg)) is not None:
+            message = passthrough
         else:
             logger.debug("Unknown message type: %s", msg["type"])
             return None
@@ -1095,6 +1104,7 @@ class Telegram(RPCHandler):
             RPCMessageType.PROTECTION_TRIGGER,
             RPCMessageType.PROTECTION_TRIGGER_GLOBAL,
             RPCMessageType.LIQUIDATION_WARNING,
+            RPCMessageType.WICK_OPPORTUNITY,
         ):
             return "\N{WARNING SIGN}\uFE0F "
         if msg_type in (RPCMessageType.ENTRY, RPCMessageType.ENTRY_FILL):
@@ -1129,6 +1139,10 @@ class Telegram(RPCHandler):
             ("exit_reason", "平仓原因"),
             ("reason", "触发原因"),
             ("lock_end_time", "解锁时间"),
+            ("activity_label", "插针定性"),
+            ("execution_label", "执行策略"),
+            ("gate_label", "风控门控"),
+            ("summary", "摘要"),
             ("status", "状态说明"),
         ):
             val = data.get(key)
@@ -1161,6 +1175,7 @@ class Telegram(RPCHandler):
             RPCMessageType.PROTECTION_TRIGGER: "交易对保护熔断触发",
             RPCMessageType.PROTECTION_TRIGGER_GLOBAL: "全局保护熔断触发",
             RPCMessageType.LIQUIDATION_WARNING: "强平风险紧急预警",
+            RPCMessageType.WICK_OPPORTUNITY: "接针机会预警",
         }
         title_zh = title_map.get(msg_type)
         if title_zh is None:
@@ -1175,6 +1190,7 @@ class Telegram(RPCHandler):
             RPCMessageType.PROTECTION_TRIGGER,
             RPCMessageType.PROTECTION_TRIGGER_GLOBAL,
             RPCMessageType.LIQUIDATION_WARNING,
+            RPCMessageType.WICK_OPPORTUNITY,
         )
         env_mode = resolve_notification_env_mode(self._config)
         icon = self._event_icon(msg_type, data, strip=strip)
@@ -1195,7 +1211,12 @@ class Telegram(RPCHandler):
         elif data.get("status"):
             bluf_parts.append(translate_trading_term(str(data["status"]).splitlines()[0][:200]))
 
-        action = resolve_alert_action_text(env_mode) if is_alert else ""
+        if msg_type == RPCMessageType.WICK_OPPORTUNITY and data.get("execution_policy") == (
+            "observe_only"
+        ):
+            action = "仅观察模式 (未下单), 请前往 Web UI 实时接针页查看详情。"
+        else:
+            action = resolve_alert_action_text(env_mode) if is_alert else ""
         return render_telegram_pentagon_event(
             title=title,
             bluf=" | ".join(bluf_parts),
@@ -1309,8 +1330,9 @@ class Telegram(RPCHandler):
 
         message = self.compose_message(deepcopy(msg))
         if message:
-            if msg["type"] == RPCMessageType.STRATEGY_MSG and self._is_structured_strategy_msg(
-                message
+            if msg["type"] == RPCMessageType.WICK_OPPORTUNITY or (
+                msg["type"] == RPCMessageType.STRATEGY_MSG
+                and self._is_structured_strategy_msg(message)
             ):
                 out_msg = strip_emojis(message) if self._disable_emoji else message
                 asyncio.run_coroutine_threadsafe(

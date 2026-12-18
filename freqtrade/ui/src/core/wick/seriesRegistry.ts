@@ -42,6 +42,11 @@ export function clearAllSeries(): void {
   registry.clear();
 }
 
+/** Newest price timestamp for a symbol without allocating a series set; null when none. */
+export function latestSeriesTs(symbol: string): number | null {
+  return registry.get(symbol)?.price.latestTs ?? null;
+}
+
 function orGap(v: number | null | undefined): number {
   return v === null || v === undefined || !Number.isFinite(v) ? Number.NaN : v;
 }

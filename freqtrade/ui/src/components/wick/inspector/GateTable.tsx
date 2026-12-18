@@ -1,9 +1,10 @@
+import { memo } from 'react';
 import { Stack, Table, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import type { WickStateFrame } from '@/core/api/wickTypes';
 import { fmtNumber } from '../format';
 
-export function GateTable({ frame }: { frame: WickStateFrame }) {
+export const GateTable = memo(function GateTable({ frame }: { frame: WickStateFrame }) {
   const { t } = useTranslation('wick');
   if (frame.gate_checks.length === 0) {
     return (
@@ -79,4 +80,4 @@ export function GateTable({ frame }: { frame: WickStateFrame }) {
       </Table.Tbody>
     </Table>
   );
-}
+});

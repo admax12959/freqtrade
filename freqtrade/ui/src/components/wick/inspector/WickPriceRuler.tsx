@@ -1,7 +1,9 @@
-import { Box, Group, Stack, Text } from '@mantine/core';
+import { memo } from 'react';
+import { Box, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import type { WickStateFrame } from '@/core/api/wickTypes';
-import { fmtPercent, fmtPrice } from '../format';
+import { NUM } from '../renderHints';
+import { fmtPrice } from '../format';
 
 interface Marker {
   key: string;
@@ -13,7 +15,7 @@ interface Marker {
 }
 
 /** Spatial horizontal price ruler showing spot, 1m wick tip, OKX ref, and 3-tier bid defenses. */
-export function WickPriceRuler({ frame }: { frame: WickStateFrame }) {
+export const WickPriceRuler = memo(function WickPriceRuler({ frame }: { frame: WickStateFrame }) {
   const { t } = useTranslation('wick');
   const radar = frame.wick_radar ?? null;
   const spot = radar?.own_price ?? frame.price;
@@ -79,34 +81,16 @@ export function WickPriceRuler({ frame }: { frame: WickStateFrame }) {
   const lowPos = radar.own_candle_low ? pos(radar.own_candle_low) : pos(spot);
   const spotPos = pos(spot);
   const tier1Pos = tier1 ? pos(tier1.limit_price) : null;
-  const gapToT1 = tier1 && spot > 0 ? Math.max(0, (spot - tier1.limit_price) / spot) : null;
 
   return (
-    <Box
-      p="sm"
-      data-testid="wick-price-ruler"
-      style={{
-        border: '1px solid var(--mantine-color-default-border)',
-        borderRadius: 6,
-        fontVariantNumeric: 'tabular-nums',
-      }}
-    >
+    <Box data-testid="wick-price-ruler" style={NUM}>
       <Stack gap={6}>
-        <Group justify="space-between" align="baseline" wrap="wrap" gap="xs">
-          <div>
-            <Text size="sm" fw={600}>
-              {t('inspector.ruler.title')}
-            </Text>
-            <Text size="xs" c="dimmed">
-              {t('inspector.ruler.subtitle')}
-            </Text>
-          </div>
-          {gapToT1 !== null ? (
-            <Text size="xs" fw={600} c="cyan">
-              {t('inspector.ruler.gapToTier1', { dist: fmtPercent(gapToT1, 2) })}
-            </Text>
-          ) : null}
-        </Group>
+        <Text size="xs" c="dimmed">
+          <Text span size="xs" fw={600} c="var(--mantine-color-text)" mr={8}>
+            {t('inspector.ruler.title')}
+          </Text>
+          {t('inspector.ruler.subtitle')}
+        </Text>
 
         <Box pos="relative" h={68} my={4}>
           {/* Base track */}
@@ -116,7 +100,7 @@ export function WickPriceRuler({ frame }: { frame: WickStateFrame }) {
             left={0}
             right={0}
             h={6}
-            style={{ background: 'var(--mantine-color-dark-5)', borderRadius: 3 }}
+            style={{ background: 'var(--mantine-color-default-border)', borderRadius: 3 }}
           />
           {/* Catch zone left of Tier 1 */}
           {tier1Pos !== null ? (
@@ -188,4 +172,4 @@ export function WickPriceRuler({ frame }: { frame: WickStateFrame }) {
       </Stack>
     </Box>
   );
-}
+});

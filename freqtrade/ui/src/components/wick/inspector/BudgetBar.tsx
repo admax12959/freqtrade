@@ -1,10 +1,11 @@
+import { memo } from 'react';
 import { Group, Progress, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import type { WickPortfolioBudget } from '@/core/api/wickTypes';
 import { BUDGET_WARN_RATIO, budgetRatio } from '@/core/wick/selectors';
 import { fmtPrice } from '../format';
 
-export function BudgetBar({ budget }: { budget: WickPortfolioBudget }) {
+export const BudgetBar = memo(function BudgetBar({ budget }: { budget: WickPortfolioBudget }) {
   const { t } = useTranslation('wick');
   const used = budget.position + budget.resting + budget.pending_approval;
   const warn = budgetRatio(used, budget.limit) >= BUDGET_WARN_RATIO;
@@ -37,4 +38,4 @@ export function BudgetBar({ budget }: { budget: WickPortfolioBudget }) {
       </Group>
     </Stack>
   );
-}
+});

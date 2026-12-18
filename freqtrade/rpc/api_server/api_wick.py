@@ -17,9 +17,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -90,40 +95,102 @@ class HistoryBundleRequest(BaseModel):
 
 
 _REF_OHLCV_CACHE: dict[str, tuple[float, dict[int, Bar1m]]] = {}
+_REF_FAIL_UNTIL: dict[str, float] = {}
+_REF_CACHE_LOCK = threading.Lock()
+_REF_CACHE_GEN = 0
 _REF_CACHE_TTL_S = 60.0
+_REF_FAIL_COOLDOWN_S = 15.0
+_OKX_HTTP_CLIENT: httpx.Client | None = None
+_OKX_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wick_okx_hist")
+_HISTORY_SCAN_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_HISTORY_SCAN_CACHE_MAX = 32
+_HISTORY_SCAN_LOCK = threading.Lock()
 
 
-def _fetch_okx_ref_bars_cached(symbols: list[str], limit: int = 300) -> dict[str, dict[int, Bar1m]]:
-    """Best-effort cached public OKX 1m candle lookup for cross-venue historical alignment."""
-    import time as _time
+def _get_okx_client() -> httpx.Client:
+    global _OKX_HTTP_CLIENT
+    if _OKX_HTTP_CLIENT is None:
+        _OKX_HTTP_CLIENT = httpx.Client(
+            base_url="https://www.okx.com",
+            timeout=httpx.Timeout(3.5, connect=2.0),
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+        )
+    return _OKX_HTTP_CLIENT
 
-    now = _time.monotonic()
+
+def _fetch_one_okx_symbol(sym: str, limit: int) -> tuple[str, dict[int, Bar1m] | None]:
+    inst_id = sym.split(":")[0].replace("/", "-")
+    try:
+        resp = _get_okx_client().get(
+            "/api/v5/market/candles",
+            params={"instId": inst_id, "bar": "1m", "limit": str(min(max(1, limit), 300))},
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(raw_rows, list) or not raw_rows:
+            return sym, None
+        parsed: list[list[float]] = []
+        for row in raw_rows:
+            if isinstance(row, list) and len(row) >= 6:
+                parsed.append(
+                    [
+                        int(row[0]),
+                        float(row[1]),
+                        float(row[2]),
+                        float(row[3]),
+                        float(row[4]),
+                        float(row[5]),
+                    ]
+                )
+        bars = coerce_bars(parsed)
+        return sym, {b.ts_ms: b for b in bars}
+    except Exception:
+        logger.debug("OKX public REST 1m fetch skipped for %s", sym, exc_info=True)
+        return sym, None
+
+
+def _fetch_okx_ref_bars_cached(
+    symbols: list[str], limit: int = 300
+) -> tuple[dict[str, dict[int, Bar1m]], int]:
+    """Fast concurrent pooled OKX 1m candle lookup with TTL cache and failure backoff."""
+    global _REF_CACHE_GEN
+    now = time.monotonic()
     out: dict[str, dict[int, Bar1m]] = {}
     missing: list[str] = []
-    for sym in symbols:
-        cached = _REF_OHLCV_CACHE.get(sym)
-        if cached is not None and (now - cached[0]) < _REF_CACHE_TTL_S:
-            out[sym] = cached[1]
-        else:
-            missing.append(sym)
+    with _REF_CACHE_LOCK:
+        gen = _REF_CACHE_GEN
+        for sym in symbols:
+            cached = _REF_OHLCV_CACHE.get(sym)
+            if cached is not None and (now - cached[0]) < _REF_CACHE_TTL_S:
+                out[sym] = cached[1]
+            elif now < _REF_FAIL_UNTIL.get(sym, 0.0):
+                if cached is not None:
+                    out[sym] = cached[1]
+            else:
+                missing.append(sym)
     if not missing:
-        return out
-    try:
-        import ccxt
+        return out, gen
 
-        ex = ccxt.okx({"enableRateLimit": True, "timeout": 3500})
-        for sym in missing:
-            try:
-                raw = ex.fetch_ohlcv(sym, timeframe="1m", limit=limit)
-                bars = coerce_bars(raw or [])
-                indexed = {b.ts_ms: b for b in bars}
-                _REF_OHLCV_CACHE[sym] = (now, indexed)
+    futures = [_OKX_POOL.submit(_fetch_one_okx_symbol, sym, limit) for sym in missing]
+    fetched_any = False
+    with _REF_CACHE_LOCK:
+        for fut in futures:
+            sym, indexed = fut.result()
+            if indexed is not None:
+                _REF_OHLCV_CACHE[sym] = (time.monotonic(), indexed)
+                _REF_FAIL_UNTIL.pop(sym, None)
                 out[sym] = indexed
-            except Exception:
-                logger.debug("OKX historical 1m fetch skipped for %s", sym, exc_info=True)
-    except Exception:
-        logger.debug("OKX historical 1m client unavailable", exc_info=True)
-    return out
+                fetched_any = True
+            else:
+                _REF_FAIL_UNTIL[sym] = time.monotonic() + _REF_FAIL_COOLDOWN_S
+                cached = _REF_OHLCV_CACHE.get(sym)
+                if cached is not None:
+                    out[sym] = cached[1]
+        if fetched_any:
+            _REF_CACHE_GEN += 1
+        gen = _REF_CACHE_GEN
+    return out, gen
 
 
 def _scan_history_for_request(
@@ -136,19 +203,53 @@ def _scan_history_for_request(
     limit: int,
     include_okx: bool = True,
 ) -> dict[str, Any]:
-    import time as _time
-
+    t0 = time.perf_counter()
     rt = _runtime_from_rpc(rpc)
+    sym_filter = tuple(sorted(set(symbols))) if symbols else ()
+    watermarks = (
+        rt.recent_bar_watermarks()
+        if (rt is not None and hasattr(rt, "recent_bar_watermarks"))
+        else None
+    )
+    target_syms = (
+        [s for s in (sym_filter or [w[0] for w in watermarks])]
+        if watermarks is not None
+        else list(sym_filter)
+    )
+    ref_bars, okx_gen = (
+        _fetch_okx_ref_bars_cached(target_syms)
+        if (include_okx and target_syms)
+        else ({}, 0)
+    )
+    cache_key: tuple[Any, ...] | None = None
+    if watermarks is not None:
+        cache_key = (
+            getattr(rt, "run_id", None) or id(rt),
+            watermarks,
+            okx_gen if include_okx else -1,
+            sym_filter,
+            round(min_z, 4),
+            round(min_dd, 6),
+            int(limit),
+            bool(include_okx),
+        )
+        with _HISTORY_SCAN_LOCK:
+            cached = _HISTORY_SCAN_CACHE.get(cache_key)
+            if cached is not None:
+                _HISTORY_SCAN_CACHE.move_to_end(cache_key)
+                return {
+                    **cached,
+                    "cache_hit": True,
+                    "scan_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+
     raw_bars = rt.get_recent_bars() if rt is not None else {}
-    if symbols:
-        sym_set = set(symbols)
+    if sym_filter:
+        sym_set = set(sym_filter)
         raw_bars = {s: rows for s, rows in raw_bars.items() if s in sym_set}
     bars_by_sym = {s: coerce_bars(rows) for s, rows in raw_bars.items() if rows}
-    ref_bars = (
-        _fetch_okx_ref_bars_cached(list(bars_by_sym.keys()))
-        if (include_okx and bars_by_sym)
-        else {}
-    )
+    if include_okx and bars_by_sym and not ref_bars:
+        ref_bars, okx_gen = _fetch_okx_ref_bars_cached(list(bars_by_sym.keys()))
     cfg = rt.cfg if rt is not None else None
     scanned = scan_historical_wicks(
         bars_by_sym,
@@ -158,13 +259,21 @@ def _scan_history_for_request(
         limit=limit,
         **({"cfg": cfg} if cfg is not None else {}),
     )
-    return {
+    result = {
         **scanned,
         "symbols_scanned": sorted(bars_by_sym.keys()),
         "bars_per_symbol": {s: len(v) for s, v in bars_by_sym.items()},
         "okx_aligned": bool(ref_bars),
-        "generated_at_ms": int(_time.time() * 1000),
+        "generated_at_ms": int(time.time() * 1000),
+        "cache_hit": False,
+        "scan_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
+    if cache_key is not None:
+        with _HISTORY_SCAN_LOCK:
+            _HISTORY_SCAN_CACHE[cache_key] = result
+            while len(_HISTORY_SCAN_CACHE) > _HISTORY_SCAN_CACHE_MAX:
+                _HISTORY_SCAN_CACHE.popitem(last=False)
+    return result
 
 
 def _list_saved_llm_analyses(reader: WickLedgerReader, limit: int = 20) -> list[dict[str, Any]]:

@@ -1,7 +1,11 @@
+import { memo, useMemo } from 'react';
 import { Group, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
-import type { WickEventFrame, WickStateFrame } from '@/core/api/wickTypes';
+import type { WickEventFrame } from '@/core/api/wickTypes';
+import { useWickEvents, useWickFrame } from '@/store/wickSelectors';
+import { NUM } from '../renderHints';
 import { fmtClock, fmtPrice } from '../format';
+import { SecondsSince } from '../useNow';
 import { FSM_COLOR } from './fsmColor';
 
 const TIMELINE_LEN = 12;
@@ -12,36 +16,38 @@ export function transitionEvents(events: WickEventFrame[], symbol: string): Wick
     .slice(-TIMELINE_LEN);
 }
 
-export interface StateHeaderProps {
-  frame: WickStateFrame;
-  events: WickEventFrame[];
-  nowMs: number;
-}
-
-export function StateHeader({ frame, events, nowMs }: StateHeaderProps) {
+/** Symbol, current state and the working order or position, in one compact block. */
+export const StateHeader = memo(function StateHeader({ symbol }: { symbol: string }) {
   const { t } = useTranslation('wick');
-  const timeline = transitionEvents(events, frame.symbol);
-  const decidedAgo = Math.max(0, Math.round((nowMs - frame.decided_at_ms) / 1000));
+  const frame = useWickFrame(symbol);
+  if (!frame) return null;
   return (
-    <Stack gap={6}>
-      <Group gap="md" align="baseline" wrap="wrap">
-        <Text fz={26} fw={700} c={FSM_COLOR[frame.fsm_state]} data-testid="wick-fsm-state">
+    <Stack gap={2}>
+      <Group gap="sm" align="baseline" wrap="wrap">
+        <Text fz={22} fw={700}>
+          {frame.symbol}
+        </Text>
+        <Text fz={22} fw={700} c={FSM_COLOR[frame.fsm_state]} data-testid="wick-fsm-state">
           {t(`enums.fsm.${frame.fsm_state}`)}
         </Text>
-        <Text size="sm" c="dimmed">
+      </Group>
+      <Group gap="md" wrap="wrap" style={NUM}>
+        <Text size="xs" c="dimmed">
           {t('inspector.header.since', { time: fmtClock(frame.fsm_since_ms) })}
         </Text>
         {frame.fsm_reason ? (
-          <Text size="sm" c="dimmed">
+          <Text size="xs" c="dimmed">
             {frame.fsm_reason}
           </Text>
         ) : null}
-        <Text size="sm" c="dimmed" data-testid="wick-decided-ago">
-          {t('inspector.header.decidedAgo', { seconds: decidedAgo })}
+        <Text size="xs" c="dimmed" data-testid="wick-decided-ago">
+          <SecondsSince fromMs={frame.decided_at_ms}>
+            {(seconds) => t('inspector.header.decidedAgo', { seconds })}
+          </SecondsSince>
         </Text>
       </Group>
       {frame.quote ? (
-        <Text size="sm">
+        <Text size="sm" style={NUM}>
           {t('inspector.header.quote', {
             phase: t(`inspector.header.quotePhase.${frame.quote.phase}`),
             tier: frame.quote.tier,
@@ -51,14 +57,28 @@ export function StateHeader({ frame, events, nowMs }: StateHeaderProps) {
         </Text>
       ) : null}
       {frame.position ? (
-        <Text size="sm">
+        <Text size="sm" style={NUM}>
           {t('inspector.header.position', {
             qty: fmtPrice(frame.position.qty),
             avg: fmtPrice(frame.position.avg_price),
           })}
         </Text>
       ) : null}
-      <Group gap={6} wrap="wrap" data-testid="wick-timeline">
+    </Stack>
+  );
+});
+
+/** Recent state changes of one symbol; re-renders only when the event ledger changes. */
+export const StateTimeline = memo(function StateTimeline({ symbol }: { symbol: string }) {
+  const { t } = useTranslation('wick');
+  const events = useWickEvents();
+  const timeline = useMemo(() => transitionEvents(events, symbol), [events, symbol]);
+  return (
+    <Stack gap={6}>
+      <Text size="sm" fw={600}>
+        {t('inspector.header.timelineTitle')}
+      </Text>
+      <Group gap="md" wrap="wrap" data-testid="wick-timeline" style={NUM}>
         {timeline.length === 0 ? (
           <Text size="xs" c="dimmed">
             {t('inspector.header.timelineEmpty')}
@@ -79,4 +99,4 @@ export function StateHeader({ frame, events, nowMs }: StateHeaderProps) {
       </Group>
     </Stack>
   );
-}
+});

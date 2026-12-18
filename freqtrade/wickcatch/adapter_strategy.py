@@ -184,12 +184,16 @@ class WickCatchRuntime:
         self._decision_lat_ns: deque[int] = deque(maxlen=1024)
         self._last_decision: Decision | None = None
         self._last_decision_ms: int = 0
+        self._last_decision_fp: tuple[Any, ...] | None = None
+        self._last_decision_event_ms: int = 0
+        self._last_decision_seq: int = 0
+        self._state_dirty_since_decision: bool = True
         self._last_equity: float = 0.0
         self._last_reservation = BudgetReservation()
         self._last_resting_by_sym: dict[str, float] = {}
         self._last_position_by_sym: dict[str, float] = {}
         self._last_pending_by_sym: dict[str, float] = {}
-        self._recent_bars: dict[str, list[dict[str, float | int]]] = {}
+        self._recent_bars: dict[str, deque[dict[str, float | int]]] = {}
 
         user_data = Path(config.get("user_data_dir") or "user_data")
         db_path = ledger_path or ledger_path_for_mode(user_data, self.mode)
@@ -417,6 +421,7 @@ class WickCatchRuntime:
             slot.last_bar_ts_ms = bar_ts_ms
             ev = WindowClosed(symbol, drawdown, window_return)
             self.state, _ = step(self.state, ev, self.cfg)
+            self._state_dirty_since_decision = True
         self._record_event(bar_ts_ms, symbol, "BAR_CLOSED", to_jsonable(ev))
 
     def tick(
@@ -565,9 +570,50 @@ class WickCatchRuntime:
                 raise RuntimeError("Decide event returned no Decision")
             self._last_decision = decision
             self._last_decision_ms = ts_ms
+            decision_fp = (
+                boot_for_decide,
+                round(equity, 2),
+                tuple(
+                    (
+                        s.symbol,
+                        s.lifecycle,
+                        s.admission,
+                        s.input_fresh,
+                        round(s.committed_notional, 2),
+                        s.pending_approval,
+                    )
+                    for s in slot_snaps
+                ),
+                tuple(
+                    (
+                        q.symbol,
+                        q.gate,
+                        q.tier,
+                        round(q.limit_price, 6) if q.limit_price is not None else None,
+                        round(q.notional, 2),
+                    )
+                    for q in decision.quotes
+                ),
+            )
+            has_eligible = any(q.gate is GateReason.ELIGIBLE for q in decision.quotes)
+            should_record_decision = (
+                self._last_decision_fp is None
+                or self._state_dirty_since_decision
+                or has_eligible
+                or decision_fp != self._last_decision_fp
+                or (ts_ms - self._last_decision_event_ms) >= 60_000
+            )
+            if should_record_decision:
+                self._last_decision_fp = decision_fp
+                self._last_decision_event_ms = ts_ms
+                self._state_dirty_since_decision = False
 
-        _, payload_json = encode_event(decide_ev, decision)
-        dec_seq = self._record_event(ts_ms, None, "DECISION", payload_json)
+        if should_record_decision:
+            _, payload_json = encode_event(decide_ev, decision)
+            dec_seq = self._record_event(ts_ms, None, "DECISION", payload_json)
+            self._last_decision_seq = dec_seq
+        else:
+            dec_seq = self._last_decision_seq or self.ledger.head_seq
 
         quote_by_sym = {q.symbol: q for q in decision.quotes}
         tiers_by_idx = {tv.tier: tv for tv in decision.tiers}
@@ -793,11 +839,35 @@ class WickCatchRuntime:
     def update_recent_bars(self, symbol: str, bars: list[dict[str, float | int]]) -> None:
         """Store up to 1440 recent 1m OHLCV bars per symbol for historical wick visualization."""
         with self._lock:
-            self._recent_bars[symbol] = bars[-1440:]
+            self._recent_bars[symbol] = deque(bars[-1440:], maxlen=1440)
+
+    def append_recent_bars(self, symbol: str, new_bars: list[dict[str, float | int]]) -> None:
+        """O(k) incremental append of newly closed 1m bars into the rolling 1440-bar buffer."""
+        if not new_bars:
+            return
+        with self._lock:
+            buf = self._recent_bars.get(symbol)
+            if buf is None:
+                self._recent_bars[symbol] = deque(new_bars[-1440:], maxlen=1440)
+                return
+            last_ts = int(buf[-1]["ts_ms"]) if buf else 0
+            for bar in new_bars:
+                ts = int(bar["ts_ms"])
+                if ts > last_ts:
+                    buf.append(bar)
+                    last_ts = ts
 
     def get_recent_bars(self) -> dict[str, list[dict[str, float | int]]]:
         with self._lock:
             return {sym: list(rows) for sym, rows in self._recent_bars.items()}
+
+    def recent_bar_watermarks(self) -> tuple[tuple[str, int, int], ...]:
+        """Lightweight (symbol, count, latest_ts_ms) tuple for O(1) history scan cache keys."""
+        with self._lock:
+            return tuple(
+                (sym, len(rows), int(rows[-1]["ts_ms"]) if rows else 0)
+                for sym, rows in sorted(self._recent_bars.items())
+            )
 
     def record_llm_analysis(self, record: dict[str, Any]) -> int:
         """Persist a completed post-hoc LLM analysis record in the ledger."""
@@ -1292,22 +1362,55 @@ class WickCatchStrategy(IStrategy):
                 ref_prices[pair] = close
                 last_open_ms = int(last["date"].timestamp() * 1000)
                 cached = self.runtime._recent_bars.get(pair)
-                if not cached or int(cached[-1]["ts_ms"]) < last_open_ms:
+                cached_last_ms = int(cached[-1]["ts_ms"]) if cached else 0
+                if not cached or cached_last_ms < last_open_ms:
                     hist_df = df.iloc[-1440:]
-                    self.runtime.update_recent_bars(
-                        pair,
-                        [
-                            {
-                                "ts_ms": int(r["date"].timestamp() * 1000),
-                                "open": float(r["open"]),
-                                "high": float(r["high"]),
-                                "low": float(r["low"]),
-                                "close": float(r["close"]),
-                                "volume": float(r.get("volume", 0.0)),
-                            }
-                            for _, r in hist_df.iterrows()
-                        ],
+                    dates_col = hist_df["date"]
+                    ts_list = [int(d.timestamp() * 1000) for d in dates_col]
+                    vol_list = (
+                        hist_df["volume"].tolist()
+                        if "volume" in hist_df.columns
+                        else [0.0] * len(ts_list)
                     )
+                    if not cached:
+                        rows = [
+                            {
+                                "ts_ms": t,
+                                "open": float(o),
+                                "high": float(h),
+                                "low": float(lo_v),
+                                "close": float(cl_v),
+                                "volume": float(vol),
+                            }
+                            for t, o, h, lo_v, cl_v, vol in zip(
+                                ts_list,
+                                hist_df["open"].tolist(),
+                                hist_df["high"].tolist(),
+                                hist_df["low"].tolist(),
+                                hist_df["close"].tolist(),
+                                vol_list,
+                                strict=False,
+                            )
+                        ]
+                        self.runtime.update_recent_bars(pair, rows)
+                    else:
+                        opens = hist_df["open"].tolist()
+                        highs = hist_df["high"].tolist()
+                        lows = hist_df["low"].tolist()
+                        closes = hist_df["close"].tolist()
+                        new_rows = [
+                            {
+                                "ts_ms": ts_list[idx],
+                                "open": float(opens[idx]),
+                                "high": float(highs[idx]),
+                                "low": float(lows[idx]),
+                                "close": float(closes[idx]),
+                                "volume": float(vol_list[idx]),
+                            }
+                            for idx in range(len(ts_list))
+                            if ts_list[idx] > cached_last_ms
+                        ]
+                        self.runtime.append_recent_bars(pair, new_rows)
                 # get_pair_dataframe returns completed candles only (date = candle open);
                 # next candle is due at last_open_ms + 2 * bar_ms.
                 overdue_ms = max(0.0, float(now_ms - (last_open_ms + 2 * bar_ms)))

@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Group, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import type { WickAttribution } from '@/core/api/wickTypes';
@@ -16,7 +17,7 @@ function Item({ label, value }: { label: string; value: string }) {
   );
 }
 
-export function AttributionStrip({ attribution }: { attribution: WickAttribution }) {
+export const AttributionStrip = memo(function AttributionStrip({ attribution }: { attribution: WickAttribution }) {
   const { t } = useTranslation('wick');
   return (
     <Stack gap={4} data-testid="wick-attribution" data-status={attribution.status}>
@@ -50,4 +51,4 @@ export function AttributionStrip({ attribution }: { attribution: WickAttribution
       )}
     </Stack>
   );
-}
+});

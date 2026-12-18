@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Badge, Box, Button, Divider, Group, Stack, Text, TextInput } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
+import { isAbortError } from '@/components/llm/formatters';
 import { wickApi } from '@/core/api/wickApi';
 import type { WickLlmAnalysis } from '@/core/api/wickTypes';
 import { formatTs } from './recordsFormat';
@@ -42,20 +43,32 @@ export function WickLlmAnalystPanel({
   const [active, setActive] = useState<WickLlmAnalysis | null>(null);
   const [saved, setSaved] = useState<WickLlmAnalysis[]>([]);
 
+  /** One controller per action: a new run aborts the previous one, unmount aborts all. */
+  const batchRef = useRef<AbortController | null>(null);
+  const bundleRef = useRef<AbortController | null>(null);
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      batchRef.current?.abort();
+      bundleRef.current?.abort();
+      if (copiedTimer.current !== null) clearTimeout(copiedTimer.current);
+    },
+    [],
+  );
+
   useEffect(() => {
-    if (typeof wickApi.listHistoryAnalyses !== 'function') return;
-    let alive = true;
+    if (typeof wickApi.listHistoryAnalyses !== 'function') return undefined;
+    const controller = new AbortController();
     wickApi
-      .listHistoryAnalyses(botId, 10)
+      .listHistoryAnalyses(botId, 10, { signal: controller.signal })
       .then((res) => {
-        if (alive) setSaved(res.items ?? []);
+        if (!controller.signal.aborted) setSaved(res.items ?? []);
       })
       .catch(() => {
         /* non-blocking history load */
       });
-    return () => {
-      alive = false;
-    };
+    return () => controller.abort();
   }, [botId]);
 
   const allSaved = [...externalAnalyses, ...saved].filter(
@@ -64,56 +77,79 @@ export function WickLlmAnalystPanel({
   const displayed = active ?? allSaved[0] ?? null;
 
   const runBatch = async () => {
+    batchRef.current?.abort();
+    const controller = new AbortController();
+    batchRef.current = controller;
+    const { signal } = controller;
     setRunning(true);
     setError(null);
     try {
-      const res = await wickApi.analyzeHistory(botId, {
-        scope: 'batch',
-        symbol: symbols.length > 0 ? symbols : undefined,
-        min_z: minZ,
-        min_dd: minDd,
-        question,
-      });
+      const res = await wickApi.analyzeHistory(
+        botId,
+        {
+          scope: 'batch',
+          symbol: symbols.length > 0 ? symbols : undefined,
+          min_z: minZ,
+          min_dd: minDd,
+          question,
+        },
+        { signal },
+      );
+      if (signal.aborted) return;
       setActive(res);
       setSaved((prev) => [res, ...prev]);
     } catch (err) {
+      if (signal.aborted || isAbortError(err)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRunning(false);
+      if (batchRef.current === controller) {
+        batchRef.current = null;
+        setRunning(false);
+      }
     }
   };
 
   const runBundle = async (mode: 'json' | 'markdown') => {
+    bundleRef.current?.abort();
+    const controller = new AbortController();
+    bundleRef.current = controller;
+    const { signal } = controller;
     setExporting(true);
     setError(null);
     try {
-      const res = await wickApi.getHistoryLlmBundle(botId, {
-        scope: 'batch',
-        symbol: symbols.length > 0 ? symbols : undefined,
-        min_z: minZ,
-        min_dd: minDd,
-        question,
-      });
+      const res = await wickApi.getHistoryLlmBundle(
+        botId,
+        {
+          scope: 'batch',
+          symbol: symbols.length > 0 ? symbols : undefined,
+          min_z: minZ,
+          min_dd: minDd,
+          question,
+        },
+        { signal },
+      );
+      if (signal.aborted) return;
       if (mode === 'json') {
         downloadJson(res.json_bundle, `wick-llm-bundle-${Date.now()}.json`);
       } else {
         await navigator.clipboard?.writeText(res.markdown_dossier);
         setCopied(true);
-        setTimeout(() => setCopied(false), 2500);
+        if (copiedTimer.current !== null) clearTimeout(copiedTimer.current);
+        copiedTimer.current = setTimeout(() => setCopied(false), 2500);
       }
     } catch (err) {
+      if (signal.aborted || isAbortError(err)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setExporting(false);
+      if (bundleRef.current === controller) {
+        bundleRef.current = null;
+        setExporting(false);
+      }
     }
   };
 
   return (
-    <Box
-      p="sm"
-      data-testid="wick-llm-analyst"
-      style={{ border: '1px solid var(--mantine-color-default-border)', borderRadius: 6 }}
-    >
+    <Box data-testid="wick-llm-analyst">
       <Stack gap="sm">
         <div>
           <Text size="sm" fw={700}>
@@ -250,6 +286,8 @@ export function WickLlmAnalystPanel({
                   size="xs"
                   variant={displayed?.analysis_id === item.analysis_id ? 'filled' : 'light'}
                   color="violet"
+                  component="button"
+                  type="button"
                   style={{ cursor: 'pointer' }}
                   onClick={() => setActive(item)}
                 >

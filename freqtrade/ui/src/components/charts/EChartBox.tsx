@@ -9,6 +9,14 @@ export interface EChartBoxProps {
   onAxisHoverIndex?: (dataIndex: number | null) => void;
   onPointClick?: (params: unknown) => void;
   onMouseLeave?: () => void;
+  /**
+   * Incremental-update hook. Called with the live instance after every full `option`
+   * application (mount, theme switch, `option` identity change) and with null on dispose.
+   * Callers that stream data through `setOption(patch)` in merge mode must re-push their
+   * latest patch here, because a full application replaces all series data.
+   * Keep `option` referentially stable for such callers so ticks never tear the chart down.
+   */
+  onReady?: (chart: echarts.ECharts | null) => void;
 }
 
 /**
@@ -22,16 +30,19 @@ export function EChartBox({
   onAxisHoverIndex,
   onPointClick,
   onMouseLeave,
+  onReady,
 }: EChartBoxProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
   const prevZoomKeyRef = useRef<string | undefined>(undefined);
   const hasRenderedRef = useRef(false);
-  const colorScheme = useComputedColorScheme('dark', { getInitialValueInEffect: true });
+  const colorScheme = useComputedColorScheme('dark', { getInitialValueInEffect: false });
   const hoverCbRef = useRef(onAxisHoverIndex);
   hoverCbRef.current = onAxisHoverIndex;
   const clickCbRef = useRef(onPointClick);
   clickCbRef.current = onPointClick;
+  const readyCbRef = useRef(onReady);
+  readyCbRef.current = onReady;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -77,6 +88,7 @@ export function EChartBox({
       instance.off('updateAxisPointer', handleAxisPointer);
       instance.off('globalout', handleGlobalOut);
       instance.off('click', handleClick);
+      readyCbRef.current?.(null);
       instance.dispose();
       chartRef.current = null;
     };
@@ -115,6 +127,7 @@ export function EChartBox({
       ...(nextDataZoom !== undefined ? { dataZoom: nextDataZoom } : {}),
     };
     instance.setOption(themedOption, { notMerge: true, lazyUpdate: true });
+    readyCbRef.current?.(instance);
   }, [option, colorScheme, resetZoomKey]);
 
   return (

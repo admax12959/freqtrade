@@ -24,6 +24,11 @@ export class RingSeries {
     return this.count;
   }
 
+  /** Timestamp of the newest stored point, or null when empty. */
+  get latestTs(): number | null {
+    return this.count > 0 ? this.lastTs : null;
+  }
+
   push(tsMs: number, value: number): boolean {
     // NaN is a legal value (gap marker); infinities and bad timestamps are not.
     if (!Number.isFinite(tsMs) || value === Infinity || value === -Infinity || tsMs < this.lastTs) {

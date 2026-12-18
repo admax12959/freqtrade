@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { Box, SimpleGrid, Stack, Text } from '@mantine/core';
+import { Group, SimpleGrid, Stack, Text } from '@mantine/core';
 import type * as echarts from 'echarts';
 import { useTranslation } from 'react-i18next';
 import { EChartBox } from '@/components/charts/EChartBox';
@@ -11,6 +11,32 @@ const REGIME_COLOR: Record<WickRegime, string> = {
   ISOLATED_WICK: '#fd7e14',
   ADVERSE_TREND_REGIME: '#fa5252',
 };
+
+function Kpi({
+  label,
+  value,
+  sub,
+  valueColor,
+}: {
+  label: string;
+  value: string;
+  sub: string;
+  valueColor?: string;
+}) {
+  return (
+    <Stack gap={2} miw={140}>
+      <Text size="xs" c="dimmed">
+        {label}
+      </Text>
+      <Text fz={22} fw={700} lh={1.2} c={valueColor}>
+        {value}
+      </Text>
+      <Text size="xs" c="dimmed">
+        {sub}
+      </Text>
+    </Stack>
+  );
+}
 
 export interface WickHistoryAnalyticsProps {
   summary: WickHistorySummary;
@@ -103,88 +129,54 @@ export function WickHistoryAnalytics({
     return { scatterOption: scatter, hourlyOption: hourly };
   }, [items, summary, t]);
 
-  const kpiStyle = {
-    padding: '10px 12px',
-    border: '1px solid var(--mantine-color-default-border)',
-    borderRadius: 6,
-    fontVariantNumeric: 'tabular-nums' as const,
-  };
+  const pnlColor =
+    summary.avg_shadow_pnl_bps !== null && summary.avg_shadow_pnl_bps > 0 ? 'teal' : 'red';
 
   return (
-    <Stack gap="sm" data-testid="wick-history-analytics">
-      <SimpleGrid cols={{ base: 2, lg: 4 }} spacing="sm">
-        <Box style={kpiStyle}>
-          <Text size="xs" c="dimmed">
-            {t('records.history.kpiTotal')}
-          </Text>
-          <Text fz={22} fw={700}>
-            {total}
-          </Text>
-          <Text size="xs" c="dimmed">
-            {t('records.history.kpiHalfLifeSub', { count: summary.touched_tier1_count })}
-          </Text>
-        </Box>
-        <Box style={kpiStyle}>
-          <Text size="xs" c="dimmed">
-            {t('records.history.kpiPanicRatio')}
-          </Text>
-          <Text fz={22} fw={700} c="blue">
-            {panicShare !== null ? fmtPercent(panicShare, 1) : '-'}
-          </Text>
-          <Text size="xs" c="dimmed">
-            {t('records.history.kpiPanicSub', {
-              isolated: isolatedCount,
-              panic: panicCount,
-              adverse: adverseCount,
-            })}
-          </Text>
-        </Box>
-        <Box style={kpiStyle}>
-          <Text size="xs" c="dimmed">
-            {t('records.history.kpiWinRate')}
-          </Text>
-          <Text
-            fz={22}
-            fw={700}
-            c={
-              summary.avg_shadow_pnl_bps !== null && summary.avg_shadow_pnl_bps > 0
-                ? 'teal'
-                : 'red'
-            }
-          >
-            {summary.shadow_win_rate !== null ? fmtPercent(summary.shadow_win_rate, 1) : '-'}
-          </Text>
-          <Text size="xs" c="dimmed">
-            {t('records.history.kpiAvgPnl', {
-              bps:
-                summary.avg_shadow_pnl_bps !== null
-                  ? `${summary.avg_shadow_pnl_bps >= 0 ? '+' : ''}${summary.avg_shadow_pnl_bps.toFixed(1)}`
-                  : '-',
-            })}
-          </Text>
-        </Box>
-        <Box style={kpiStyle}>
-          <Text size="xs" c="dimmed">
-            {t('records.history.kpiHalfLife')}
-          </Text>
-          <Text fz={22} fw={700}>
-            {summary.median_recovery_half_life_s !== null
+    <Stack gap="lg" data-testid="wick-history-analytics">
+      <Group gap="xl" align="flex-start" wrap="wrap" style={{ fontVariantNumeric: 'tabular-nums' }}>
+        <Kpi
+          label={t('records.history.kpiTotal')}
+          value={String(total)}
+          sub={t('records.history.kpiHalfLifeSub', { count: summary.touched_tier1_count })}
+        />
+        <Kpi
+          label={t('records.history.kpiPanicRatio')}
+          value={panicShare !== null ? fmtPercent(panicShare, 1) : '-'}
+          sub={t('records.history.kpiPanicSub', {
+            isolated: isolatedCount,
+            panic: panicCount,
+            adverse: adverseCount,
+          })}
+        />
+        <Kpi
+          label={t('records.history.kpiWinRate')}
+          value={summary.shadow_win_rate !== null ? fmtPercent(summary.shadow_win_rate, 1) : '-'}
+          valueColor={pnlColor}
+          sub={t('records.history.kpiAvgPnl', {
+            bps:
+              summary.avg_shadow_pnl_bps !== null
+                ? `${summary.avg_shadow_pnl_bps >= 0 ? '+' : ''}${summary.avg_shadow_pnl_bps.toFixed(1)}`
+                : '-',
+          })}
+        />
+        <Kpi
+          label={t('records.history.kpiHalfLife')}
+          value={
+            summary.median_recovery_half_life_s !== null
               ? `${fmtNumber(summary.median_recovery_half_life_s / 60, 1)} min`
-              : '-'}
-          </Text>
-          <Text size="xs" c="dimmed">
-            {summary.median_recovery_half_life_s !== null
+              : '-'
+          }
+          sub={
+            summary.median_recovery_half_life_s !== null
               ? `${Math.round(summary.median_recovery_half_life_s)} s`
-              : '-'}
-          </Text>
-        </Box>
-      </SimpleGrid>
+              : '-'
+          }
+        />
+      </Group>
 
-      <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="md">
-        <Box
-          p="xs"
-          style={{ border: '1px solid var(--mantine-color-default-border)', borderRadius: 6 }}
-        >
+      <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="xl">
+        <div>
           <Text size="xs" fw={600} mb={4}>
             {t('records.history.scatterTitle')}
           </Text>
@@ -198,16 +190,13 @@ export function WickHistoryAnalytics({
               if (match) onSelectWick(match);
             }}
           />
-        </Box>
-        <Box
-          p="xs"
-          style={{ border: '1px solid var(--mantine-color-default-border)', borderRadius: 6 }}
-        >
+        </div>
+        <div>
           <Text size="xs" fw={600} mb={4}>
             {t('records.history.hourlyTitle')}
           </Text>
           <EChartBox option={hourlyOption} height={230} />
-        </Box>
+        </div>
       </SimpleGrid>
     </Stack>
   );

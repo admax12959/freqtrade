@@ -215,9 +215,17 @@ class ForwardReturnMaterializer:
         raw = self._config.get("candle_type_def") or self._config.get("trading_mode") or "futures"
         return CandleType.from_string(str(raw))
 
+    def _candle_type_for_pair(self, pair: str) -> CandleType:
+        """Resolve canonical candle type from pair symbol shape (':' => futures, else spot)."""
+        base = self._candle_type()
+        if ":" in pair:
+            return CandleType.FUTURES if base is CandleType.SPOT else base
+        return CandleType.SPOT
+
     def _load_ohlcv(self, pair: str, timeframe: str) -> pd.DataFrame:
-        candle_type = self._candle_type()
-        if self._dp is not None:
+        candle_type = self._candle_type_for_pair(pair)
+        runtime_type = self._candle_type()
+        if self._dp is not None and candle_type is runtime_type:
             if hasattr(self._dp, "ohlcv"):
                 try:
                     df = self._dp.ohlcv(
@@ -248,7 +256,12 @@ class ForwardReturnMaterializer:
         data_format = self._config.get("dataformat_ohlcv", "feather")
         try:
             dh = get_datahandler(Path(datadir), data_format)
-            return dh.ohlcv_load(pair, timeframe=timeframe, candle_type=candle_type)
+            return dh.ohlcv_load(
+                pair,
+                timeframe=timeframe,
+                candle_type=candle_type,
+                warn_no_data=False,
+            )
         except Exception as exc:
             logger.debug("Feather 读取 %s %s 历史 K 线失败：%s", pair, timeframe, exc)
             return pd.DataFrame()

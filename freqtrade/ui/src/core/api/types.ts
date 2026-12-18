@@ -1685,7 +1685,7 @@ export interface NotificationTestResponse {
 
 // --- Human-in-the-Loop Signal Approvals ---
 
-export type ApprovalSignalKind = 'entry' | 'exit';
+export type ApprovalSignalKind = 'entry' | 'exit' | 'cancel';
 export type ApprovalSignalSide = 'long' | 'short';
 export type ApprovalSignalStatus =
   | 'pending'
@@ -1752,6 +1752,11 @@ export interface PendingApprovalSignal {
   status: ApprovalSignalStatus;
   decision_note: string;
   executed_trade_id: number | null;
+  /** Which channel made the final decision; set by the backend, null while pending. */
+  decision_channel?: 'web' | 'discord' | 'telegram' | 'system' | null;
+  decided_at?: string | null;
+  /** Optional explicit limit price for resting wick-catch entry bids. */
+  limit_price?: number | null;
 }
 
 export interface ApprovalsResponse {

@@ -43,7 +43,7 @@ class RetreatPlanOut(BaseModel):
 
 class PendingSignalOut(BaseModel):
     id: str
-    kind: Literal["entry", "exit"]
+    kind: Literal["entry", "exit", "cancel"]
     pair: str
     side: str
     trade_id: int | None = None
@@ -74,7 +74,10 @@ class PendingSignalOut(BaseModel):
     strategy_name: str = ""
     status: str
     decision_note: str
+    decision_channel: Literal["web", "discord", "telegram", "system"] | None = None
+    decided_at: str | None = None
     executed_trade_id: int | None = None
+    limit_price: float | None = None
 
 
 class ApprovalsListOut(BaseModel):
@@ -150,6 +153,7 @@ def approve_signal(
         leverage=req.leverage,
         use_min_stake=req.use_min_stake,
         note=req.note,
+        channel="web",
     )
     if signal is None and not ok:
         status_code = 404 if "未找到" in detail else 400
@@ -172,7 +176,7 @@ def reject_signal(
         raise HTTPException(status_code=503, detail="Approval manager is not initialized.")
 
     req = payload or RejectSignalRequest()
-    ok, signal, detail = mgr.reject_signal(signal_id, note=req.note)
+    ok, signal, detail = mgr.reject_signal(signal_id, note=req.note, channel="web")
     if signal is None and not ok:
         status_code = 404 if "未找到" in detail else 400
         raise HTTPException(status_code=status_code, detail=detail)

@@ -45,6 +45,8 @@ export interface BotFetchOptions {
   signal?: AbortSignal;
   skipAuth?: boolean;
   skipAuthRetry?: boolean;
+  /** Return the raw response body as text (e.g. NDJSON exports) instead of parsing JSON. */
+  responseType?: 'text';
 }
 
 type BotLookup = (botId: string) => BotProfile | undefined;
@@ -255,6 +257,10 @@ export async function botFetch<T>(
 
   if (options.method === 'HEAD' || resp.status === 204) {
     return undefined as T;
+  }
+
+  if (options.responseType === 'text') {
+    return (await resp.text()) as T;
   }
 
   const contentType = resp.headers.get('content-type') ?? '';

@@ -19,6 +19,7 @@ import { LogsPage } from '@/pages/logs';
 import { NotificationsPage } from '@/pages/notifications';
 import { SettingsPage } from '@/pages/settings';
 import { TradePage } from '@/pages/trade';
+import { InspectorPage, RecordsPage, SymbolsPage, WickLayout } from '@/pages/wick';
 import { isBotAuthenticated, useBotStore } from '@/store/botStore';
 
 function RequireAuth({ children }: { children: ReactNode }) {
@@ -56,6 +57,12 @@ export function AppRoutes() {
         <Route path="/llm/logs/:traceId" element={<LlmLogDetailPage />} />
         <Route path="/llm/eval" element={<LlmEvalPage />} />
         <Route path="/llm/eval/runs/:runId" element={<LlmEvalRunDetailPage />} />
+        <Route path="/wick" element={<WickLayout />}>
+          <Route index element={<InspectorPage />} />
+          <Route path="symbols" element={<SymbolsPage />} />
+          <Route path="records" element={<RecordsPage />} />
+          <Route path="records/:episodeId" element={<RecordsPage />} />
+        </Route>
         <Route path="/logs" element={<LogsPage />} />
         <Route path="/notifications" element={<NotificationsPage />} />
         <Route path="/settings" element={<SettingsPage />} />

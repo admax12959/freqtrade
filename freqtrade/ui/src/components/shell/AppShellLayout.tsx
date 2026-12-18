@@ -41,6 +41,7 @@ import {
   IconServer,
   IconSettings,
   IconSun,
+  IconTargetArrow,
   IconTerminal2,
   IconWifiOff,
 } from '@tabler/icons-react';
@@ -618,6 +619,30 @@ export function AppShellLayout() {
                 ) : null
               }
               onClick={() => handleNav('/backtest')}
+            />
+
+            <Divider my="xs" />
+
+            <Text size="xs" fw={600} c="dimmed" px="xs" py={4}>
+              {t('nav.sectionWick')}
+            </Text>
+            <NavLink
+              label={t('nav.wickInspector')}
+              leftSection={<IconTargetArrow size={16} />}
+              active={location.pathname === '/wick'}
+              onClick={() => handleNav('/wick')}
+            />
+            <NavLink
+              label={t('nav.wickSymbols')}
+              leftSection={<IconServer size={16} />}
+              active={location.pathname === '/wick/symbols'}
+              onClick={() => handleNav('/wick/symbols')}
+            />
+            <NavLink
+              label={t('nav.wickRecords')}
+              leftSection={<IconFileText size={16} />}
+              active={location.pathname.startsWith('/wick/records')}
+              onClick={() => handleNav('/wick/records')}
             />
 
             <Divider my="xs" />

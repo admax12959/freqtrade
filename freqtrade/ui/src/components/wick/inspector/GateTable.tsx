@@ -26,7 +26,9 @@ export const GateTable = memo(function GateTable({ frame }: { frame: WickStateFr
           <Table.Th scope="col" ta="right">
             {t('inspector.gate.columns.threshold')}
           </Table.Th>
-          <Table.Th scope="col">{t('inspector.gate.columns.result')}</Table.Th>
+          <Table.Th scope="col" style={{ whiteSpace: 'nowrap' }}>
+            {t('inspector.gate.columns.result')}
+          </Table.Th>
         </Table.Tr>
       </Table.Thead>
       <Table.Tbody>
@@ -50,8 +52,8 @@ export const GateTable = memo(function GateTable({ frame }: { frame: WickStateFr
               <Table.Td ta="right" style={{ fontVariantNumeric: 'tabular-nums' }}>
                 {fmtNumber(c.threshold)}
               </Table.Td>
-              <Table.Td>
-                <Text size="sm" c={c.pass ? undefined : 'red'}>
+              <Table.Td style={{ whiteSpace: 'nowrap' }}>
+                <Text size="sm" c={c.pass ? undefined : 'red'} style={{ whiteSpace: 'nowrap' }}>
                   {c.pass ? t('inspector.gate.pass') : t('inspector.gate.fail')}
                 </Text>
               </Table.Td>

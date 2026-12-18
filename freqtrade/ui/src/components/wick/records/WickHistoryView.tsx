@@ -86,6 +86,7 @@ export function sortHistoryItems(
 
 interface HistoryQuery {
   symbols: string[];
+  hours: number;
   minDd: number;
   minZ: number;
 }
@@ -112,6 +113,7 @@ function useHistoryWicks(botId: string, query: HistoryQuery, reloadTick: number)
         botId,
         {
           symbol: query.symbols.length > 0 ? query.symbols : undefined,
+          ...(query.hours !== 24 ? { hours: query.hours } : {}),
           min_dd: query.minDd,
           min_z: query.minZ,
           limit: HISTORY_LIMIT,
@@ -173,6 +175,8 @@ export function WickHistoryView({ botId }: { botId: string }) {
   const captionId = useId();
 
   const [symbols, setSymbols] = useState<string[]>([]);
+  const [hours, setHours] = useState<number>(24);
+  const [backfilling, setBackfilling] = useState(false);
   const [preset, setPreset] = useState<PresetChoice>('common');
   const [custom, setCustom] = useState<{ dropPct: number; z: number }>({
     ...HISTORY_PRESETS.common,
@@ -187,10 +191,11 @@ export function WickHistoryView({ botId }: { botId: string }) {
   const query = useMemo<HistoryQuery>(
     () => ({
       symbols,
+      hours,
       minDd: Math.max(0.0005, thresholds.dropPct / 100),
       minZ: Math.max(0.5, thresholds.z),
     }),
-    [symbols, thresholds.dropPct, thresholds.z],
+    [symbols, hours, thresholds.dropPct, thresholds.z],
   );
   const [debouncedQuery] = useDebouncedValue(query, HISTORY_DEBOUNCE_MS);
   const { data, loading, error } = useHistoryWicks(botId, debouncedQuery, reloadTick);
@@ -219,6 +224,22 @@ export function WickHistoryView({ botId }: { botId: string }) {
     }
   };
 
+  const backfillActive = backfilling || data?.backfill?.state === 'running';
+
+  const triggerBackfill = async () => {
+    if (typeof wickApi.triggerHistoryBackfill !== 'function' || backfillActive) return;
+    setBackfilling(true);
+    try {
+      await wickApi.triggerHistoryBackfill(botId, {
+        days: 14,
+        ...(symbols.length > 0 ? { symbols } : {}),
+      });
+      setReloadTick((n) => n + 1);
+    } finally {
+      setBackfilling(false);
+    }
+  };
+
   const metaLine = [
     t('records.history.thresholdLine', {
       drop: fmtNumber(thresholds.dropPct, 2),
@@ -228,6 +249,11 @@ export function WickHistoryView({ botId }: { botId: string }) {
       ? t('records.history.scannedMeta', {
           symbols: data.symbols_scanned.join(', ') || '-',
           okx: data.okx_aligned ? t('records.snapshot.yes') : t('records.snapshot.no'),
+        })
+      : null,
+    data?.coverage
+      ? t('records.history.coverageMeta', {
+          hours: fmtNumber(data.coverage.min_coverage_hours, 1),
         })
       : null,
   ]
@@ -242,6 +268,7 @@ export function WickHistoryView({ botId }: { botId: string }) {
             size="xs"
             w={240}
             label={t('records.filters.symbol')}
+            placeholder={t('records.filters.symbol')}
             data={DEFAULT_SYMBOLS}
             value={symbols}
             onChange={setSymbols}
@@ -291,6 +318,24 @@ export function WickHistoryView({ botId }: { botId: string }) {
               />
             </>
           ) : null}
+          <Stack gap={4}>
+            <Text size="xs" fw={500} component="span" id={`${captionId}-window`}>
+              {t('records.history.windowLabel')}
+            </Text>
+            <SegmentedControl
+              size="xs"
+              value={String(hours)}
+              onChange={(v) => setHours(Number(v) || 24)}
+              aria-labelledby={`${captionId}-window`}
+              data-testid="wick-history-window"
+              data={[
+                { value: '24', label: t('records.history.window24h') },
+                { value: '168', label: t('records.history.window7d') },
+                { value: '336', label: t('records.history.window14d') },
+                { value: '720', label: t('records.history.window30d') },
+              ]}
+            />
+          </Stack>
           <Button
             size="xs"
             variant="subtle"
@@ -299,6 +344,19 @@ export function WickHistoryView({ botId }: { botId: string }) {
           >
             {t('records.history.refresh')}
           </Button>
+          {typeof wickApi.triggerHistoryBackfill === 'function' ? (
+            <Button
+              size="xs"
+              variant="light"
+              loading={backfillActive}
+              onClick={() => void triggerBackfill()}
+              data-testid="wick-history-backfill-btn"
+            >
+              {backfillActive
+                ? t('records.history.backfillRunning')
+                : t('records.history.backfillBtn')}
+            </Button>
+          ) : null}
         </Group>
         <Text size="xs" c="dimmed">
           {metaLine}
@@ -335,6 +393,7 @@ export function WickHistoryView({ botId }: { botId: string }) {
           <WickLlmAnalystPanel
             botId={botId}
             symbols={debouncedQuery.symbols}
+            hours={debouncedQuery.hours}
             minZ={debouncedQuery.minZ}
             minDd={debouncedQuery.minDd}
             externalAnalyses={drawerAnalyses}
@@ -355,7 +414,13 @@ export function WickHistoryView({ botId }: { botId: string }) {
                 aria-labelledby={captionId}
                 style={{ overflowX: 'auto', fontVariantNumeric: 'tabular-nums' }}
               >
-                <Table verticalSpacing={5} highlightOnHover data-testid="wick-history-table">
+                <Table
+                  miw={840}
+                  verticalSpacing={5}
+                  highlightOnHover
+                  data-testid="wick-history-table"
+                  style={{ whiteSpace: 'nowrap' }}
+                >
                   <caption
                     style={{
                       textAlign: 'left',

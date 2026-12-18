@@ -71,12 +71,19 @@ class Bar1m:
         return [self.ts_ms, self.open, self.high, self.low, self.close, self.volume]
 
 
-def coerce_bars(raw: Sequence[Mapping[str, Any] | Sequence[Any]]) -> list[Bar1m]:
-    """Normalize dict or OHLCV sequence rows into chronologically sorted Bar1m list."""
+def coerce_bars(raw: Sequence[Bar1m | Mapping[str, Any] | Sequence[Any]]) -> list[Bar1m]:
+    """Normalize Bar1m, dict, or OHLCV sequence rows into chronologically sorted Bar1m list."""
     by_ts: dict[int, Bar1m] = {}
     for row in raw:
         try:
-            if isinstance(row, Mapping):
+            if isinstance(row, Bar1m):
+                ts = int(row.ts_ms)
+                op = float(row.open)
+                hi = float(row.high)
+                lo = float(row.low)
+                cl = float(row.close)
+                vol = float(row.volume)
+            elif isinstance(row, Mapping):
                 ts = int(row["ts_ms"])
                 op = float(row["open"])
                 hi = float(row["high"])

@@ -22,6 +22,7 @@ function downloadJson(obj: unknown, filename: string): void {
 export interface WickLlmAnalystPanelProps {
   botId: string;
   symbols: string[];
+  hours?: number;
   minZ: number;
   minDd: number;
   externalAnalyses: WickLlmAnalysis[];
@@ -30,6 +31,7 @@ export interface WickLlmAnalystPanelProps {
 export function WickLlmAnalystPanel({
   botId,
   symbols,
+  hours,
   minZ,
   minDd,
   externalAnalyses,
@@ -89,6 +91,7 @@ export function WickLlmAnalystPanel({
         {
           scope: 'batch',
           symbol: symbols.length > 0 ? symbols : undefined,
+          ...(hours !== undefined && hours !== 24 ? { hours } : {}),
           min_z: minZ,
           min_dd: minDd,
           question,
@@ -122,6 +125,7 @@ export function WickLlmAnalystPanel({
         {
           scope: 'batch',
           symbol: symbols.length > 0 ? symbols : undefined,
+          ...(hours !== undefined && hours !== 24 ? { hours } : {}),
           min_z: minZ,
           min_dd: minDd,
           question,

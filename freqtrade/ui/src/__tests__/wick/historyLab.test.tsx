@@ -30,6 +30,7 @@ vi.mock('@/components/charts/EChartBox', () => ({
 vi.mock('@/core/api/wickApi', () => ({
   wickApi: {
     getHistoryWicks: vi.fn(),
+    triggerHistoryBackfill: vi.fn(),
     listHistoryAnalyses: vi.fn(),
     analyzeHistory: vi.fn(),
     getHistoryLlmBundle: vi.fn(),
@@ -307,6 +308,48 @@ describe('WickHistoryView', () => {
     await user.keyboard('{ArrowRight}{ArrowRight}{ArrowRight}');
     expect(screen.getByTestId('wick-replay-position')).toHaveTextContent('3 / 3');
     expect(screen.getByTestId('wick-replay-next')).toBeDisabled();
+  });
+
+  it('switches multi-week history window and triggers 14d dual-venue backfill', async () => {
+    const user = userEvent.setup();
+    api.getHistoryWicks.mockResolvedValue(response(THREE));
+    api.triggerHistoryBackfill.mockResolvedValue({
+      started: true,
+      backfill: {
+        state: 'running',
+        days: 14,
+        symbols: ['BTC/USDT'],
+        fetched_binance: 0,
+        fetched_okx: 0,
+        started_ms: 1,
+        finished_ms: null,
+        error: null,
+      },
+      coverage: {
+        db_path: 'wick_history_1m.sqlite',
+        generation: 1,
+        total_binance_bars: 1000,
+        total_okx_bars: 1000,
+        min_coverage_hours: 16.7,
+        symbols: {},
+      },
+    });
+
+    render(
+      <Wrap>
+        <WickHistoryView botId="bot-1" />
+      </Wrap>,
+    );
+    await waitFor(() => expect(api.getHistoryWicks).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByText('14d'));
+    await waitFor(() => expect(api.getHistoryWicks).toHaveBeenCalledTimes(2), {
+      timeout: HISTORY_DEBOUNCE_MS * 4,
+    });
+    expect(api.getHistoryWicks.mock.calls[1][1]).toMatchObject({ hours: 336 });
+
+    await user.click(screen.getByTestId('wick-history-backfill-btn'));
+    await waitFor(() => expect(api.triggerHistoryBackfill).toHaveBeenCalledWith('bot-1', { days: 14 }));
   });
 });
 

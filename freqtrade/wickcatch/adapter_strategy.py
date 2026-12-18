@@ -79,10 +79,20 @@ from freqtrade.wickcatch.core.fsm import StrategyEvent, StrategyFSM, StrategySta
 from freqtrade.wickcatch.core.prob_model import HARD_STOP_LOSS, trailing_stop_pnl
 from freqtrade.wickcatch.core.replay import encode_event, to_jsonable
 from freqtrade.wickcatch.feeds import ReadOnlyFeedHub, is_feed_stale
+from freqtrade.wickcatch.history_analyst import Bar1m
+from freqtrade.wickcatch.history_store import (
+    VENUE_BINANCE,
+    DualVenueHistoryStore,
+    history_db_path,
+)
 from freqtrade.wickcatch.ledger import LedgerOverflowError, WickLedger, ledger_path_for_mode
 from freqtrade.wickcatch.opportunity_notifier import (
     OpportunityCandidate,
     WickOpportunityNotifier,
+)
+from freqtrade.wickcatch.shadow_settler import (
+    DEFAULT_SHADOW_HORIZON_BARS,
+    ObserveShadowSettler,
 )
 from freqtrade.wickcatch.telemetry import TelemetryHub
 
@@ -211,6 +221,22 @@ class WickCatchRuntime:
         user_data = Path(config.get("user_data_dir") or "user_data")
         db_path = ledger_path or ledger_path_for_mode(user_data, self.mode)
         self.ledger = WickLedger(db_path)
+        self.history_store: DualVenueHistoryStore | None = None
+        try:
+            hist_path = (
+                db_path.parent / "wick_history_1m.sqlite"
+                if ledger_path is not None
+                else history_db_path(user_data)
+            )
+            self.history_store = DualVenueHistoryStore(hist_path)
+        except Exception:
+            logger.warning("Failed to initialize DualVenueHistoryStore", exc_info=True)
+        shadow_horizon = int(wick_cfg.get("shadow_horizon_bars", DEFAULT_SHADOW_HORIZON_BARS))
+        self.shadow_settler = ObserveShadowSettler(
+            execution_policy=self.execution_policy,
+            horizon_bars=max(1, min(120, shadow_horizon)),
+            start_seq=max(1, self.ledger.head_seq + 1),
+        )
         self.telemetry = TelemetryHub(
             run_id=self.run_id,
             mode=self.mode,
@@ -282,6 +308,11 @@ class WickCatchRuntime:
             self.ledger.flush(timeout_s=3.0)
         except Exception:
             logger.debug("Final ledger checkpoint skipped on shutdown", exc_info=True)
+        if self.history_store is not None:
+            try:
+                self.history_store.close()
+            except Exception:
+                logger.debug("Error closing DualVenueHistoryStore", exc_info=True)
         self.ledger.close()
 
     def effective_admission(self, symbol: str) -> Admission:
@@ -425,17 +456,59 @@ class WickCatchRuntime:
         self._record_event(int(payload["ts_ms"]), payload.get("symbol"), "APPROVAL", payload)
 
     def ingest_closed_bar(
-        self, symbol: str, drawdown: float, window_return: float, bar_ts_ms: int
+        self,
+        symbol: str,
+        drawdown: float,
+        window_return: float,
+        bar_ts_ms: int,
+        *,
+        bar: Bar1m | None = None,
     ) -> None:
+        settlements = []
         with self._lock:
             slot = self.slots.setdefault(symbol, _SlotRuntime(fsm_since_ms=bar_ts_ms))
             if bar_ts_ms <= slot.last_bar_ts_ms:
                 return
             slot.last_bar_ts_ms = bar_ts_ms
+            pre_state = self.state
+            if bar is not None and self.shadow_settler.enabled:
+                snap = self.feeds.snapshot
+                ref_tick = snap.ref.get(symbol)
+                ref_dd = ref_tick.intrabar_drawdown if ref_tick is not None else None
+                _, _, breadth = self._compute_basket_breadth(snap.ref)
+                sigma = pre_state.sigmas.get(symbol)
+                major_z = (drawdown / sigma) if (sigma is not None and sigma > 0.0) else 0.0
+                settlements = self.shadow_settler.on_closed_bar(
+                    symbol=symbol,
+                    bar=bar,
+                    pre_state=pre_state,
+                    cfg=self.cfg,
+                    ref_drawdown=ref_dd,
+                    basket_breadth=breadth,
+                    major_drawdown_z=major_z,
+                    n_symbols=max(1, len(self.whitelist)),
+                )
             ev = WindowClosed(symbol, drawdown, window_return)
             self.state, _ = step(self.state, ev, self.cfg)
             self._state_dirty_since_decision = True
         self._record_event(bar_ts_ms, symbol, "BAR_CLOSED", to_jsonable(ev))
+        for rec in settlements:
+            with self._lock:
+                next_seq = self.ledger.head_seq + 1
+                batch_with_seq = replace(rec.batch, seq=next_seq)
+                actual_seq = self._record_event(
+                    bar_ts_ms, symbol, "LABEL", to_jsonable(batch_with_seq)
+                )
+                if actual_seq != batch_with_seq.seq:
+                    batch_with_seq = replace(batch_with_seq, seq=actual_seq)
+                self.state, _ = step(self.state, batch_with_seq, self.cfg)
+                self._state_dirty_since_decision = True
+            self._record_event(
+                bar_ts_ms,
+                symbol,
+                "METRIC",
+                {"kind": "shadow_settlement", **rec.to_public_dict()},
+            )
 
     def tick(
         self,
@@ -878,25 +951,35 @@ class WickCatchRuntime:
             return None
 
     def update_recent_bars(self, symbol: str, bars: list[dict[str, float | int]]) -> None:
-        """Store up to 1440 recent 1m OHLCV bars per symbol for historical wick visualization."""
+        """Store up to 1440 recent 1m OHLCV bars per symbol and persist to history store."""
         with self._lock:
             self._recent_bars[symbol] = deque(bars[-1440:], maxlen=1440)
+        if self.history_store is not None and bars:
+            try:
+                self.history_store.upsert_bars(VENUE_BINANCE, symbol, bars)
+            except Exception:
+                logger.debug("Failed persisting initial Binance 1m bars for %s", symbol)
 
     def append_recent_bars(self, symbol: str, new_bars: list[dict[str, float | int]]) -> None:
-        """O(k) incremental append of newly closed 1m bars into the rolling 1440-bar buffer."""
+        """O(k) incremental append of newly closed 1m bars into rolling buffer + history store."""
         if not new_bars:
             return
         with self._lock:
             buf = self._recent_bars.get(symbol)
             if buf is None:
                 self._recent_bars[symbol] = deque(new_bars[-1440:], maxlen=1440)
-                return
-            last_ts = int(buf[-1]["ts_ms"]) if buf else 0
-            for bar in new_bars:
-                ts = int(bar["ts_ms"])
-                if ts > last_ts:
-                    buf.append(bar)
-                    last_ts = ts
+            else:
+                last_ts = int(buf[-1]["ts_ms"]) if buf else 0
+                for bar in new_bars:
+                    ts = int(bar["ts_ms"])
+                    if ts > last_ts:
+                        buf.append(bar)
+                        last_ts = ts
+        if self.history_store is not None:
+            try:
+                self.history_store.upsert_bars(VENUE_BINANCE, symbol, new_bars)
+            except Exception:
+                logger.debug("Failed appending Binance 1m bars for %s", symbol)
 
     def get_recent_bars(self) -> dict[str, list[dict[str, float | int]]]:
         with self._lock:
@@ -1017,6 +1100,7 @@ class WickCatchRuntime:
                 "halted_reason": self.halted_reason,
                 "manual_approval_required": True,
                 "opportunity_notifier": self.opportunity_notifier.snapshot_stats(),
+                "shadow_settler": self.shadow_settler.snapshot_summary(self.state, self.cfg),
                 "symbols": rows,
             }
 
@@ -1434,11 +1518,25 @@ class WickCatchStrategy(IStrategy):
                     row = tail_df.iloc[row_idx]
                     row_open_ms = int(row["date"].timestamp() * 1000)
                     op = float(row["open"])
+                    hi = float(row["high"])
                     lo = float(row["low"])
                     cl = float(row["close"])
+                    vol = float(row["volume"]) if "volume" in row else 0.0
                     if op > 0.0:
+                        bar_obj = Bar1m(
+                            row_open_ms,
+                            op,
+                            max(hi, op, cl),
+                            min(lo, op, cl),
+                            cl,
+                            max(0.0, vol),
+                        )
                         self.runtime.ingest_closed_bar(
-                            pair, max(0.0, (op - lo) / op), (cl - op) / op, row_open_ms
+                            pair,
+                            max(0.0, (op - lo) / op),
+                            (cl - op) / op,
+                            row_open_ms,
+                            bar=bar_obj,
                         )
                 last = df.iloc[-1]
                 close = float(last["close"])

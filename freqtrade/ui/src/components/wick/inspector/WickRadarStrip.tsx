@@ -46,7 +46,7 @@ export const WickRadarStrip = memo(function WickRadarStrip({ frame }: { frame: W
       : t('inspector.radar.noData');
 
   return (
-    <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="xl" data-testid="wick-radar-strip">
+    <SimpleGrid cols={{ base: 1, lg: 3 }} spacing="xl" data-testid="wick-radar-strip">
       <Column title={t('inspector.radar.venueTitle')}>
         <Text size="sm" fw={600}>
           {t('inspector.radar.venueOwn', { price: fmtPrice(radar.own_price ?? frame.price) })}
@@ -97,14 +97,14 @@ export const WickRadarStrip = memo(function WickRadarStrip({ frame }: { frame: W
           </>
         ) : (
           radar.theoretical_ladder.map((rung) => (
-            <Group key={rung.tier} justify="space-between" gap="xs" wrap="nowrap" maw={260}>
-              <Text size="sm" c="dimmed">
+            <Group key={rung.tier} justify="space-between" gap="xs" wrap="nowrap" maw={280}>
+              <Text size="sm" c="dimmed" style={{ whiteSpace: 'nowrap' }}>
                 {t('inspector.radar.ladderRow', { tier: rung.tier + 1 })}
               </Text>
-              <Text size="sm" fw={600}>
+              <Text size="sm" fw={600} style={{ whiteSpace: 'nowrap' }}>
                 {fmtPrice(rung.limit_price)}
               </Text>
-              <Text size="xs" c="dimmed">
+              <Text size="xs" c="dimmed" style={{ whiteSpace: 'nowrap' }}>
                 {t('inspector.radar.ladderDist', { dist: fmtPercent(rung.distance_pct, 2) })}
               </Text>
             </Group>

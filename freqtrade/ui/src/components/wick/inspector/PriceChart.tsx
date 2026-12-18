@@ -167,8 +167,8 @@ export const PriceChart = memo(function PriceChart({ symbol, fsmState, height = 
   const { mainOption, subOption } = useMemo(() => {
     const mainOpt: echarts.EChartsOption = {
       animation: false,
-      grid: { left: 64, right: 16, top: 28, bottom: 28 },
-      legend: { top: 0, textStyle: { fontSize: 11 } },
+      grid: { left: 64, right: 16, top: 38, bottom: 28 },
+      legend: { type: 'scroll', top: 0, left: 0, right: 0, textStyle: { fontSize: 11 } },
       tooltip: { trigger: 'axis' },
       xAxis: { type: 'time' },
       yAxis: { type: 'value', scale: true },

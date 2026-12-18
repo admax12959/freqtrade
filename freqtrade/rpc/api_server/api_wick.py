@@ -43,6 +43,15 @@ from freqtrade.wickcatch.history_analyst import (
     run_posthoc_llm_analysis,
     scan_historical_wicks,
 )
+from freqtrade.wickcatch.history_store import (
+    MAX_BACKFILL_DAYS,
+    MIN_BACKFILL_DAYS,
+    VENUE_BINANCE,
+    VENUE_OKX,
+    DualVenueBackfillManager,
+    DualVenueHistoryStore,
+    history_db_path,
+)
 from freqtrade.wickcatch.ledger import WickLedgerReader, ledger_path_for_mode
 from freqtrade.wickcatch.telemetry import WS_CLOSE_RESYNC
 
@@ -78,6 +87,7 @@ class HistoryAnalyzeRequest(BaseModel):
     scope: Literal["batch", "single"] = "batch"
     wick_id: str | None = None
     symbol: list[str] | None = None
+    hours: int = Field(default=24, ge=1, le=720)
     min_z: float = Field(default=2.0, ge=0.5, le=20.0)
     min_dd: float = Field(default=0.0015, ge=0.0005, le=0.5)
     limit: int = Field(default=120, ge=1, le=500)
@@ -88,10 +98,45 @@ class HistoryBundleRequest(BaseModel):
     scope: Literal["batch", "single"] = "batch"
     wick_id: str | None = None
     symbol: list[str] | None = None
+    hours: int = Field(default=24, ge=1, le=720)
     min_z: float = Field(default=2.0, ge=0.5, le=20.0)
     min_dd: float = Field(default=0.0015, ge=0.0005, le=0.5)
     limit: int = Field(default=120, ge=1, le=500)
     question: str = Field(default="", max_length=500)
+
+
+class HistoryBackfillRequest(BaseModel):
+    days: int = Field(default=7, ge=MIN_BACKFILL_DAYS, le=MAX_BACKFILL_DAYS)
+    symbols: list[str] | None = None
+
+
+_HISTORY_STORES: dict[str, tuple[DualVenueHistoryStore, DualVenueBackfillManager]] = {}
+_HISTORY_STORES_LOCK = threading.Lock()
+
+
+def _history_store_and_backfiller(
+    config: Config,
+    rt: WickCatchRuntime | None,
+) -> tuple[DualVenueHistoryStore, DualVenueBackfillManager]:
+    if rt is not None and rt.history_store is not None:
+        key = str(rt.history_store.path.resolve())
+        with _HISTORY_STORES_LOCK:
+            pair = _HISTORY_STORES.get(key)
+            if pair is not None and pair[0] is rt.history_store:
+                return pair
+            mgr = DualVenueBackfillManager(rt.history_store)
+            _HISTORY_STORES[key] = (rt.history_store, mgr)
+            return rt.history_store, mgr
+    user_data = Path(config.get("user_data_dir") or "user_data")
+    path = history_db_path(user_data).resolve()
+    key = str(path)
+    with _HISTORY_STORES_LOCK:
+        pair = _HISTORY_STORES.get(key)
+        if pair is None:
+            store = DualVenueHistoryStore(path)
+            pair = (store, DualVenueBackfillManager(store))
+            _HISTORY_STORES[key] = pair
+        return pair
 
 
 _REF_OHLCV_CACHE: dict[str, tuple[float, dict[int, Bar1m]]] = {}
@@ -151,7 +196,10 @@ def _fetch_one_okx_symbol(sym: str, limit: int) -> tuple[str, dict[int, Bar1m] |
 
 
 def _fetch_okx_ref_bars_cached(
-    symbols: list[str], limit: int = 300
+    symbols: list[str],
+    limit: int = 300,
+    *,
+    store: DualVenueHistoryStore | None = None,
 ) -> tuple[dict[str, dict[int, Bar1m]], int]:
     """Fast concurrent pooled OKX 1m candle lookup with TTL cache and failure backoff."""
     global _REF_CACHE_GEN
@@ -182,6 +230,11 @@ def _fetch_okx_ref_bars_cached(
                 _REF_FAIL_UNTIL.pop(sym, None)
                 out[sym] = indexed
                 fetched_any = True
+                if store is not None and indexed:
+                    try:
+                        store.upsert_bars(VENUE_OKX, sym, indexed.values())
+                    except Exception:
+                        logger.debug("Failed persisting OKX 1m bars for %s", sym)
             else:
                 _REF_FAIL_UNTIL[sym] = time.monotonic() + _REF_FAIL_COOLDOWN_S
                 cached = _REF_OHLCV_CACHE.get(sym)
@@ -193,6 +246,47 @@ def _fetch_okx_ref_bars_cached(
     return out, gen
 
 
+def _merge_dual_venue_bars(
+    *,
+    store: DualVenueHistoryStore,
+    all_syms: list[str],
+    raw_bars: dict[str, list[dict[str, float | int]]],
+    ref_bars_live: dict[str, dict[int, Bar1m]],
+    since_ms: int,
+    include_okx: bool,
+) -> tuple[dict[str, list[Bar1m]], dict[str, dict[int, Bar1m]]]:
+    bars_by_sym: dict[str, list[Bar1m]] = {}
+    for sym in all_syms:
+        merged: list[Any] = []
+        persisted = store.load_bars(VENUE_BINANCE, sym, since_ms=since_ms)
+        if persisted:
+            merged.extend(persisted)
+        mem_rows = raw_bars.get(sym)
+        if mem_rows:
+            merged.extend(
+                r for r in mem_rows if int(r.get("ts_ms", 0)) >= since_ms or not persisted
+            )
+        coerced = coerce_bars(merged)
+        if coerced:
+            bars_by_sym[sym] = coerced
+
+    ref_bars: dict[str, dict[int, Bar1m]] = {}
+    if include_okx and bars_by_sym:
+        live_map = ref_bars_live
+        if not live_map:
+            live_map, _ = _fetch_okx_ref_bars_cached(list(bars_by_sym.keys()), store=store)
+        for sym in bars_by_sym:
+            idx_map: dict[int, Bar1m] = {
+                b.ts_ms: b for b in store.load_bars(VENUE_OKX, sym, since_ms=since_ms)
+            }
+            for ts_key, b in (live_map.get(sym) or {}).items():
+                if ts_key >= since_ms or not idx_map:
+                    idx_map[ts_key] = b
+            if idx_map:
+                ref_bars[sym] = idx_map
+    return bars_by_sym, ref_bars
+
+
 def _scan_history_for_request(
     *,
     config: Config,
@@ -201,55 +295,71 @@ def _scan_history_for_request(
     min_z: float,
     min_dd: float,
     limit: int,
+    hours: int = 24,
     include_okx: bool = True,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     rt = _runtime_from_rpc(rpc)
+    store, backfiller = _history_store_and_backfiller(config, rt)
+    clamped_hours = max(1, min(720, int(hours)))
+    since_ms = int(time.time() * 1000) - clamped_hours * 3_600_000
     sym_filter = tuple(sorted(set(symbols))) if symbols else ()
     watermarks = (
         rt.recent_bar_watermarks()
         if (rt is not None and hasattr(rt, "recent_bar_watermarks"))
         else None
     )
-    target_syms = (
-        [s for s in (sym_filter or [w[0] for w in watermarks])]
-        if watermarks is not None
-        else list(sym_filter)
+    cfg_whitelist = tuple(config.get("exchange", {}).get("pair_whitelist") or ())
+    target_syms = list(
+        sym_filter
+        or (tuple(w[0] for w in watermarks) if watermarks else ())
+        or cfg_whitelist
     )
-    ref_bars, okx_gen = (
-        _fetch_okx_ref_bars_cached(target_syms)
+    ref_bars_live, okx_gen = (
+        _fetch_okx_ref_bars_cached(target_syms, store=store)
         if (include_okx and target_syms)
         else ({}, 0)
     )
-    cache_key: tuple[Any, ...] | None = None
-    if watermarks is not None:
-        cache_key = (
-            getattr(rt, "run_id", None) or id(rt),
-            watermarks,
-            okx_gen if include_okx else -1,
-            sym_filter,
-            round(min_z, 4),
-            round(min_dd, 6),
-            int(limit),
-            bool(include_okx),
-        )
-        with _HISTORY_SCAN_LOCK:
-            cached = _HISTORY_SCAN_CACHE.get(cache_key)
-            if cached is not None:
-                _HISTORY_SCAN_CACHE.move_to_end(cache_key)
-                return {
-                    **cached,
-                    "cache_hit": True,
-                    "scan_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                }
+    store_gen = store.generation
+    cache_key: tuple[Any, ...] = (
+        getattr(rt, "run_id", None) or id(rt),
+        watermarks,
+        str(store.path),
+        store_gen,
+        okx_gen if include_okx else -1,
+        sym_filter,
+        clamped_hours,
+        round(min_z, 4),
+        round(min_dd, 6),
+        int(limit),
+        bool(include_okx),
+    )
+    with _HISTORY_SCAN_LOCK:
+        cached = _HISTORY_SCAN_CACHE.get(cache_key)
+        if cached is not None:
+            _HISTORY_SCAN_CACHE.move_to_end(cache_key)
+            return {
+                **cached,
+                "backfill": backfiller.status().to_dict(),
+                "cache_hit": True,
+                "scan_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
 
     raw_bars = rt.get_recent_bars() if rt is not None else {}
     if sym_filter:
         sym_set = set(sym_filter)
         raw_bars = {s: rows for s, rows in raw_bars.items() if s in sym_set}
-    bars_by_sym = {s: coerce_bars(rows) for s, rows in raw_bars.items() if rows}
-    if include_okx and bars_by_sym and not ref_bars:
-        ref_bars, okx_gen = _fetch_okx_ref_bars_cached(list(bars_by_sym.keys()))
+
+    all_syms = sorted(set(target_syms) | set(raw_bars.keys()))
+    bars_by_sym, ref_bars = _merge_dual_venue_bars(
+        store=store,
+        all_syms=all_syms,
+        raw_bars=raw_bars,
+        ref_bars_live=ref_bars_live,
+        since_ms=since_ms,
+        include_okx=include_okx,
+    )
+
     cfg = rt.cfg if rt is not None else None
     scanned = scan_historical_wicks(
         bars_by_sym,
@@ -259,11 +369,15 @@ def _scan_history_for_request(
         limit=limit,
         **({"cfg": cfg} if cfg is not None else {}),
     )
+    coverage = store.coverage_summary(all_syms)
     result = {
         **scanned,
+        "hours": clamped_hours,
         "symbols_scanned": sorted(bars_by_sym.keys()),
         "bars_per_symbol": {s: len(v) for s, v in bars_by_sym.items()},
         "okx_aligned": bool(ref_bars),
+        "coverage": coverage,
+        "backfill": backfiller.status().to_dict(),
         "generated_at_ms": int(time.time() * 1000),
         "cache_hit": False,
         "scan_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -590,6 +704,7 @@ def post_replays(body: EpisodeFilterBody, config: Config = Depends(get_config)) 
 @router.get("/history/wicks")
 async def get_history_wicks(
     symbol: list[str] | None = Query(default=None),
+    hours: int = Query(default=24, ge=1, le=720),
     min_z: float = Query(default=2.0, ge=0.5, le=20.0),
     min_dd: float = Query(default=0.0015, ge=0.0005, le=0.5),
     limit: int = Query(default=120, ge=1, le=500),
@@ -601,11 +716,48 @@ async def get_history_wicks(
         config=config,
         rpc=rpc,
         symbols=symbol,
+        hours=hours,
         min_z=min_z,
         min_dd=min_dd,
         limit=limit,
         include_okx=True,
     )
+
+
+@router.get("/history/coverage")
+def get_history_coverage(config: Config = Depends(get_config)) -> dict[str, Any]:
+    rpc = get_rpc_optional()
+    rt = _runtime_from_rpc(rpc)
+    store, backfiller = _history_store_and_backfiller(config, rt)
+    syms = list(
+        (rt.whitelist if rt is not None and rt.whitelist else ())
+        or (config.get("exchange", {}).get("pair_whitelist") or ())
+    )
+    return {
+        "coverage": store.coverage_summary(syms),
+        "backfill": backfiller.status().to_dict(),
+    }
+
+
+@router.post("/history/backfill")
+def post_history_backfill(
+    body: HistoryBackfillRequest,
+    config: Config = Depends(get_config),
+) -> dict[str, Any]:
+    rpc = get_rpc_optional()
+    rt = _runtime_from_rpc(rpc)
+    store, backfiller = _history_store_and_backfiller(config, rt)
+    syms = list(
+        body.symbols
+        or (rt.whitelist if rt is not None and rt.whitelist else ())
+        or (config.get("exchange", {}).get("pair_whitelist") or ())
+    )
+    started, status = backfiller.start(syms, days=body.days)
+    return {
+        "started": started,
+        "backfill": status.to_dict(),
+        "coverage": store.coverage_summary(syms),
+    }
 
 
 @router.post("/history/llm-bundle")
@@ -619,6 +771,7 @@ async def post_history_llm_bundle(
         config=config,
         rpc=rpc,
         symbols=body.symbol,
+        hours=body.hours,
         min_z=body.min_z,
         min_dd=body.min_dd,
         limit=body.limit,
@@ -644,6 +797,7 @@ async def post_history_analyze(
         config=config,
         rpc=rpc,
         symbols=body.symbol,
+        hours=body.hours,
         min_z=body.min_z,
         min_dd=body.min_dd,
         limit=body.limit,

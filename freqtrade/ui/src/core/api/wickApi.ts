@@ -11,6 +11,8 @@ import type {
   WickEventsPage,
   WickHaltRequest,
   WickHaltResponse,
+  WickHistoryBackfillStatus,
+  WickHistoryCoverage,
   WickHistoryResponse,
   WickLlmAnalysis,
   WickLlmBundleResponse,
@@ -100,17 +102,46 @@ export const wickApi = {
 
   getHistoryWicks: (
     botId: string,
-    params: { symbol?: string[]; min_z?: number; min_dd?: number; limit?: number } = {},
+    params: {
+      symbol?: string[];
+      hours?: number;
+      min_z?: number;
+      min_dd?: number;
+      limit?: number;
+    } = {},
     opts?: RequestOpts,
   ) =>
     botFetch<WickHistoryResponse>(botId, '/wick/history/wicks', {
       query: {
         symbol: params.symbol,
+        ...(params.hours !== undefined ? { hours: params.hours } : {}),
         min_z: params.min_z,
         min_dd: params.min_dd,
         limit: params.limit,
       },
       timeoutMs: 30_000,
+      ...opts,
+    }),
+
+  getHistoryCoverage: (botId: string, opts?: RequestOpts) =>
+    botFetch<{ coverage: WickHistoryCoverage; backfill: WickHistoryBackfillStatus }>(
+      botId,
+      '/wick/history/coverage',
+      opts,
+    ),
+
+  triggerHistoryBackfill: (
+    botId: string,
+    payload: { days?: number; symbols?: string[] } = {},
+    opts?: RequestOpts,
+  ) =>
+    botFetch<{
+      started: boolean;
+      backfill: WickHistoryBackfillStatus;
+      coverage: WickHistoryCoverage;
+    }>(botId, '/wick/history/backfill', {
+      method: 'POST',
+      body: payload,
       ...opts,
     }),
 
@@ -120,6 +151,7 @@ export const wickApi = {
       scope: 'batch' | 'single';
       wick_id?: string;
       symbol?: string[];
+      hours?: number;
       min_z?: number;
       min_dd?: number;
       limit?: number;
@@ -146,6 +178,7 @@ export const wickApi = {
       scope: 'batch' | 'single';
       wick_id?: string;
       symbol?: string[];
+      hours?: number;
       min_z?: number;
       min_dd?: number;
       limit?: number;

@@ -271,6 +271,18 @@ export interface WickSymbolRow {
   last_episode_ts_ms: number | null;
 }
 
+export interface WickShadowSettlerSummary {
+  enabled: boolean;
+  horizon_bars: number;
+  graduation_stage: 'WARMING_Z' | 'COLLECTING_SHADOW_LABELS' | 'GRADUATED';
+  graduated_tiers: number[];
+  fills_total: number;
+  active_count: number;
+  settled_total: number;
+  settled_rebound: number;
+  settled_adverse: number;
+}
+
 export interface WickStatus {
   mode: WickMode;
   execution_policy?: WickExecutionPolicy;
@@ -279,6 +291,7 @@ export interface WickStatus {
   head_seq: number;
   halted_reason: string | null;
   manual_approval_required: boolean;
+  shadow_settler?: WickShadowSettlerSummary;
   symbols: WickSymbolRow[];
 }
 
@@ -458,12 +471,44 @@ export interface WickHistorySummary {
   by_symbol: Record<string, number>;
 }
 
+export interface WickHistoryCoverage {
+  db_path: string;
+  generation: number;
+  total_binance_bars: number;
+  total_okx_bars: number;
+  min_coverage_hours: number;
+  symbols: Record<
+    string,
+    {
+      binance_bars: number;
+      okx_bars: number;
+      binance_hours: number;
+      okx_hours: number;
+      aligned_ratio: number;
+    }
+  >;
+}
+
+export interface WickHistoryBackfillStatus {
+  state: 'idle' | 'running' | 'completed' | 'failed';
+  days: number;
+  symbols: string[];
+  fetched_binance: number;
+  fetched_okx: number;
+  started_ms: number | null;
+  finished_ms: number | null;
+  error: string | null;
+}
+
 export interface WickHistoryResponse {
   summary: WickHistorySummary;
   items: WickHistoryItem[];
+  hours?: number;
   symbols_scanned: string[];
   bars_per_symbol: Record<string, number>;
   okx_aligned: boolean;
+  coverage?: WickHistoryCoverage;
+  backfill?: WickHistoryBackfillStatus;
   generated_at_ms: number;
 }
 

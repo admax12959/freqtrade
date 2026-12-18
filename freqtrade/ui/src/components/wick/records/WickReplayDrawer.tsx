@@ -93,6 +93,7 @@ export function WickReplayDrawer({
         yAxis: item.shadow_entry_price,
         lineStyle: { color: '#339af0', type: 'dashed' },
         label: {
+          position: 'insideEndBottom',
           formatter: t('records.history.mark.entry', { price: fmtPrice(item.shadow_entry_price) }),
         },
       },
@@ -100,6 +101,7 @@ export function WickReplayDrawer({
         yAxis: item.shadow_target_price,
         lineStyle: { color: '#20c997', type: 'dashed' },
         label: {
+          position: 'insideEndTop',
           formatter: t('records.history.mark.target', { price: fmtPrice(item.shadow_target_price) }),
         },
       },
@@ -108,20 +110,24 @@ export function WickReplayDrawer({
       markLines.push({
         xAxis: labels[wickIdx],
         lineStyle: { color: '#fd7e14', type: 'dotted' },
-        label: { formatter: t('records.history.mark.wick') },
+        label: { position: 'insideEndTop', formatter: t('records.history.mark.wick') },
       });
     }
     if (exitIdx >= 0) {
+      const adjacentToWick = wickIdx >= 0 && Math.abs(exitIdx - wickIdx) <= 2;
       markLines.push({
         xAxis: labels[exitIdx],
         lineStyle: { color: '#20c997', type: 'dotted' },
-        label: { formatter: t('records.history.mark.exit') },
+        label: {
+          position: adjacentToWick ? 'insideMiddleTop' : 'insideEndTop',
+          formatter: t('records.history.mark.exit'),
+        },
       });
     }
 
     return {
       animation: false,
-      grid: { left: 64, right: 20, top: 28, bottom: 28 },
+      grid: { left: 64, right: 24, top: 36, bottom: 28 },
       tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
       xAxis: { type: 'category', data: labels, boundaryGap: true },
       yAxis: { type: 'value', scale: true },
@@ -209,7 +215,7 @@ export function WickReplayDrawer({
         item ? (
           <Group gap="sm" wrap="nowrap">
             <Text fw={600}>{t('records.history.drawerTitle', { symbol: item.symbol })}</Text>
-            <Group gap={2} wrap="nowrap" aria-keyshortcuts="ArrowLeft ArrowRight">
+            <Group gap={6} wrap="nowrap" aria-keyshortcuts="ArrowLeft ArrowRight">
               <ActionIcon
                 variant="subtle"
                 size="sm"
@@ -264,8 +270,14 @@ export function WickReplayDrawer({
                   defaultValue: item.shadow_exit_reason,
                 }),
                 pnl: `${item.shadow_pnl_bps >= 0 ? '+' : ''}${item.shadow_pnl_bps.toFixed(1)}`,
-                maxReb: fmtPercent(item.max_rebound_pct, 2),
-                maxAdv: fmtPercent(item.max_adverse_pct, 2),
+                maxReb: fmtPercent(
+                  Math.abs(item.max_rebound_pct) < 1e-6 ? 0 : item.max_rebound_pct,
+                  2,
+                ),
+                maxAdv: fmtPercent(
+                  Math.abs(item.max_adverse_pct) < 1e-6 ? 0 : item.max_adverse_pct,
+                  2,
+                ),
               })}
             </Text>
           </Box>

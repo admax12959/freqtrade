@@ -42,7 +42,14 @@ export const WickSpikeTape = memo(function WickSpikeTape() {
           aria-labelledby={captionId}
           style={{ ...NUM, overflow: 'auto', maxHeight: 420 }}
         >
-          <Table verticalSpacing={4} withRowBorders stickyHeader aria-labelledby={captionId}>
+          <Table
+            miw={680}
+            verticalSpacing={4}
+            withRowBorders
+            stickyHeader
+            aria-labelledby={captionId}
+            style={{ whiteSpace: 'nowrap' }}
+          >
             <Table.Thead>
               <Table.Tr>
                 <Table.Th scope="col">{t('inspector.spikeTape.columns.time')}</Table.Th>

@@ -7,6 +7,7 @@ export interface EChartBoxProps {
   height?: number | string;
   resetZoomKey?: string;
   onAxisHoverIndex?: (dataIndex: number | null) => void;
+  onPointClick?: (params: unknown) => void;
   onMouseLeave?: () => void;
 }
 
@@ -19,6 +20,7 @@ export function EChartBox({
   height = 360,
   resetZoomKey,
   onAxisHoverIndex,
+  onPointClick,
   onMouseLeave,
 }: EChartBoxProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -28,6 +30,8 @@ export function EChartBox({
   const colorScheme = useComputedColorScheme('dark', { getInitialValueInEffect: true });
   const hoverCbRef = useRef(onAxisHoverIndex);
   hoverCbRef.current = onAxisHoverIndex;
+  const clickCbRef = useRef(onPointClick);
+  clickCbRef.current = onPointClick;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -52,8 +56,13 @@ export function EChartBox({
       hoverCbRef.current?.(null);
     };
 
+    const handleClick = (params: unknown) => {
+      clickCbRef.current?.(params);
+    };
+
     instance.on('updateAxisPointer', handleAxisPointer);
     instance.on('globalout', handleGlobalOut);
+    instance.on('click', handleClick);
 
     const observer =
       typeof ResizeObserver !== 'undefined'
@@ -67,6 +76,7 @@ export function EChartBox({
       observer?.disconnect();
       instance.off('updateAxisPointer', handleAxisPointer);
       instance.off('globalout', handleGlobalOut);
+      instance.off('click', handleClick);
       instance.dispose();
       chartRef.current = null;
     };

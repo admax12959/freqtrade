@@ -185,6 +185,15 @@ export interface WickPortfolioBudget {
   position: number;
 }
 
+export interface WickBasketCoin {
+  symbol: string;
+  pair: string;
+  price: number;
+  dd: number;
+  change_1m: number;
+  dropping: boolean;
+}
+
 export interface WickHeartbeat {
   kind: 'hb';
   ts_ms: number;
@@ -202,6 +211,7 @@ export interface WickHeartbeat {
     ref_stale: boolean;
   };
   portfolio_budget: WickPortfolioBudget;
+  basket_coins?: WickBasketCoin[];
 }
 
 /** Lossless, ledger-ordered. `seq` is the global ledger seq. */
@@ -392,4 +402,92 @@ export interface WickReplayResult {
   identical: number;
   diverged: number;
   first_diverged_episode_id: string | null;
+}
+
+export interface WickHistoryItem {
+  id: string;
+  symbol: string;
+  ts_ms: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  drawdown: number;
+  sigma_mad: number;
+  z_score: number;
+  rebound_in_bar: number;
+  ref_drawdown: number | null;
+  ref_source: string;
+  rho_venue: number | null;
+  basket_breadth: number;
+  regime: WickRegime;
+  reason_code: string;
+  touched_tier1: boolean;
+  tier1_price: number;
+  shadow_entry_price: number;
+  shadow_hard_stop_price: number;
+  shadow_target_price: number;
+  recovery_half_life_s: number | null;
+  end_recovery_ratio: number;
+  shadow_exit_reason: string;
+  shadow_exit_price: number;
+  shadow_exit_offset_s: number;
+  shadow_exit_bar_ts_ms: number;
+  shadow_pnl_bps: number;
+  max_rebound_pct: number;
+  max_adverse_pct: number;
+  /** [ts_ms, open, high, low, close, volume] */
+  candles: Array<[number, number, number, number, number, number]>;
+}
+
+export interface WickHistoryHourBucket {
+  hour: number;
+  ISOLATED_WICK: number;
+  MARKET_PANIC_LIQUIDITY: number;
+  ADVERSE_TREND_REGIME: number;
+}
+
+export interface WickHistorySummary {
+  total_wicks: number;
+  regime_counts: Record<WickRegime, number>;
+  touched_tier1_count: number;
+  shadow_win_rate: number | null;
+  avg_shadow_pnl_bps: number | null;
+  median_recovery_half_life_s: number | null;
+  by_hour_utc: WickHistoryHourBucket[];
+  by_symbol: Record<string, number>;
+}
+
+export interface WickHistoryResponse {
+  summary: WickHistorySummary;
+  items: WickHistoryItem[];
+  symbols_scanned: string[];
+  bars_per_symbol: Record<string, number>;
+  okx_aligned: boolean;
+  generated_at_ms: number;
+}
+
+export interface WickLlmAnalysis {
+  analysis_id: string;
+  ts_ms: number;
+  provider_name: string;
+  base_url?: string;
+  model: string;
+  latency_ms?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  scope?: 'batch' | 'single';
+  wick_count?: number;
+  question?: string | null;
+  headline: string;
+  regime_audit: string;
+  risk_warnings: string[];
+  parameter_suggestions: string[];
+  beginner_takeaway: string;
+  raw_text?: string;
+}
+
+export interface WickLlmBundleResponse {
+  json_bundle: Record<string, unknown>;
+  markdown_dossier: string;
 }

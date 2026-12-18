@@ -11,6 +11,9 @@ import type {
   WickEventsPage,
   WickHaltRequest,
   WickHaltResponse,
+  WickHistoryResponse,
+  WickLlmAnalysis,
+  WickLlmBundleResponse,
   WickReplayRequest,
   WickReplayResult,
   WickSnapshotFrame,
@@ -92,6 +95,68 @@ export const wickApi = {
       method: 'POST',
       body: payload,
       timeoutMs: 120_000,
+      ...opts,
+    }),
+
+  getHistoryWicks: (
+    botId: string,
+    params: { symbol?: string[]; min_z?: number; min_dd?: number; limit?: number } = {},
+    opts?: RequestOpts,
+  ) =>
+    botFetch<WickHistoryResponse>(botId, '/wick/history/wicks', {
+      query: {
+        symbol: params.symbol,
+        min_z: params.min_z,
+        min_dd: params.min_dd,
+        limit: params.limit,
+      },
+      timeoutMs: 30_000,
+      ...opts,
+    }),
+
+  analyzeHistory: (
+    botId: string,
+    payload: {
+      scope: 'batch' | 'single';
+      wick_id?: string;
+      symbol?: string[];
+      min_z?: number;
+      min_dd?: number;
+      limit?: number;
+      question?: string;
+    },
+    opts?: RequestOpts,
+  ) =>
+    botFetch<WickLlmAnalysis>(botId, '/wick/history/analyze', {
+      method: 'POST',
+      body: payload,
+      timeoutMs: 60_000,
+      ...opts,
+    }),
+
+  listHistoryAnalyses: (botId: string, limit = 20, opts?: RequestOpts) =>
+    botFetch<{ items: WickLlmAnalysis[] }>(botId, '/wick/history/analyses', {
+      query: { limit },
+      ...opts,
+    }),
+
+  getHistoryLlmBundle: (
+    botId: string,
+    payload: {
+      scope: 'batch' | 'single';
+      wick_id?: string;
+      symbol?: string[];
+      min_z?: number;
+      min_dd?: number;
+      limit?: number;
+      question?: string;
+    },
+    opts?: RequestOpts,
+  ) =>
+    botFetch<WickLlmBundleResponse>(botId, '/wick/history/llm-bundle', {
+      method: 'POST',
+      body: payload,
+      timeoutMs: 30_000,
       ...opts,
     }),
 };

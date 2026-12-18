@@ -189,6 +189,7 @@ class WickCatchRuntime:
         self._last_resting_by_sym: dict[str, float] = {}
         self._last_position_by_sym: dict[str, float] = {}
         self._last_pending_by_sym: dict[str, float] = {}
+        self._recent_bars: dict[str, list[dict[str, float | int]]] = {}
 
         user_data = Path(config.get("user_data_dir") or "user_data")
         db_path = ledger_path or ledger_path_for_mode(user_data, self.mode)
@@ -789,11 +790,51 @@ class WickCatchRuntime:
                     return "wick_target"
             return None
 
+    def update_recent_bars(self, symbol: str, bars: list[dict[str, float | int]]) -> None:
+        """Store up to 1440 recent 1m OHLCV bars per symbol for historical wick visualization."""
+        with self._lock:
+            self._recent_bars[symbol] = bars[-1440:]
+
+    def get_recent_bars(self) -> dict[str, list[dict[str, float | int]]]:
+        with self._lock:
+            return {sym: list(rows) for sym, rows in self._recent_bars.items()}
+
+    def record_llm_analysis(self, record: dict[str, Any]) -> int:
+        """Persist a completed post-hoc LLM analysis record in the ledger."""
+        return self._record_event(
+            int(record.get("ts_ms") or time.time() * 1000),
+            None,
+            "METRIC",
+            {"kind": "wick_llm_review", **record},
+        )
+
     def build_heartbeat(self) -> dict[str, Any]:
         mono = time.monotonic()
         snap = self.feeds.snapshot
         own_age = snap.own_age_ms(mono)
         ref_age = snap.ref_age_ms(mono)
+        basket_coins = [
+            {
+                "symbol": sym.split("/")[0],
+                "pair": sym,
+                "price": tick.price,
+                "dd": tick.intrabar_drawdown,
+                "change_1m": (
+                    (tick.price - tick.candle_open) / tick.candle_open
+                    if (tick.candle_open is not None and tick.candle_open > 0.0)
+                    else 0.0
+                ),
+                "dropping": bool(
+                    tick.intrabar_drawdown >= 0.002
+                    or (
+                        tick.candle_open is not None
+                        and tick.candle_open > 0.0
+                        and tick.price < tick.candle_open * 0.999
+                    )
+                ),
+            }
+            for sym, tick in sorted(snap.ref.items())
+        ]
         with self._lock:
             lag = (
                 None
@@ -825,6 +866,7 @@ class WickCatchRuntime:
                 "resting": res.resting_notional * self.cfg.tail_loss,
                 "position": res.position_notional * self.cfg.tail_loss,
             },
+            "basket_coins": basket_coins,
         }
 
     def build_status(
@@ -1249,6 +1291,23 @@ class WickCatchStrategy(IStrategy):
                 close = float(last["close"])
                 ref_prices[pair] = close
                 last_open_ms = int(last["date"].timestamp() * 1000)
+                cached = self.runtime._recent_bars.get(pair)
+                if not cached or int(cached[-1]["ts_ms"]) < last_open_ms:
+                    hist_df = df.iloc[-1440:]
+                    self.runtime.update_recent_bars(
+                        pair,
+                        [
+                            {
+                                "ts_ms": int(r["date"].timestamp() * 1000),
+                                "open": float(r["open"]),
+                                "high": float(r["high"]),
+                                "low": float(r["low"]),
+                                "close": float(r["close"]),
+                                "volume": float(r.get("volume", 0.0)),
+                            }
+                            for _, r in hist_df.iterrows()
+                        ],
+                    )
                 # get_pair_dataframe returns completed candles only (date = candle open);
                 # next candle is due at last_open_ms + 2 * bar_ms.
                 overdue_ms = max(0.0, float(now_ms - (last_open_ms + 2 * bar_ms)))

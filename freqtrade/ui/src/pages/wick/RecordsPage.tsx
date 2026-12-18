@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'react';
-import { Stack, Text, Title } from '@mantine/core';
+import { Divider, Stack, Text, Title } from '@mantine/core';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { EpisodeDrawer } from '@/components/wick/records/EpisodeDrawer';
 import { EpisodeFilters } from '@/components/wick/records/EpisodeFilters';
 import { EpisodeTable } from '@/components/wick/records/EpisodeTable';
 import { ExportReplayBar } from '@/components/wick/records/ExportReplayBar';
+import { WickHistoryView } from '@/components/wick/records/WickHistoryView';
 import {
   buildFilter,
   DEFAULT_SYMBOLS,
@@ -63,8 +64,11 @@ export function RecordsPage() {
   }
 
   return (
-    <Stack gap="md">
-      <Title order={3}>{t('records.title')}</Title>
+    <Stack gap="lg">
+      <Title order={3}>{t('records.tabs.history')}</Title>
+      <WickHistoryView botId={botId} />
+      <Divider />
+      <Title order={4}>{t('records.title')}</Title>
       <EpisodeFilters
         draft={draft}
         onDraftChange={setDraft}

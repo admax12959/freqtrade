@@ -8,6 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { HaltControl } from '@/components/wick/HaltControl';
 import { ModeBadge } from '@/components/wick/ModeBadge';
 import { WickBannerView } from '@/components/wick/WickBannerView';
+import { WickHistoryView } from '@/components/wick/records/WickHistoryView';
 import { approvalsApi } from '@/core/api/approvalsApi';
 import { resetOptimisticEpochsForTest } from '@/core/api/optimistic';
 import type { PendingApprovalSignal } from '@/core/api/types';
@@ -577,6 +578,101 @@ describe('Observe-only banner and beginner real-time Wick Radar UI', () => {
     expect(screen.getByTestId('wick-activity-badge')).toHaveTextContent('全市场恐慌急跌');
     expect(screen.getByTestId('wick-plain-summary')).toHaveTextContent('只观测模式');
     expect(screen.getByTestId('wick-radar-strip')).toHaveTextContent('11 / 15');
+    expect(screen.getByTestId('wick-price-ruler')).toHaveTextContent('接针距离直观标尺');
+    expect(screen.getByTestId('wick-breadth-heatmap')).toBeInTheDocument();
     expect(screen.getByTestId('wick-spike-tape')).toHaveTextContent('BTC/USDT');
+  });
+
+  it('renders historical wick visualization and invokes local LLM post-hoc analyst', async () => {
+    vi.spyOn(wickApi, 'getHistoryWicks').mockResolvedValue({
+      summary: {
+        total_wicks: 1,
+        regime_counts: {
+          ISOLATED_WICK: 0,
+          MARKET_PANIC_LIQUIDITY: 1,
+          ADVERSE_TREND_REGIME: 0,
+        },
+        touched_tier1_count: 1,
+        shadow_win_rate: 1.0,
+        avg_shadow_pnl_bps: 42.5,
+        median_recovery_half_life_s: 240,
+        by_hour_utc: Array.from({ length: 24 }, (_, hour) => ({
+          hour,
+          ISOLATED_WICK: 0,
+          MARKET_PANIC_LIQUIDITY: hour === 7 ? 1 : 0,
+          ADVERSE_TREND_REGIME: 0,
+        })),
+        by_symbol: { 'BTC/USDT': 1 },
+      },
+      items: [
+        {
+          id: 'BTC/USDT:1797580000000',
+          symbol: 'BTC/USDT',
+          ts_ms: 1_797_580_000_000,
+          open: 45_000,
+          high: 45_050,
+          low: 44_100,
+          close: 44_700,
+          drawdown: 0.02,
+          sigma_mad: 0.001,
+          z_score: 20.0,
+          rebound_in_bar: 0.66,
+          ref_drawdown: 0.019,
+          ref_source: 'okx',
+          rho_venue: 0.95,
+          basket_breadth: 0.8,
+          regime: 'MARKET_PANIC_LIQUIDITY',
+          reason_code: 'MARKET_WIDE_PANIC',
+          touched_tier1: true,
+          tier1_price: 44_550,
+          shadow_entry_price: 44_550,
+          shadow_hard_stop_price: 37_867.5,
+          shadow_target_price: 44_775,
+          recovery_half_life_s: 240,
+          end_recovery_ratio: 0.85,
+          shadow_exit_reason: 'wick_target',
+          shadow_exit_price: 44_775,
+          shadow_exit_offset_s: 240,
+          shadow_exit_bar_ts_ms: 1_797_580_240_000,
+          shadow_pnl_bps: 42.5,
+          max_rebound_pct: 0.012,
+          max_adverse_pct: 0.004,
+          candles: [[1_797_580_000_000, 45_000, 45_050, 44_100, 44_700, 100]],
+        },
+      ],
+      symbols_scanned: ['BTC/USDT'],
+      bars_per_symbol: { 'BTC/USDT': 500 },
+      okx_aligned: true,
+      generated_at_ms: 1_797_580_500_000,
+    });
+    vi.spyOn(wickApi, 'listHistoryAnalyses').mockResolvedValue({ items: [] });
+    const analyzeSpy = vi.spyOn(wickApi, 'analyzeHistory').mockResolvedValue({
+      analysis_id: 'llm-test-1',
+      ts_ms: 1_797_580_600_000,
+      provider_name: 'Colab Qwen 4 35B (llama.cpp 8001)',
+      model: 'himalaya-qwen4-35b-a3b-uncensored',
+      latency_ms: 910,
+      scope: 'batch',
+      wick_count: 1,
+      headline: '本轮插针属于全市场恐慌流动性溢价窗口',
+      regime_audit: '跨所同步率 95%，非孤立假针。',
+      risk_warnings: ['样本量偏小，需继续积累观测。'],
+      parameter_suggestions: ['维持 -15% 硬止损不变。'],
+      beginner_takeaway: '全市场一起急跌后的快速反弹更容易盈利。',
+    });
+
+    render(
+      <Wrapper>
+        <WickHistoryView botId="bot-1" />
+      </Wrapper>,
+    );
+
+    expect(await screen.findByTestId('wick-history-analytics')).toHaveTextContent('100.0%');
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId('wick-llm-run-btn'));
+    await waitFor(() => expect(analyzeSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByTestId('wick-llm-result')).toHaveTextContent(
+      '本轮插针属于全市场恐慌流动性溢价窗口',
+    );
   });
 });

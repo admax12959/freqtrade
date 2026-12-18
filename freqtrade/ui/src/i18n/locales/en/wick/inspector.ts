@@ -68,6 +68,22 @@ export const wickInspectorEn = {
     ladderDist: '-{{dist}} from spot',
     noData: '--',
   },
+  ruler: {
+    title: 'Visual wick-distance ruler (low to high)',
+    subtitle: 'Spot sits on the right; deeper drops move left toward the blue bid ladder lines',
+    tierLabel: 'Tier {{tier}}',
+    lowLabel: '1m low tip',
+    refLabel: 'OKX',
+    liveLabel: 'Binance spot',
+    highLabel: '1m high',
+    gapToTier1: '-{{dist}} to Tier 1',
+  },
+  heatmap: {
+    title: 'Live 15-coin market panic heatmap (OKX reference basket)',
+    subtitle: 'One red tile alone indicates an isolated wick; many red tiles together indicate a market-wide liquidation cascade',
+    waiting: 'Waiting for 15-coin reference basket feed',
+    summary: '{{dropping}} / {{total}} coins currently dipping',
+  },
   spikeTape: {
     title: 'Live wick spike radar log',
     caption: 'Detected spikes reaching >= 2.5x normal volatility or >= 0.5% 1m drop',

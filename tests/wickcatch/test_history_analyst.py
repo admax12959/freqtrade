@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -16,6 +18,7 @@ from freqtrade.wickcatch.history_analyst import (
     Bar1m,
     build_llm_analysis_bundle,
     parse_llm_review_payload,
+    run_posthoc_llm_analysis,
     scan_historical_wicks,
     strip_emojis,
 )
@@ -175,3 +178,82 @@ def test_bundle_export_and_ledger_llm_analysis_persistence(tmp_path: Path) -> No
         assert saved[0]["headline"] == "test headline"
     finally:
         rt.close()
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    activate_provider=st.booleans(),
+    headline=st.text(
+        alphabet=st.characters(blacklist_categories=("Cs",)),
+        min_size=1,
+        max_size=30,
+    ),
+)
+def test_pbt_posthoc_llm_analysis_uses_real_llm_store_runtime(
+    tmp_path_factory: pytest.TempPathFactory,
+    activate_provider: bool,
+    headline: str,
+) -> None:
+    """Bug-to-PBT regression (Fixes #23): real LLMStore resolution works active or fallback."""
+    tmp = tmp_path_factory.mktemp("llm_store_pbt")
+    cfg = {
+        "dry_run": False,
+        "user_data_dir": str(tmp),
+        "llm": {
+            "enabled": True,
+            "provider_name": "Local Qwen 8001",
+            "base_url": "http://127.0.0.1:8001/v1",
+            "model": "himalaya-qwen4-35b-a3b-uncensored",
+            "api_key": "",
+            "audit_db_path": str(tmp / "llm_audit.sqlite"),
+            "master_key_path": str(tmp / ".llm_master.key"),
+        },
+    }
+    from freqtrade.llm.manager import create_llm_store
+
+    store = create_llm_store(cfg)
+    provs = store.list_providers()
+    assert len(provs) == 1
+    if activate_provider:
+        store.activate_provider(provs[0].id)
+
+    bars = _synth_bars(n=80, spike_idx=35, spike_drop=0.018)
+    scanned = scan_historical_wicks({"BTC/USDT": bars}, min_dd=0.002, min_z=2.0)
+    bundle = build_llm_analysis_bundle(scan_result=scanned, scope="batch")
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "http://127.0.0.1:8001/v1/chat/completions"
+        payload = {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "headline": f"\U0001f680 {headline}",
+                                "regime_audit": "ok",
+                                "risk_warnings": ["w1"],
+                                "parameter_suggestions": ["s1"],
+                                "beginner_takeaway": "summary",
+                            },
+                            ensure_ascii=False,
+                        )
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+        }
+        return httpx.Response(200, json=payload)
+
+    res = asyncio.run(
+        run_posthoc_llm_analysis(
+            config=cfg,
+            bundle=bundle,
+            transport=httpx.MockTransport(_handler),
+        )
+    )
+    assert res["model"] == "himalaya-qwen4-35b-a3b-uncensored"
+    assert res["base_url"] == "http://127.0.0.1:8001/v1"
+    assert strip_emojis(res["headline"]) == res["headline"]
+    assert res["prompt_tokens"] == 100
+    assert res["completion_tokens"] == 50

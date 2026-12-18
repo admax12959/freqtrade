@@ -501,17 +501,19 @@ async def run_posthoc_llm_analysis(
     config: Config,
     bundle: dict[str, Any],
     question: str = "",
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Call Freqtrade's active LLM provider (e.g. 127.0.0.1:8001) for post-hoc wick analysis."""
     store = create_llm_store(config)
-    provider = store.get_active_provider()
+    provider = store.get_provider_runtime()
     if provider is None:
         providers = store.list_providers()
-        provider = providers[0] if providers else None
+        if providers:
+            provider = store.get_provider_runtime(providers[0].id)
     if provider is None:
         raise ValueError("未找到可用的 LLM Provider，请先在 LLM 页面或配置中绑定 127.0.0.1:8001。")
 
-    api_key = store.get_provider_api_key(provider.id) or ""
+    api_key = provider.api_key or ""
     policy = build_ssrf_policy(config)
     url = _chat_completions_url(provider.base_url)
     validate_url_static(url, policy)
@@ -550,9 +552,11 @@ async def run_posthoc_llm_analysis(
         headers["Authorization"] = f"Bearer {api_key}"
 
     t0 = time.perf_counter()
-    transport = PinnedAsyncHTTPTransport(policy, timeout=httpx.Timeout(45.0, connect=5.0))
+    active_transport = transport or PinnedAsyncHTTPTransport(
+        policy, timeout=httpx.Timeout(45.0, connect=5.0)
+    )
     async with httpx.AsyncClient(
-        transport=transport, timeout=httpx.Timeout(45.0, connect=5.0)
+        transport=active_transport, timeout=httpx.Timeout(45.0, connect=5.0)
     ) as client:
         resp = await client.post(url, json=req_body, headers=headers)
         resp.raise_for_status()

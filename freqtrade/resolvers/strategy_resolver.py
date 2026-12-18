@@ -295,6 +295,15 @@ class StrategyResolver(IResolver):
             kwargs={"config": config},
         )
 
+        if not strategy and strategy_name == "WickCatchStrategy":
+            from freqtrade.wickcatch.adapter_strategy import WickCatchStrategy
+
+            strategy = WickCatchStrategy(config)
+            strategy.__file__ = str(
+                Path(__file__).parent.parent.joinpath("wickcatch", "adapter_strategy.py").resolve()
+            )
+            strategy.__source__ = Path(strategy.__file__).read_text(encoding="utf-8")
+
         if strategy:
             return StrategyResolver.validate_strategy(strategy)
 

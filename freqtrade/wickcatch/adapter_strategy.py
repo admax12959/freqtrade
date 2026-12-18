@@ -37,14 +37,20 @@ import subprocess
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from pandas import DataFrame
-from wick_catch.engine import (
+
+from freqtrade.exchange import timeframe_to_msecs
+from freqtrade.persistence import Trade
+from freqtrade.strategy import IStrategy
+from freqtrade.wickcatch import mode_code
+from freqtrade.wickcatch.approval_bridge import ApprovalBridge
+from freqtrade.wickcatch.core.engine import (
     Admission,
     BudgetReservation,
     Decide,
@@ -63,15 +69,9 @@ from wick_catch.engine import (
     reconcile_slot,
     step,
 )
-from wick_catch.fsm import StrategyEvent, StrategyFSM, StrategyState
-from wick_catch.prob_model import HARD_STOP_LOSS, trailing_stop_pnl
-from wick_catch.replay import encode_event, to_jsonable
-
-from freqtrade.exchange import timeframe_to_msecs
-from freqtrade.persistence import Trade
-from freqtrade.strategy import IStrategy
-from freqtrade.wickcatch import mode_code
-from freqtrade.wickcatch.approval_bridge import ApprovalBridge
+from freqtrade.wickcatch.core.fsm import StrategyEvent, StrategyFSM, StrategyState
+from freqtrade.wickcatch.core.prob_model import HARD_STOP_LOSS, trailing_stop_pnl
+from freqtrade.wickcatch.core.replay import encode_event, to_jsonable
 from freqtrade.wickcatch.feeds import ReadOnlyFeedHub, is_feed_stale
 from freqtrade.wickcatch.ledger import LedgerOverflowError, WickLedger, ledger_path_for_mode
 from freqtrade.wickcatch.telemetry import TelemetryHub
@@ -90,9 +90,7 @@ PROTECTIVE_EXIT_REASONS = frozenset(
 
 def _engine_git_sha() -> str:
     try:
-        import wick_catch
-
-        root = Path(wick_catch.__file__).resolve().parent.parent
+        root = Path(__file__).resolve().parent.parent.parent
         out = subprocess.check_output(
             ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
             stderr=subprocess.DEVNULL,
@@ -103,23 +101,26 @@ def _engine_git_sha() -> str:
         return "unknown"
 
 
-@dataclass
 class _SlotRuntime:
-    fsm: StrategyFSM = field(default_factory=StrategyFSM)
-    fsm_since_ms: int = 0
-    fsm_reason: str | None = None
-    episode_id: str | None = None
-    intended_quote: bool = False
-    active_tier: int | None = None
-    active_limit_price: float | None = None
-    active_ref_price: float | None = None
-    entry_ts_ms: int | None = None
-    u_peak: float = 0.0
-    cooldown_until_ms: int = 0
-    last_bar_ts_ms: int = 0
-    last_episode_ts_ms: int | None = None
-    last_attribution: dict[str, Any] = field(
-        default_factory=lambda: {
+    """Mutable per-symbol runtime state (plain class avoids Python 3.13 @dataclass/sys.modules
+    lookup crash when ``IResolver`` loads this module without registering ``sys.modules``).
+    """
+
+    def __init__(self, fsm_since_ms: int = 0) -> None:
+        self.fsm: StrategyFSM = StrategyFSM()
+        self.fsm_since_ms: int = fsm_since_ms
+        self.fsm_reason: str | None = None
+        self.episode_id: str | None = None
+        self.intended_quote: bool = False
+        self.active_tier: int | None = None
+        self.active_limit_price: float | None = None
+        self.active_ref_price: float | None = None
+        self.entry_ts_ms: int | None = None
+        self.u_peak: float = 0.0
+        self.cooldown_until_ms: int = 0
+        self.last_bar_ts_ms: int = 0
+        self.last_episode_ts_ms: int | None = None
+        self.last_attribution: dict[str, Any] = {
             "status": "NONE",
             "remaining_s": None,
             "r_local": None,
@@ -130,7 +131,6 @@ class _SlotRuntime:
             "regime": None,
             "reason_code": None,
         }
-    )
 
 
 class WickCatchRuntime:
@@ -299,6 +299,11 @@ class WickCatchRuntime:
 
     def _halt_all(self, reason: str, now_ms: int) -> int:
         with self._lock:
+            already_halted = self.halted_reason == reason and all(
+                slot.fsm.state is StrategyState.HALTED for slot in self.slots.values()
+            )
+            if already_halted:
+                return self.ledger.head_seq
             self.halted_reason = reason
             for sym, slot in self.slots.items():
                 if slot.fsm.state is not StrategyState.HALTED:
@@ -973,8 +978,10 @@ class WickCatchStrategy(IStrategy):
         self.runtime: WickCatchRuntime | None = None
 
     def bot_start(self, **kwargs: Any) -> None:
+        from freqtrade.wickcatch.adapter_strategy import WickCatchRuntime as CanonicalRuntime
+
         mgr = self.dp.get_approval_manager() if self.dp is not None else None
-        self.runtime = WickCatchRuntime(
+        self.runtime = CanonicalRuntime(
             config=self.config,
             approval_manager=mgr,
             start_feeds=bool(self.config.get("wick_catch", {}).get("enable_ro_feeds", False)),

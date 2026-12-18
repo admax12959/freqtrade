@@ -21,8 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from wick_catch.engine import Admission, EngineConfig, EngineState, initial_state
-from wick_catch.replay import (
+from freqtrade.wickcatch.core.engine import Admission, EngineConfig, EngineState, initial_state
+from freqtrade.wickcatch.core.replay import (
     LEDGER_SCHEMA,
     SCHEMA_VERSION,
     LogRecord,

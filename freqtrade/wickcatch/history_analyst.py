@@ -496,6 +496,11 @@ def parse_llm_review_payload(raw_text: str) -> dict[str, Any]:
     }
 
 
+def _build_pinned_transport(config: Config) -> PinnedAsyncHTTPTransport:
+    """Construct the canonical SSRF-pinned transport (timeouts live on httpx.AsyncClient)."""
+    return PinnedAsyncHTTPTransport(build_ssrf_policy(config))
+
+
 async def run_posthoc_llm_analysis(
     *,
     config: Config,
@@ -552,9 +557,7 @@ async def run_posthoc_llm_analysis(
         headers["Authorization"] = f"Bearer {api_key}"
 
     t0 = time.perf_counter()
-    active_transport = transport or PinnedAsyncHTTPTransport(
-        policy, timeout=httpx.Timeout(45.0, connect=5.0)
-    )
+    active_transport = transport or _build_pinned_transport(config)
     async with httpx.AsyncClient(
         transport=active_transport, timeout=httpx.Timeout(45.0, connect=5.0)
     ) as client:

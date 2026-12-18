@@ -1,0 +1,48 @@
+export const wickShellEn = {
+  conn: {
+    live: 'Live',
+    stale: 'Delayed',
+    resyncing: 'Resyncing',
+    connecting: 'Connecting',
+    degraded_rest: 'Polling',
+    closed: 'Disconnected',
+  },
+  banner: {
+    engineBootTitle: 'Reconciling at startup',
+    engineBootBody: 'No quotes are placed until reconciliation completes.',
+    engineHaltTitle: 'Strategy has stopped new quotes',
+    engineHaltStale: 'Quote inputs stale: {{symbols}}',
+    engineHaltFeed: 'Own-venue market data is stale.',
+    engineHaltReason: 'Halt reason: {{reason}}',
+    engineHaltGeneric: 'Check the halt reason before resuming.',
+    refStaleTitle: 'Reference venue feed interrupted',
+    refStaleBody: 'Attribution learning is paused. Quoting is not affected.',
+    linkStaleTitle: 'Market data link interrupted',
+    linkStaleBody: 'Showing data from {{seconds}} seconds ago.',
+  },
+  halt: {
+    button: 'Stop new quotes',
+    resumeButton: 'Resume quoting',
+    haltTitle: 'Stop new quotes',
+    haltBody:
+      'All symbols stop placing new quotes now. Exit management for open positions continues. Resting orders are not cancelled.',
+    resumeTitle: 'Resume quoting',
+    resumeBody: 'Halt reason: {{reason}}. After resuming, the strategy reconciles first, then quotes through approval.',
+    resumeTyped: 'RESUME',
+    done: 'New quotes stopped',
+    resumed: 'Quoting resumed',
+    failed: 'Could not stop quotes. Check the service.',
+    resumeFailed: 'Could not resume. Check the service.',
+  },
+  confirm: {
+    failed: 'Action failed',
+    ok: 'Confirm',
+    cancel: 'Cancel',
+    typeToConfirm: 'Type {{text}} to confirm',
+    typedMismatch: 'Input does not match {{text}}',
+  },
+  guard: {
+    mode_unconfirmed: 'Mode is unconfirmed. Changes are disabled.',
+    link_not_live: 'Market data is not live. Changes are disabled.',
+  },
+} as const;

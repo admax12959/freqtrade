@@ -69,6 +69,19 @@ class NotificationEnvMode(StrEnum):
     LIVE = "实战模式"
 
 
+def resolve_disable_emoji(config: Mapping[str, Any] | None = None) -> bool:
+    """Single control point resolving notification emoji suppression (defaults to True)."""
+    if not isinstance(config, Mapping):
+        return True
+    if "disable_emoji" in config:
+        return bool(config["disable_emoji"])
+    for ch in ("discord", "telegram"):
+        ch_cfg = config.get(ch)
+        if isinstance(ch_cfg, Mapping) and "disable_emoji" in ch_cfg:
+            return bool(ch_cfg["disable_emoji"])
+    return True
+
+
 def resolve_notification_env_mode(
     config: Mapping[str, Any] | None = None,
 ) -> NotificationEnvMode:
@@ -540,7 +553,7 @@ class RetreatPlan:
 
 def _compute_retreat_math(
     *,
-    kind: Literal["entry", "exit"],
+    kind: Literal["entry", "exit", "cancel"],
     is_short: bool,
     ref_price: float | None,
     stoploss_price: float | None,
@@ -592,7 +605,7 @@ def _compute_retreat_math(
 
 def build_default_retreat_plan(
     *,
-    kind: Literal["entry", "exit"],
+    kind: Literal["entry", "exit", "cancel"],
     side: str,
     ref_price: float | None,
     stoploss_price: float | None,
@@ -695,7 +708,7 @@ class DecisionBriefPayload:
 
     strategy_name: str
     signal_id: str
-    kind: Literal["entry", "exit"]
+    kind: Literal["entry", "exit", "cancel"]
     pair: str
     side: str
     timeframe: str
@@ -746,7 +759,7 @@ def build_decision_brief(
     *,
     strategy_name: str,
     signal_id: str,
-    kind: Literal["entry", "exit"],
+    kind: Literal["entry", "exit", "cancel"],
     pair: str,
     side: str,
     timeframe: str,
@@ -884,7 +897,7 @@ def _normalize_metrics(raw_metrics: Any) -> list[BriefMetric]:
 
 
 def _normalize_sizing(
-    kind: Literal["entry", "exit"],
+    kind: Literal["entry", "exit", "cancel"],
     raw_sizing: Any,
     available_margin: float,
     stake_amount: float,
@@ -999,8 +1012,9 @@ def _coerce_brief_view(signal_or_brief: Any) -> dict[str, Any]:
         strategy_name = str(sig.get("strategy_name") or "")
 
     sig_id = str(sig.get("id") or sig.get("signal_id") or "SIG-0000")
-    kind: Literal["entry", "exit"] = (
-        "exit" if str(sig.get("kind") or "").lower() == "exit" else "entry"
+    raw_kind = str(sig.get("kind") or "").lower()
+    kind: Literal["entry", "exit", "cancel"] = (
+        "cancel" if raw_kind == "cancel" else ("exit" if raw_kind == "exit" else "entry")
     )
     pair = str(sig.get("pair") or "UNKNOWN")
     side_lower = str(sig.get("side") or "long").lower()
@@ -1099,6 +1113,8 @@ def _coerce_brief_view(signal_or_brief: Any) -> dict[str, Any]:
 def _direction_icon(kind: str, side_lower: str, *, disable_emoji: bool = True) -> str:
     if disable_emoji:
         return ""
+    if kind == "cancel":
+        return "\N{LARGE ORANGE CIRCLE} "
     if kind == "exit":
         return "\N{LARGE YELLOW CIRCLE} "
     return "\N{LARGE RED CIRCLE} " if side_lower == "short" else "\N{LARGE GREEN CIRCLE} "
@@ -1204,7 +1220,11 @@ def format_pentagon_brief_sections(
     retreat: RetreatPlan = v["retreat_plan"]
     icon = _direction_icon(v["kind"], v["side_lower"], disable_emoji=disable_emoji)
 
-    if v["kind"] == "exit":
+    if v["kind"] == "cancel":
+        trade_ref = f" #{v['trade_id']}" if v["trade_id"] is not None else ""
+        title = f"{icon}撤单确认 {v['pair']}{trade_ref} · {v['timeframe']}"
+        decision_required = f"/approve {v['id']} 确认撤单 | /reject {v['id']} 保留挂单"
+    elif v["kind"] == "exit":
         trade_ref = f" #{v['trade_id']}" if v["trade_id"] is not None else ""
         title = f"{icon}平仓 {v['pair']}{trade_ref} · {v['timeframe']}"
         decision_required = f"/approve {v['id']} 确认平仓 | /reject {v['id']} 保留持仓"
@@ -1326,6 +1346,16 @@ def build_telegram_brief_buttons(
     """Build mobile-friendly Telegram inline keyboard with only executable entry tiers."""
     v = _coerce_brief_view(signal_or_brief)
     sig_id = v["id"]
+    if v["kind"] == "cancel":
+        ok_lbl = "确认撤单" if disable_emoji else "\N{LARGE ORANGE CIRCLE} 确认撤单"
+        rj_lbl = "保留挂单" if disable_emoji else "\N{HEAVY MULTIPLICATION X} 保留挂单"
+        return [
+            [
+                (ok_lbl, f"approve_sig__{sig_id}__100"),
+                (rj_lbl, f"reject_sig__{sig_id}"),
+            ]
+        ]
+
     if v["kind"] == "exit":
         ok_lbl = "确认平仓" if disable_emoji else "\N{LARGE YELLOW CIRCLE} 确认平仓"
         rj_lbl = "保留持仓" if disable_emoji else "\N{HEAVY MULTIPLICATION X} 保留持仓"
@@ -1381,6 +1411,29 @@ def build_discord_brief_components(
     """Build native Discord API v10 ActionRow + Interactive Buttons for entry/exit signals."""
     v = _coerce_brief_view(signal_or_brief)
     sig_id = v["id"]
+
+    if v["kind"] == "cancel":
+        return [
+            {
+                "type": DISCORD_COMPONENT_ACTION_ROW,
+                "components": [
+                    {
+                        "type": DISCORD_COMPONENT_BUTTON,
+                        "style": DISCORD_BUTTON_DANGER,
+                        "label": "确认撤单",
+                        "custom_id": f"ft_ap:{sig_id}:100",
+                        "disabled": disabled,
+                    },
+                    {
+                        "type": DISCORD_COMPONENT_BUTTON,
+                        "style": DISCORD_BUTTON_SECONDARY,
+                        "label": "保留挂单",
+                        "custom_id": f"ft_rj:{sig_id}",
+                        "disabled": disabled,
+                    },
+                ],
+            }
+        ]
 
     if v["kind"] == "exit":
         return [
@@ -1553,7 +1606,13 @@ def render_telegram_brief(
     )
     tag_prefix = f"{format_notification_env_tag(resolved_env_mode)} " if resolved_env_mode else ""
 
-    if v["kind"] == "exit":
+    if v["kind"] == "cancel":
+        trade_ref = f" #{v['trade_id']}" if v["trade_id"] is not None else ""
+        header = (
+            f"{icon}<b>{escape(tag_prefix)}撤单确认 {escape(v['pair'])}{escape(trade_ref)}</b>  "
+            f"<code>{escape(v['timeframe'])}</code>"
+        )
+    elif v["kind"] == "exit":
         trade_ref = f" #{v['trade_id']}" if v["trade_id"] is not None else ""
         header = (
             f"{icon}<b>{escape(tag_prefix)}平仓 {escape(v['pair'])}{escape(trade_ref)}</b>  "
@@ -1817,7 +1876,7 @@ def _enforce_discord_embed_limits(
     return embed
 
 
-def render_discord_brief_embed(
+def render_discord_brief_embed(  # noqa: C901
     signal_or_brief: Any,
     *,
     include_components: bool = True,
@@ -1836,14 +1895,17 @@ def render_discord_brief_embed(
         color = COLOR_SETTLED_OK
     elif settled_status in ("rejected", "expired", "failed"):
         color = COLOR_SETTLED_MUTED
-    elif v["kind"] == "exit":
+    elif v["kind"] in ("exit", "cancel"):
         color = COLOR_EXIT
     elif v["side_lower"] == "short":
         color = COLOR_SHORT
     else:
         color = COLOR_LONG
 
-    if v["kind"] == "exit":
+    if v["kind"] == "cancel":
+        trade_ref = f" #{v['trade_id']}" if v["trade_id"] is not None else ""
+        title = f"{icon}撤单确认 {v['pair']}{trade_ref} · {v['timeframe']}"
+    elif v["kind"] == "exit":
         trade_ref = f" #{v['trade_id']}" if v["trade_id"] is not None else ""
         title = f"{icon}平仓 {v['pair']}{trade_ref} · {v['timeframe']}"
     else:

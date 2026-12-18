@@ -8,11 +8,13 @@ import { tradingZhCN } from './locales/zh-CN/trading';
 import { backtestZhCN } from './locales/zh-CN/backtest';
 import { llmZhCN } from './locales/zh-CN/llm';
 import { opsZhCN } from './locales/zh-CN/ops';
+import { wickZhCN } from './locales/zh-CN/wick';
 import { commonEn } from './locales/en/common';
 import { tradingEn } from './locales/en/trading';
 import { backtestEn } from './locales/en/backtest';
 import { llmEn } from './locales/en/llm';
 import { opsEn } from './locales/en/ops';
+import { wickEn } from './locales/en/wick';
 import type { AppLocale } from '@/store/uiStore';
 
 export const resources = {
@@ -22,6 +24,7 @@ export const resources = {
     backtest: backtestZhCN,
     llm: llmZhCN,
     ops: opsZhCN,
+    wick: wickZhCN,
   },
   en: {
     common: commonEn,
@@ -29,6 +32,7 @@ export const resources = {
     backtest: backtestEn,
     llm: llmEn,
     ops: opsEn,
+    wick: wickEn,
   },
 } as const;
 
@@ -43,7 +47,7 @@ export function initI18n(initialLocale: AppLocale = 'zh-CN'): typeof i18n {
       lng: initialLocale,
       fallbackLng: 'en',
       defaultNS: 'common',
-      ns: ['common', 'trading', 'backtest', 'llm', 'ops'],
+      ns: ['common', 'trading', 'backtest', 'llm', 'ops', 'wick'],
       interpolation: {
         escapeValue: false,
       },

@@ -277,9 +277,7 @@ def resolve_pair_min_notional(
     eff_lev = max(1.0, float(leverage or 1.0))
     price = _safe_pos_float(ref_price) or 0.0
     sl_val = (
-        float(stoploss)
-        if isinstance(stoploss, (int, float)) and math.isfinite(stoploss)
-        else 0.0
+        float(stoploss) if isinstance(stoploss, (int, float)) and math.isfinite(stoploss) else 0.0
     )
 
     candidates: list[float] = []
@@ -389,7 +387,7 @@ class PendingSignal:
     """Signal awaiting explicit human operator approval before any exchange order is created."""
 
     id: str
-    kind: Literal["entry", "exit"]
+    kind: Literal["entry", "exit", "cancel"]
     pair: str
     side: str
     trade_id: int | None
@@ -422,9 +420,12 @@ class PendingSignal:
     bluf: str = ""
     status: str = "pending"
     decision_note: str = ""
+    decision_channel: Literal["web", "discord", "telegram", "system"] | None = None
+    decided_at: datetime | None = None
     executed_trade_id: int | None = None
     run_id: str | None = None
     binding_epoch: int = 0
+    limit_price: float | None = None
 
     def ttl_remaining_secs(self, now: datetime | None = None) -> int:
         if self.status != "pending":
@@ -499,7 +500,10 @@ class PendingSignal:
             "strategy_name": self.strategy_name,
             "status": self.status,
             "decision_note": self.decision_note,
+            "decision_channel": self.decision_channel,
+            "decided_at": self.decided_at.isoformat() if self.decided_at is not None else None,
             "executed_trade_id": self.executed_trade_id,
+            "limit_price": self.limit_price,
         }
 
 
@@ -524,7 +528,7 @@ class _ForceExitPermit:
 class _AuthorizedToken:
     token: str
     signal_id: str
-    kind: Literal["entry", "exit"]
+    kind: Literal["entry", "exit", "cancel"]
     pair: str
     side: str
     trade_id: int | None
@@ -548,6 +552,7 @@ class SignalApprovalManager:
         self._force_exit_permits: dict[str, _ForceExitPermit] = {}
         self._on_signal_submitted: Callable[[str, str], None] | None = None
         self._on_signal_terminal: Callable[[str, str, str | None], None] | None = None
+        self._listeners: list[Callable[[PendingSignal, str], None]] = []
 
     @property
     def max_entry_drift_bps(self) -> float:
@@ -569,7 +574,33 @@ class SignalApprovalManager:
             self._on_signal_submitted = on_submitted
             self._on_signal_terminal = on_terminal
 
+    def add_status_listener(self, listener: Callable[[PendingSignal, str], None]) -> None:
+        """Register an additive observer called on every approval transition (outside locks)."""
+        with self._lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
+
+    def remove_status_listener(self, listener: Callable[[PendingSignal, str], None]) -> None:
+        with self._lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+    def _emit_status(self, signals: list[PendingSignal], status: str) -> None:
+        if not signals:
+            return
+        with self._lock:
+            listeners = list(self._listeners)
+        for sig in signals:
+            for listener in listeners:
+                try:
+                    listener(sig, status)
+                except Exception:
+                    logger.debug(
+                        "Approval status listener failed for %s (%s)", sig.id, status, exc_info=True
+                    )
+
     def _notify_submitted(self, signal: PendingSignal) -> None:
+        self._emit_status([signal], "pending")
         if not signal.run_id:
             return
         with self._lock:
@@ -581,11 +612,10 @@ class SignalApprovalManager:
         except Exception:
             logger.debug("Approval on_submitted callback failed for %s", signal.id, exc_info=True)
 
-    def _notify_terminal_many(
-        self, signals: list[PendingSignal], human_decision: str
-    ) -> None:
+    def _notify_terminal_many(self, signals: list[PendingSignal], human_decision: str) -> None:
         if not signals:
             return
+        self._emit_status(signals, human_decision)
         with self._lock:
             cb = self._on_signal_terminal
         if cb is None:
@@ -646,7 +676,7 @@ class SignalApprovalManager:
     def _rebuild_retreat_for_leverage(
         retreat_plan: RetreatPlan | dict[str, Any],
         *,
-        kind: Literal["entry", "exit"],
+        kind: Literal["entry", "exit", "cancel"],
         side: str,
         ref_price: float,
         stoploss_price: float | None,
@@ -690,9 +720,7 @@ class SignalApprovalManager:
 
     def _generate_signal_id_locked(self) -> str:
         existing = (
-            set(self._pending.keys())
-            | set(self._executing.keys())
-            | {s.id for s in self._recent}
+            set(self._pending.keys()) | set(self._executing.keys()) | {s.id for s in self._recent}
         )
         for _ in range(64):
             candidate = f"SIG-{secrets.token_hex(2).upper()}"
@@ -708,6 +736,8 @@ class SignalApprovalManager:
             if ref >= sig.expires_at:
                 del self._pending[sig_id]
                 sig.status = "expired"
+                sig.decision_channel = "system"
+                sig.decided_at = ref
                 sig.decision_note = sig.decision_note or "TTL 超时自动作废"
                 self._recent.append(sig)
                 expired.append(sig)
@@ -800,6 +830,7 @@ class SignalApprovalManager:
         min_notional: float = 0.0,
         run_id: str | None = None,
         binding_epoch: int = 0,
+        limit_price: float | None = None,
         now: datetime | None = None,
     ) -> tuple[PendingSignal | None, bool]:
         """Submit a strategy-agnostic `DecisionBriefPayload` directly to the approval queue."""
@@ -834,13 +865,14 @@ class SignalApprovalManager:
             bluf=brief.bluf,
             run_id=run_id,
             binding_epoch=binding_epoch,
+            limit_price=limit_price,
             now=now,
         )
 
     def submit_signal(
         self,
         *,
-        kind: Literal["entry", "exit"],
+        kind: Literal["entry", "exit", "cancel"],
         pair: str,
         side: str,
         ref_price: float,
@@ -869,6 +901,7 @@ class SignalApprovalManager:
         bluf: str = "",
         run_id: str | None = None,
         binding_epoch: int = 0,
+        limit_price: float | None = None,
         now: datetime | None = None,
     ) -> tuple[PendingSignal | None, bool]:
         """Submit a candidate signal for human approval.
@@ -1044,6 +1077,7 @@ class SignalApprovalManager:
                         status="pending",
                         run_id=str(run_id) if run_id else None,
                         binding_epoch=int(binding_epoch or 0),
+                        limit_price=float(limit_price) if limit_price is not None else None,
                     )
                     signal.brief_text = render_plain_brief(signal)
                     self._pending[sig_id] = signal
@@ -1101,7 +1135,7 @@ class SignalApprovalManager:
         self,
         signal_id: str,
         *,
-        kind: Literal["entry", "exit"] = "entry",
+        kind: Literal["entry", "exit", "cancel"] = "entry",
         pair: str = "",
         side: str = "",
         trade_id: int | None = None,
@@ -1110,7 +1144,11 @@ class SignalApprovalManager:
     ) -> str:
         """Issue a short-lived single-use execution token for an approved signal."""
         ref = now or datetime.now(UTC)
-        prefix = "approved_exit" if kind == "exit" else "approved"
+        prefix = (
+            "approved_cancel"
+            if kind == "cancel"
+            else ("approved_exit" if kind == "exit" else "approved")
+        )
         token = f"{prefix}:{signal_id.strip().upper()}"
         auth = _AuthorizedToken(
             token=token,
@@ -1361,6 +1399,8 @@ class SignalApprovalManager:
                     continue
                 del self._pending[sig_id]
                 sig.status = "expired"
+                sig.decision_channel = "system"
+                sig.decided_at = ref
                 sig.decision_note = reason
                 self._recent.append(sig)
                 voided_signals.append(sig)
@@ -1543,6 +1583,8 @@ class SignalApprovalManager:
             if cur_epoch > 0 and signal.binding_epoch != cur_epoch:
                 del self._pending[sig_key]
                 signal.status = "expired"
+                signal.decision_channel = "system"
+                signal.decided_at = datetime.now(UTC)
                 signal.decision_note = (
                     f"绑定纪元已变更 ({signal.binding_epoch} != {cur_epoch}), 已作废"
                 )
@@ -1556,12 +1598,27 @@ class SignalApprovalManager:
                     ),
                 )
 
-        if signal.ref_price > 0:
+        if signal.limit_price is not None and signal.limit_price > 0 and live_price is not None:
+            if signal.side.lower() == "short" and signal.limit_price <= live_price:
+                return (
+                    None,
+                    (
+                        f"{signal.pair} 限价空单挂单价 {signal.limit_price} 低于或等于实时价 "
+                        f"{live_price}, 会立即吃单, 已拒绝执行入场。"
+                    ),
+                )
+            if signal.side.lower() != "short" and signal.limit_price >= live_price:
+                return (
+                    None,
+                    (
+                        f"{signal.pair} 限价买单挂单价 {signal.limit_price} 高于或等于实时价 "
+                        f"{live_price}, 会立即吃单, 已拒绝执行入场。"
+                    ),
+                )
+        elif signal.ref_price > 0:
             max_drift = self.max_entry_drift_bps
             if live_price is not None:
-                drift_ok, drift_bps = check_entry_drift_bps(
-                    live_price, signal.ref_price, max_drift
-                )
+                drift_ok, drift_bps = check_entry_drift_bps(live_price, signal.ref_price, max_drift)
                 if not drift_ok:
                     drift_str = f"{drift_bps:.1f}" if drift_bps is not None else "N/A"
                     return (
@@ -1606,7 +1663,14 @@ class SignalApprovalManager:
         peek_entry: tuple[str, str, float] | None = None
         with self._lock:
             peek_sig = self._pending.get(sig_key)
-            if peek_sig is not None and peek_sig.kind == "entry" and peek_sig.ref_price > 0:
+            if (
+                peek_sig is not None
+                and peek_sig.kind == "entry"
+                and (
+                    peek_sig.ref_price > 0
+                    or (peek_sig.limit_price is not None and peek_sig.limit_price > 0)
+                )
+            ):
                 peek_entry = (peek_sig.pair, peek_sig.side, peek_sig.ref_price)
 
         live_price: float | None = None
@@ -1686,6 +1750,8 @@ class SignalApprovalManager:
                         result = (signal, token, eff_stake, eff_lev, "")
 
         self._notify_terminal_many(expired, "expired")
+        if result[1] is not None and result[0] is not None:
+            self._emit_status([result[0]], "executing")
         return result
 
     def _resolve_and_check_entry_stake(
@@ -1784,6 +1850,7 @@ class SignalApprovalManager:
         leverage: float | None = None,
         use_min_stake: bool = False,
         note: str = "",
+        channel: Literal["web", "discord", "telegram", "system"] = "system",
         now: datetime | None = None,
     ) -> tuple[bool, PendingSignal | None, str]:
         """Atomically validate, check min-notional, execute via RPC, and broadcast report."""
@@ -1845,6 +1912,8 @@ class SignalApprovalManager:
             with self._lock:
                 self._executing.pop(sig_key, None)
                 signal.status = "failed"
+                signal.decision_channel = channel
+                signal.decided_at = datetime.now(UTC)
                 signal.decision_note = (
                     f"{clean_note} | 执行失败: {err_detail}".strip(" |")
                     if clean_note
@@ -1852,6 +1921,7 @@ class SignalApprovalManager:
                 )
                 self._recent.append(signal)
             self._broadcast_failure_report(signal, err_detail)
+            self._emit_status([signal], "failed")
             logger.error(
                 "Approval signal execution failed: id=%s kind=%s pair=%s side=%s error=%s",
                 signal.id,
@@ -1867,6 +1937,8 @@ class SignalApprovalManager:
         with self._lock:
             self._executing.pop(sig_key, None)
             signal.status = "approved"
+            signal.decision_channel = channel
+            signal.decided_at = datetime.now(UTC)
             if use_min_stake:
                 tier_tag = "档位 最小可下"
                 signal.decision_note = (
@@ -1915,7 +1987,7 @@ class SignalApprovalManager:
             )
             trade = rpc._rpc_force_entry(
                 signal.pair,
-                None,
+                signal.limit_price,
                 order_side=order_side,
                 stake_amount=eff_stake,
                 enter_tag=token,
@@ -1946,6 +2018,11 @@ class SignalApprovalManager:
             signal.notional = round(signal.stake_amount * signal.leverage, 4)
             trade_id = getattr(trade, "id", None) if trade is not None else None
             return int(trade_id) if trade_id is not None else None
+        if signal.kind == "cancel":
+            if signal.trade_id is None:
+                raise ValueError(f"撤单信号 {signal.id} 缺少持仓编号。")
+            rpc._rpc_cancel_open_order(signal.trade_id)
+            return signal.trade_id
         if signal.trade_id is None:
             raise ValueError(f"平仓信号 {signal.id} 缺少持仓编号。")
         if signal.run_id or signal.trace_id:
@@ -1965,7 +2042,7 @@ class SignalApprovalManager:
             fields={
                 "信号编号": signal.id,
                 "类型 / 方向": (
-                    f"{'平仓' if signal.kind == 'exit' else '建仓'} / "
+                    f"{ {'cancel': '撤单', 'exit': '平仓'}.get(signal.kind, '建仓') } / "
                     f"{'做空' if signal.side == 'short' else '做多'}"
                 ),
                 "交易对": signal.pair,
@@ -1977,7 +2054,11 @@ class SignalApprovalManager:
 
     def _broadcast_success_report(self, signal: PendingSignal, trade_ref: str) -> None:
         side_zh = "做空" if signal.side == "short" else "做多"
-        action_zh = "平仓" if signal.kind == "exit" else f"{side_zh}建仓"
+        action_zh = (
+            "撤单"
+            if signal.kind == "cancel"
+            else ("平仓" if signal.kind == "exit" else f"{side_zh}建仓")
+        )
         report = format_pentagon_notification(
             title=f"{signal.id} 执行回报 — {signal.pair}",
             bluf=f"操作员已批准 {signal.id} ({action_zh}), 委托已提交至交易所 ({trade_ref})。",
@@ -2000,6 +2081,7 @@ class SignalApprovalManager:
         signal_id: str,
         *,
         note: str = "",
+        channel: Literal["web", "discord", "telegram", "system"] = "system",
         now: datetime | None = None,
     ) -> tuple[bool, PendingSignal | None, str]:
         """Atomically reject a pending signal and broadcast zero-emoji Chinese confirmation."""
@@ -2032,6 +2114,8 @@ class SignalApprovalManager:
                     rejected_sig = None
                 else:
                     signal.status = "rejected"
+                    signal.decision_channel = channel
+                    signal.decided_at = ref
                     signal.decision_note = clean_note or "人工驳回"
                     self._recent.append(signal)
                     rejected_sig = signal

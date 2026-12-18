@@ -18,6 +18,7 @@ from freqtrade.rpc.brief_protocol import (
     prefix_notification_env_tag,
     render_discord_brief_embed,
     resolve_alert_action_text,
+    resolve_disable_emoji,
     resolve_notification_env_mode,
     strip_emojis,
     translate_trading_term,
@@ -281,7 +282,7 @@ class Discord(Webhook):
         return cfg_style in ("pentagon", "decision")
 
     def _should_strip_emoji(self) -> bool:
-        return bool(self._config.get("discord", {}).get("disable_emoji", self._disable_emoji))
+        return resolve_disable_emoji(self._config)
 
     def _clean_text(self, value: str, *, force_strip: bool = False) -> str:
         if force_strip or self._should_strip_emoji():

@@ -54,6 +54,7 @@ from freqtrade.rpc.approval import (
 from freqtrade.rpc.brief_protocol import (
     prefix_notification_env_tag,
     resolve_alert_action_text,
+    resolve_disable_emoji,
     resolve_notification_env_mode,
 )
 from freqtrade.rpc.rpc_types import (
@@ -219,8 +220,7 @@ class Telegram(RPCHandler):
 
     @property
     def _disable_emoji(self) -> bool:
-        tg_cfg = self._config.get("telegram", {})
-        return bool(tg_cfg.get("disable_emoji", False))
+        return resolve_disable_emoji(self._config)
 
     def _get_approval_manager(self) -> Any | None:
         return getattr(self._rpc._freqtrade, "approval_manager", None)
@@ -3677,6 +3677,7 @@ class Telegram(RPCHandler):
                 leverage=leverage,
                 use_min_stake=use_min_stake,
                 note="Telegram 指令审批",
+                channel="telegram",
             )
 
         loop = asyncio.get_running_loop()
@@ -3700,7 +3701,7 @@ class Telegram(RPCHandler):
 
         sig_id = str(context.args[0]).strip().upper()
         note = " ".join(context.args[1:]).strip() if len(context.args) > 1 else "Telegram 指令驳回"
-        ok, _, detail = mgr.reject_signal(sig_id, note=note)
+        ok, _, detail = mgr.reject_signal(sig_id, note=note, channel="telegram")
         prefix = "[已驳回]" if ok else "[提示]"
         await self._send_msg(escape(strip_emojis(f"{prefix} {detail}")), parse_mode=ParseMode.HTML)
 
@@ -3754,6 +3755,7 @@ class Telegram(RPCHandler):
                 position_fraction=position_fraction,
                 use_min_stake=use_min_stake,
                 note="Telegram 按钮审批",
+                channel="telegram",
             )
 
         loop = asyncio.get_running_loop()
@@ -3785,7 +3787,7 @@ class Telegram(RPCHandler):
             await self._safe_edit_callback_msg(query, "人工审批管理器未初始化。")
             return
 
-        ok, sig, detail = mgr.reject_signal(sig_id, note="Telegram 按钮驳回")
+        ok, sig, detail = mgr.reject_signal(sig_id, note="Telegram 按钮驳回", channel="telegram")
         if not ok and sig is not None and sig.status == "executing":
             await self._send_msg(
                 escape(strip_emojis(f"[执行中] {detail}")),

@@ -566,7 +566,7 @@ class DiscordInteractionGateway:
     ) -> None:
         def _reject():
             try:
-                return mgr.reject_signal(sig_id, note="Discord 按钮驳回")
+                return mgr.reject_signal(sig_id, note="Discord 按钮驳回", channel="discord")
             finally:
                 _cleanup_db_session()
 
@@ -621,6 +621,7 @@ class DiscordInteractionGateway:
                     position_fraction=position_fraction,
                     use_min_stake=use_min_stake,
                     note="Discord 按钮审批",
+                    channel="discord",
                 )
             finally:
                 _cleanup_db_session()

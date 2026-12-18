@@ -98,7 +98,10 @@ _CONTRACT_SIGNAL_KEYS: frozenset[str] = frozenset(
         "strategy_name",
         "status",
         "decision_note",
+        "decision_channel",
+        "decided_at",
         "executed_trade_id",
+        "limit_price",
     }
 )
 
